@@ -1,0 +1,254 @@
+---
+title: '1 · Why your laptop is not a server'
+description: Run a tiny server on your laptop, reach it yourself, and read the two addresses that explain why nobody else can.
+sidebar:
+  label: '1 · Why your laptop is not a server'
+  order: 1
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 3 bricks · ≈25 min">
+**a server is a listening program** → **private vs public address** → **what a place to deploy must have**. Win: you run a tiny server on your laptop, reach it yourself, and read the two addresses that explain why nobody else can.
+</Aside>
+
+## The problem
+
+Dristi already works. You run it, open `http://localhost:8080`, and the admin app loads. So why can't you send that link to a librarian in another town and be done?
+
+Read the explanation first. The hands-on part is at the end.
+
+## Brick 1 · A server is a program that listens on a port
+
+"Server" means two things: a program, and the computer it runs on. The program is the one that matters first. MDN describes the web this way: a browser sends an HTTP request, and a web server "waits for client requests, processes them when they arrive, and replies to the web browser with an HTTP response" ([MDN: Client-Server overview](https://developer.mozilla.org/en-US/docs/Learn_web_development/Extensions/Server-side/First_steps/Client-Server_overview)).
+
+To wait for requests, the program asks the operating system for a **port** and **listens** on it. You met this in your backend course. When you start Dristi, a `java` process listens on port `8080`. Nothing about that is special to Java: any program can do it.
+
+The smallest one you can start is Python's built-in file server. I put one line of HTML in a folder and served it:
+
+```console
+$ cd /tmp/pe-l1 && echo '<h1>Hello from my laptop</h1>' > index.html && python3 -m http.server 8000
+```
+
+Then, from a second terminal:
+
+```console
+$ curl -si localhost:8000
+HTTP/1.0 200 OK
+Server: SimpleHTTP Python/3.15.2
+Date: Tue, 01 Dec 2026 06:09:47 GMT
+Content-type: text/html
+Content-Length: 30
+Last-Modified: Tue, 01 Dec 2026 06:09:45 GMT
+
+<h1>Hello from my laptop</h1>
+```
+
+A request went in, a response came out. That is a server. The server's own terminal logged the request:
+
+```text
+::1 - - [01/Dec/2026 11:48:40] "GET / HTTP/1.1" 200 -
+```
+
+The first field is *who asked*. `::1` is the IPv6 way of writing "this same machine", the twin of `127.0.0.1`. The request never left the laptop.
+
+You can also ask the operating system which program holds the port:
+
+```console
+$ lsof -iTCP:8000 -sTCP:LISTEN -nP
+COMMAND   PID       USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+Python  40309 hari.joshi    4u  IPv6 0x…                 0t0  TCP *:8000 (LISTEN)
+```
+
+`*:8000` means "port 8000 on every address this machine has", not only on `localhost`. Keep that in mind for the experiments.
+
+<Aside type="caution">
+The Python docs say plainly that `http.server` "is not recommended for production" ([Python docs](https://docs.python.org/3/library/http.server.html)). It is a test tool. Dristi will be served by a real setup from lesson 5 onward.
+</Aside>
+
+## Brick 2 · Private address, public address
+
+Your laptop has an address on your home network. On my Mac:
+
+```console
+$ ipconfig getifaddr en0
+192.168.1.88
+```
+
+`192.168.x.x` is one of three blocks reserved for private networks: `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` ([RFC 1918](https://www.rfc-editor.org/rfc/rfc1918)). Millions of homes use the same `192.168.1.x` numbers at the same time. That works because private addresses are meant only inside their own network; RFC 1918 says routers outside it are expected to filter them out. So `192.168.1.88` means "this laptop" only inside this house.
+
+Now ask a service on the internet which address *it* sees when you connect:
+
+```console
+$ curl -4 ifconfig.me
+27.34.x.x
+```
+
+(Redacted. Never publish your real one.) A different address. This one belongs to your home router, not your laptop. The router does **NAT**, network address translation: when a device inside sends a request out, the router rewrites the sender to its own public address, remembers the conversation, and passes the reply back to the right device ([RFC 3022](https://www.rfc-editor.org/rfc/rfc3022) describes this "traditional NAT"). Every device in the house leaves through that one public address.
+
+That works well for requests going **out**. Now watch a request coming **in**:
+
+<Stepper
+  caption="A friend tries to open your server. Step through with the buttons or ← →."
+  steps={[
+    {
+      title: 'Your friend types your public address',
+      art: `  friend's phone                 your router                 your home network
+  ───────────────                ───────────                 ─────────────────
+  GET http://27.34.x.x:8000/ ──▶  27.34.x.x                   laptop  192.168.1.88
+                                                              phone   192.168.1.x
+                                                              TV      192.168.1.x`,
+      note: 'The request is addressed to the router. That is the only public address the house has.',
+    },
+    {
+      title: 'The router looks for a conversation this belongs to',
+      art: `  friend's phone                 your router                 your home network
+  ───────────────                ───────────                 ─────────────────
+  GET http://27.34.x.x:8000/ ──▶  27.34.x.x                   laptop  192.168.1.88
+                                  NAT table:                  phone   192.168.1.x
+                                  (nothing for port 8000)     TV      192.168.1.x`,
+      note: 'NAT remembers conversations that a device inside started. Nobody inside started this one.',
+    },
+    {
+      title: 'Nothing tells the router which device to hand it to',
+      art: `  friend's phone                 your router                 your home network
+  ───────────────                ───────────                 ─────────────────
+  GET http://27.34.x.x:8000/ ──▶  27.34.x.x   ── ? ──▶        laptop  192.168.1.88
+          ✗ no answer             drops it                    phone   192.168.1.x
+                                                              TV      192.168.1.x`,
+      note: 'Your server is listening, but the request never reaches the laptop. A rule on the router (port forwarding) could fix this, if your router and ISP allow it.',
+    },
+  ]}
+/>
+
+<Aside type="note" title="An honest aside: IPv6">
+`curl ifconfig.me` without `-4` returned an IPv6 address on my Mac, because the ISP also gives out IPv6. With IPv6 a device can have its own public address, so part of this story changes. This course uses IPv4 for the AWS part, so we follow the IPv4 story here.
+</Aside>
+
+> 📖 **Primary source:** [MDN: Client-Server overview](https://developer.mozilla.org/en-US/docs/Learn_web_development/Extensions/Server-side/First_steps/Client-Server_overview). Read the first two sections (about 10 min).
+
+## Brick 3 · What a place to deploy must have
+
+Put the two bricks together. For a librarian anywhere to open Dristi, the computer running it needs:
+
+| Requirement | Why | Your laptop |
+|---|---|---|
+| **Always on** | Requests arrive at any hour. A listening program only answers while it runs. | ✗ It sleeps, travels, and shuts down. |
+| **A public address that does not change** | Clients (and later a domain name) need a fixed place to send requests. | ✗ It has only a private address. The public one belongs to the router, and the ISP can change it. |
+| **Doors you can open** | You decide which ports the outside world may reach. | ✗ The router's NAT stands in front, and you may not control it. |
+
+One analogy, then we drop it: your laptop is a flat inside an apartment building. The building has one street address, and the post room has no list of which flat ordered what. A server is a house with its own street address, lights on all night, and a front door you hold the key to.
+
+Lesson 3 rents exactly that from AWS: a computer that stays on, with an address that does not change (an Elastic IP: "An Elastic IP address is static; it does not change over time", [AWS docs](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/elastic-ip-addresses-eip.html)), behind doors you configure yourself.
+
+## Hands-on
+
+Now do it on your own machine. Write your guess before each run: committing to a guess is what makes the result stick.
+
+<Steps>
+
+1. **Start the server.** In one terminal:
+
+   ```console
+   $ mkdir -p /tmp/pe-l1 && cd /tmp/pe-l1
+   $ echo '<h1>Hello from my laptop</h1>' > index.html
+   $ python3 -m http.server 8000
+   ```
+
+   If macOS asks whether Python may accept incoming connections, allow it for this test.
+
+   <Think id="pe-l1-predict-curl" prompt="Before you run curl in a second terminal: what status line and which body will come back, and what will the server's log line start with?" revealLabel="Compare">
+   `HTTP/1.0 200 OK`, then the one line of HTML. The log line starts with `::1` (or `127.0.0.1`): the request came from the same machine.
+   </Think>
+
+2. **Reach it yourself.** In a second terminal run `curl -si localhost:8000`, then `lsof -iTCP:8000 -sTCP:LISTEN -nP`. Compare with the output in Brick 1.
+
+3. **Read your two addresses.**
+
+   ```console
+   $ ipconfig getifaddr en0
+   $ curl -4 ifconfig.me
+   ```
+
+   <Think id="pe-l1-two-addresses" prompt="Which of your two addresses is private, how can you tell, and whose address is the other one?" revealLabel="Compare">
+   The `en0` one (for example `192.168.1.88`) is private: it falls in an RFC 1918 block. The `ifconfig.me` one is public, and it belongs to your router, which shares it with every device in the house through NAT.
+   </Think>
+
+4. **Experiment A: a phone on the same Wi-Fi.** Keep the server running. On your phone, connected to the same Wi-Fi, open `http://<your en0 address>:8000` (for me, `http://192.168.1.88:8000`).
+
+   <Think id="pe-l1-exp-a" prompt="Predict first: will the page load? Then try it and write what happened, including the first field of the new log line." />
+
+5. **Experiment B: a phone on mobile data.** Turn Wi-Fi **off** on the phone, so it is outside your home network. Open `http://<your public IPv4>:8000`.
+
+   <Think id="pe-l1-exp-b" prompt="Predict first, then try it. What happened, and did a new line appear in the server's log?" />
+
+   I expect this to fail, for the reasons in the stepper. I have not run it on your network, so I can't promise it. If the page **does** load, that is a real finding about your router or your ISP (for example a port-forwarding rule, or IPv6 being used). Tell me in the chat and we'll work out why.
+
+6. **Stop the server** with `Ctrl+C`.
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Dristi is running on your laptop. What makes it a server?"
+  options={[
+    'It is written in Kotlin and Spring',
+    'A java process listens on port 8080',
+    'Your laptop has a fast processor in it',
+  ]}
+  answer={1}
+>
+A server is a program waiting for requests on a port. The language and the hardware don't matter: Python's one-line server is just as much a server.
+</Quiz>
+
+<Quiz
+  question="Your laptop's address is 192.168.1.88. Who on the internet can use it to reach you?"
+  options={[
+    'Nobody outside your home network',
+    'Anyone who knows your exact address',
+    'Only people with the same internet provider',
+  ]}
+  answer={0}
+>
+`192.168.0.0/16` is an RFC 1918 private block. It only means something inside your own network; thousands of other homes use the same number right now.
+</Quiz>
+
+<Quiz
+  question="A friend's request reaches your router's public address. Why does it stop there?"
+  options={[
+    'The router blocks every request made by phones',
+    'Python only answers requests sent from localhost',
+    'NAT has no record saying which device it is for',
+  ]}
+  answer={2}
+>
+NAT only knows where to send replies to conversations a device inside started. An unrequested incoming connection matches nothing. (And Python listens on `*:8000`, all addresses, which is why Experiment A works.)
+</Quiz>
+
+<Quiz
+  question="Which requirement would a static public address fix, out of the three?"
+  options={[
+    'Being on when your laptop sleeps at night',
+    'Having a fixed place for requests to go to',
+    'Choosing which of the ports the world can reach',
+  ]}
+  answer={1}
+>
+A static public address gives clients, and later a domain name, one fixed place to send requests. Staying on and controlling the doors are separate requirements; lessons 3 and 4 handle them.
+</Quiz>
+
+## Your turn
+
+<Think id="pe-l1-teachback" prompt="In 3–4 sentences, explain to a friend why you can't send them http://localhost:8080 or your laptop's address to use Dristi, and name the three things a computer needs before Dristi can live on it." revealLabel="Compare with a model answer">
+*Model answer:* `localhost` means "this same machine", so on their device it points at their own computer. My laptop's `192.168.1.x` address is private and only means something inside my home network. From outside, requests reach my router's public address, and the router's NAT has no idea which device should get them. To host Dristi, a computer must be **always on**, have **a public address that does not change**, and have **doors (ports) I control**.
+</Think>
+
+Anything unclear, or did Experiment B surprise you? **Ask in the chat.** Your teacher (Claude) can go deeper on any part of this.
+
+The short version of this lesson lives on the reference sheet: [Laptop vs server](../../reference/laptop-vs-server/).
+
+**Next:** Lesson 2, addresses, ports and DNS: how a name like `dristi.example.com` turns into an address, and why web traffic uses ports 80 and 443.

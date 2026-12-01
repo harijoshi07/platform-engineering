@@ -1,0 +1,51 @@
+---
+title: 'The map'
+description: The 12 lessons from laptop to live, and the bricks each one adds.
+sidebar:
+  label: 'The map'
+  order: 2
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="The rule this course follows">
+**No lesson uses an idea before the lesson that teaches it.** You may lean on what your backend course already covered (process, IP address, port, Spring Boot). If a lesson breaks this rule, tell me: that is a bug in the course.
+</Aside>
+
+## The path
+
+```mermaid
+flowchart TB
+    L1["1 · Why your laptop is not a server"]
+    L2["2 · Addresses, ports and DNS"]
+    L3["3 · Money first, then renting a computer"]
+    L4["4 · Doors: security groups, SSH vs Session Manager"]
+    L5["5 · Trust: HTTPS, certificates, a reverse proxy"]
+    L6["6 · Boxes: images, containers, compose"]
+    L7["7 · Where the box comes from: CI and a registry"]
+    L8["8 · State: Postgres, Redis, S3"]
+    L9["9 · Backups and a real restore"]
+    L10["10 · Config and secrets"]
+    L11["11 · IAM"]
+    L12["12 · Going live with Dristi, debugging, a runbook"]
+    L1 --> L2 --> L3 --> L4 --> L5 --> L6 --> L7 --> L8 --> L9 --> L10 --> L11 --> L12
+```
+
+## Every lesson
+
+✅ = written, 🔜 = next.
+
+| # | Lesson | Bricks it adds | Status |
+|---|---|---|---|
+| 1 | [Why your laptop is not a server](../../lessons/0001-why-your-laptop-is-not-a-server/) | a server is a program listening on a port · private vs public address · NAT · the three things a deploy target needs | ✅ |
+| 2 | Addresses, ports and DNS | a domain name points at an address · DNS records · well-known ports 80/443 | 🔜 |
+| 3 | Money first, then renting a computer | budget alarm · EC2 instance · region · a public address that stays put (Elastic IP) | |
+| 4 | Doors | security groups · SSH keys vs Session Manager | |
+| 5 | Trust | HTTPS · certificates · Let's Encrypt · Caddy as a reverse proxy | |
+| 6 | Boxes | image · container · compose | |
+| 7 | Where the box comes from | CI · container registry | |
+| 8 | State | Postgres · Redis · S3 · what dies with the server | |
+| 9 | Backups and a real restore | dump · copy off the server · restore drill | |
+| 10 | Config and secrets | config in the environment · where secrets live | |
+| 11 | IAM | users vs roles · least privilege | |
+| 12 | Going live with Dristi | the full deploy · debugging · a runbook | |

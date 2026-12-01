@@ -1,0 +1,47 @@
+---
+title: Platform Engineering from First Principles
+description: Short, hands-on lessons that take Dristi, a Spring Boot library app, from a laptop to a live server on AWS, and explain every piece on the way.
+template: splash
+hero:
+  tagline: Put a real app on a real server, and understand every piece of it yourself. Only what the deploy needs, nothing more.
+  actions:
+    - text: How this course works
+      link: start/overview/
+      icon: right-arrow
+    - text: See the map
+      link: start/map/
+      icon: list-format
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+```text
+  today                                                     after lesson 12
+  ┌──────────────────────┐                                  ┌───────────────────────────┐
+  │ Dristi runs on my    │   server → address → doors      │ Dristi is live on AWS,    │
+  │ laptop, at           │ ─▶  → HTTPS → containers → CI ─▶ │ and I can explain and     │
+  │ localhost:8080       │   → state → backups → secrets   │ redo every step alone     │
+  │                      │         → IAM → money           │                           │
+  └──────────────────────┘                                  └───────────────────────────┘
+```
+
+<CardGrid stagger>
+  <Card title="One real app" icon="rocket">
+    Every lesson moves Dristi (Kotlin, Spring Boot, the React admin app bundled in the jar) one step closer to running on AWS.
+  </Card>
+  <Card title="From first principles" icon="puzzle">
+    You see why each piece exists before you use it: why a laptop is not a server, why HTTPS needs a certificate, why a backup only counts after a restore.
+  </Card>
+  <Card title="Only what is needed" icon="approve-check">
+    No Kubernetes, no Terraform, no multi-region. One server, one domain, a $100 credit.
+  </Card>
+  <Card title="Real commands, real output" icon="seti:shell">
+    Every command in a lesson was run first, and the output shown is what it printed.
+  </Card>
+</CardGrid>
+
+## Where to go
+
+<LinkCard title="Lesson 1 · Why your laptop is not a server" description="Run a tiny server on your laptop, reach it yourself, and read the two addresses that explain why nobody else can." href="lessons/0001-why-your-laptop-is-not-a-server/" />
+<LinkCard title="Reference · Laptop vs server" description="The three things a place to deploy must have, and how to find your private and public address." href="reference/laptop-vs-server/" />

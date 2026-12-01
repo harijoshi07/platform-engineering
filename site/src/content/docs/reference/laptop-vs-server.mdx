@@ -1,0 +1,54 @@
+---
+title: Laptop vs server
+description: The three things a place to deploy must have, how to find your private and public address, and the private address ranges.
+sidebar:
+  order: 1
+---
+
+From [lesson 1](../../lessons/0001-why-your-laptop-is-not-a-server/).
+
+## A server
+
+A program that listens on a port and answers requests ([MDN](https://developer.mozilla.org/en-US/docs/Learn_web_development/Extensions/Server-side/First_steps/Client-Server_overview)). Dristi: a `java` process listening on `8080`.
+
+| Want to… | Command (macOS) |
+|---|---|
+| Start a throwaway test server | `python3 -m http.server 8000` (not for production: [Python docs](https://docs.python.org/3/library/http.server.html)) |
+| Send it a request, show headers | `curl -si localhost:8000` |
+| See which program listens on a port | `lsof -iTCP:8000 -sTCP:LISTEN -nP` |
+
+In `lsof`, `*:8000` means every address on the machine; `127.0.0.1:8000` would mean this machine only.
+
+## The three requirements
+
+| A place to deploy must be… | A laptop at home |
+|---|---|
+| **Always on** | sleeps, moves, shuts down |
+| **At a public address that does not change** | has only a private address; the public one is the router's and the ISP can change it |
+| **Behind doors you control** | sits behind the router's NAT |
+
+## Find your two addresses
+
+| | Private (this network only) | Public (what the internet sees) |
+|---|---|---|
+| macOS | `ipconfig getifaddr en0` | `curl -4 ifconfig.me` |
+| Linux | `ip -4 addr` or `hostname -I` | `curl -4 ifconfig.me` |
+| Windows | `ipconfig`, line "IPv4 Address" | `curl -4 ifconfig.me` |
+
+The macOS commands were run for lesson 1; the Linux and Windows ones were not. `-4` asks for IPv4. Without it you may get an IPv6 address if your ISP provides IPv6.
+
+**Never publish your public address.** In notes and examples use `203.0.113.0/24`, reserved for documentation ([RFC 5737](https://www.rfc-editor.org/rfc/rfc5737)).
+
+## Private address ranges ([RFC 1918](https://www.rfc-editor.org/rfc/rfc1918))
+
+| Block | Range |
+|---|---|
+| `10.0.0.0/8` | 10.0.0.0 – 10.255.255.255 |
+| `172.16.0.0/12` | 172.16.0.0 – 172.31.255.255 |
+| `192.168.0.0/16` | 192.168.0.0 – 192.168.255.255 |
+
+Also special: `127.0.0.1` and `::1` mean "this same machine".
+
+## NAT in one line
+
+The home router rewrites outgoing requests to its own public address and remembers each conversation so replies find their way back. An incoming request nobody inside started matches nothing, so it goes nowhere ([RFC 3022](https://www.rfc-editor.org/rfc/rfc3022)).
