@@ -1,0 +1,60 @@
+---
+title: Addresses, ports and DNS
+description: URL parts and default ports, reading a DNS record, the hosts file, and the commands to check each.
+sidebar:
+  order: 2
+---
+
+From [lesson 2](../../lessons/0002-addresses-ports-and-dns/).
+
+## A URL, for reaching a server
+
+```text
+  https  ://  dristi.example.com  :443  /books
+  scheme      host (which machine)  port (which program)
+```
+
+| Scheme | Default port | Source |
+|---|---|---|
+| `http` | 80 | [RFC 9110 §4.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-4.2.1) |
+| `https` | 443 | [RFC 9110 §4.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-4.2.2) |
+
+On Linux, listening below port 1024 needs `CAP_NET_BIND_SERVICE` ([capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html)).
+
+## DNS: name → address
+
+DNS answers **which machine**. It never answers which port.
+
+```text
+example.com.   198   IN   A   104.20.23.154
+name           TTL   class type value
+```
+
+| Type | Holds | Source |
+|---|---|---|
+| `A` | an IPv4 address | [RFC 1034](https://www.rfc-editor.org/rfc/rfc1034) |
+| `AAAA` | an IPv6 address | [RFC 3596](https://www.rfc-editor.org/rfc/rfc3596) |
+
+**TTL**: seconds an answer may be kept in a cache. After you change a record, the old answer can live on until the old TTL runs out.
+
+## Lookup order on your laptop
+
+1. The hosts file `/etc/hosts` (`man 5 hosts` on macOS).
+2. DNS.
+
+curl and browsers use both. `dig` skips the hosts file and asks DNS directly.
+
+## Commands
+
+| Want to… | Command |
+|---|---|
+| See a name's IPv4 records | `dig example.com +noall +answer` |
+| See IPv6 records | `dig example.com AAAA +short` |
+| Check whether a name exists in DNS | `dig name +noall +comments \| grep status` (`NXDOMAIN` = no such name) |
+| See which address and port curl used | `curl -4sv -o /dev/null http://example.com 2>&1 \| grep Connected` |
+| Add a local-only name | `echo '127.0.0.1 dristi.test' \| sudo tee -a /etc/hosts` |
+| Remove it again (macOS) | `sudo sed -i '' '/dristi\.test/d' /etc/hosts` |
+
+## Names safe to use in examples
+
+`example.com` and `.test` are reserved ([RFC 2606](https://www.rfc-editor.org/rfc/rfc2606)). For addresses, use `203.0.113.0/24` ([RFC 5737](https://www.rfc-editor.org/rfc/rfc5737)).

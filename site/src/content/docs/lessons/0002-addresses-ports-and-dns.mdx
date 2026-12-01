@@ -1,0 +1,292 @@
+---
+title: '2 · Addresses, ports and DNS'
+description: Follow a name all the way to a program. Give your laptop's server a name of its own, and see why the same name without a port fails.
+sidebar:
+  label: '2 · Addresses, ports and DNS'
+  order: 2
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 3 bricks · ≈30 min">
+**a URL picks a port** → **DNS turns a name into an address** → **the hosts file answers first**. Win: you make `dristi.test` point at your laptop, open `http://dristi.test:8000`, and see why `http://dristi.test` fails.
+</Aside>
+
+## First, from memory
+
+No peeking at lesson 1. Writing it down from memory is what makes it stay.
+
+<Think id="pe-l2-recall-three" prompt="What three things must a computer have before Dristi can live on it?" revealLabel="Check">
+Always on. A public address that does not change. Doors (ports) you control. ([Lesson 1](../0001-why-your-laptop-is-not-a-server/))
+</Think>
+
+<Think id="pe-l2-recall-nat" prompt="A friend's request reaches your home router's public address. Why does it go no further?" revealLabel="Check">
+The router does NAT. It only knows where to send replies to conversations a device inside started. A new incoming request matches nothing, so the router has no idea which device it is for.
+</Think>
+
+## The problem
+
+Lesson 3 will rent a computer with a fixed public address, something like `203.0.113.10` ([a documentation address](https://www.rfc-editor.org/rfc/rfc5737), not a real one). Dristi will listen on port `8080` there. So a librarian could type `http://203.0.113.10:8080`.
+
+Nobody will. People type `dristi.something.com`, with no number and no port. Two things have to happen for that to work: something must turn the **name** into the **address**, and something must decide the **port**. This lesson is those two things.
+
+## Brick 1 · A URL picks the port
+
+Take `https://dristi.example.com/books`. For getting to the server, three parts matter:
+
+```text
+  https  ://  dristi.example.com  :443  /books
+  ─────       ──────────────────  ────
+  scheme      host                port (usually not written)
+```
+
+- The **host** says which machine. It is either an address or a name that has to be turned into one (Brick 2).
+- The **port** says which program on that machine. You know this from lesson 1: Python listened on `8000`, Dristi on `8080`.
+- When the port is missing, the **scheme** decides it. `http` means port `80` and `https` means port `443`. RFC 9110: "If the port subcomponent is empty or not given, TCP port 80 (the reserved port for WWW services) is the default", and for `https`, "TCP port 443" ([RFC 9110 §4.2.1–4.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-4.2.1)). MDN says the port "is usually omitted if the web server uses the standard ports" ([MDN: What is a URL?](https://developer.mozilla.org/en-US/docs/Learn_web_development/Howto/Web_mechanics/What_is_a_URL)).
+
+You can watch curl choose the port. I gave it no port at all:
+
+```console
+$ curl -4sv -o /dev/null http://example.com 2>&1 | grep -E "Trying|Connected"
+*   Trying 104.20.23.154:80...
+* Connected to example.com (104.20.23.154) port 80
+
+$ curl -4sv -o /dev/null https://example.com 2>&1 | grep -E "Trying|Connected"
+*   Trying 104.20.23.154:443...
+* Connected to example.com (104.20.23.154) port 443
+```
+
+Same name, same address, different port, chosen only by `http` versus `https`. (`example.com` is reserved for examples like this one: [RFC 2606](https://www.rfc-editor.org/rfc/rfc2606).)
+
+This is why Dristi can't stay at `8080` on its own. Visitors will arrive at `443`. On Linux, a program needs a special permission to listen on a port below 1024 ([capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html): "Bind a socket to Internet domain privileged ports (port numbers less than 1024)"). Lesson 5 puts a separate program on `443` that passes requests on to Dristi's `8080`.
+
+## Brick 2 · DNS turns a name into an address
+
+The internet routes by address, not by name. The **DNS** (Domain Name System) is the lookup in between. MDN describes a DNS server as one "whose job is precisely to tell your computer which IP address matches each registered domain name" ([MDN: What is a domain name?](https://developer.mozilla.org/en-US/docs/Learn_web_development/Howto/Web_mechanics/What_is_a_domain_name)).
+
+`dig` asks a DNS server directly and prints its answer:
+
+```console
+$ dig example.com +noall +answer
+example.com.		198	IN	A	172.66.147.243
+example.com.		198	IN	A	104.20.23.154
+```
+
+Each line is a **record**. Read it left to right:
+
+| Column | Here | Meaning |
+|---|---|---|
+| name | `example.com.` | the name that was asked about |
+| TTL | `198` | seconds this answer may still be kept in a cache |
+| class | `IN` | internet (always this for us) |
+| type | `A` | "a host address", an IPv4 address ([RFC 1034](https://www.rfc-editor.org/rfc/rfc1034)) |
+| value | `104.20.23.154` | the address itself |
+
+Two `A` records means two addresses; either one works. For IPv6 there is a separate record type, `AAAA`, which "stores a single IPv6 address" ([RFC 3596](https://www.rfc-editor.org/rfc/rfc3596)). That is the IPv6 address curl used when I didn't add `-4`.
+
+**TTL.** I ran the same `dig` a little later and got `186` instead of `198`. The DNS server I asked had kept the answer in its cache and was counting down. RFC 1034: the TTL "is a time limit on how long an RR can be kept in a cache". This matters on deploy day. If you point a name at a new address, people may keep getting the old one until the old TTL runs out ([Julia Evans explains why](https://jvns.ca/blog/how-updating-dns-works/)).
+
+Notice what is **not** in the record: a port. DNS answers *which machine*. The scheme or the URL answers *which program*.
+
+Here is the whole trip for the URL Dristi will eventually have:
+
+<Stepper
+  caption="Someone opens https://dristi.example.com. Step through with the buttons or ← →."
+  steps={[
+    {
+      title: 'The browser reads the URL',
+      art: `  https://dristi.example.com/
+  ─────   ──────────────────
+  scheme  host
+    │
+    └─▶ no port written, scheme is https  ⇒  port 443`,
+      note: 'The port is settled before any network traffic happens.',
+    },
+    {
+      title: 'It asks DNS for the address',
+      art: `  browser ──── "A record for dristi.example.com?" ────▶ DNS server
+  browser ◀─── "dristi.example.com.  300  IN  A  203.0.113.10" ─── DNS server`,
+      note: 'Name in, address out. The answer may come from a cache, for up to the TTL.',
+    },
+    {
+      title: 'It connects to address and port',
+      art: `  browser ─────────────── connect ──────────────▶ 203.0.113.10 : 443
+                                                   │
+                                                   └─ which machine : which program`,
+      note: 'From here on the name plays no part in reaching the server. Only the address and port do.',
+    },
+    {
+      title: 'The program on port 443 answers',
+      art: `  203.0.113.10
+  ┌──────────────────────────────────────────┐
+  │  port 443   a program listening  ◀── here │
+  │  port 8080  Dristi                        │
+  └──────────────────────────────────────────┘`,
+      note: 'Which program sits on 443, and how it reaches Dristi on 8080, is lesson 5.',
+    },
+  ]}
+/>
+
+To have a name like `dristi.example.com` you need a **domain** of your own, registered and paid for yearly. That cost belongs to lesson 3 (money first). On launch day you will add one `A` record that points your name at your server's fixed address.
+
+> 📖 **Primary source:** [MDN: What is a domain name?](https://developer.mozilla.org/en-US/docs/Learn_web_development/Howto/Web_mechanics/What_is_a_domain_name) (about 10 min). For the caching part, [Julia Evans: What happens when you update your DNS?](https://jvns.ca/blog/how-updating-dns-works/)
+
+## Brick 3 · Your laptop asks the hosts file first
+
+Before DNS, your own machine has a small list of names and addresses: the **hosts file**, `/etc/hosts` on macOS and Linux. Mine says:
+
+```console
+$ grep -v '^#' /etc/hosts
+127.0.0.1	localhost
+255.255.255.255	broadcasthost
+::1             localhost
+```
+
+That is where `localhost` → `127.0.0.1` comes from. On macOS the manual says the hosts file is "used to supply results for calls to getaddrinfo(3) … in addition to results obtained from multicast and unicast DNS" (`man 5 hosts`). `getaddrinfo` is the lookup that curl and browsers use.
+
+`dig` is different. It talks to a DNS server directly and never reads the hosts file. So a name can work in your browser and not exist for `dig`, or the other way round. When a name misbehaves on deploy day, check which of the two you are asking.
+
+The name `.test` is reserved for exactly this kind of experiment, so it can never clash with a real site ([RFC 2606](https://www.rfc-editor.org/rfc/rfc2606): "`.test` is recommended for use in testing"). Right now it does not exist anywhere:
+
+```console
+$ dig dristi.test +noall +comments | grep status
+;; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 59657
+
+$ curl -sS http://dristi.test:8000
+curl: (6) Could not resolve host: dristi.test
+```
+
+`NXDOMAIN` means "no such name". You are about to make it exist, on your laptop only.
+
+## Hands-on
+
+<Steps>
+
+1. **Read a real record.** Run this twice, about ten seconds apart:
+
+   ```console
+   $ dig example.com +noall +answer
+   ```
+
+   <Think id="pe-l2-ttl" prompt="What happened to the TTL column between the two runs, and what does that tell you?" />
+
+2. **Watch curl choose the port.** Run both curl commands from Brick 1.
+
+   <Think id="pe-l2-port-predict" prompt="Before running: which port will each command connect to, and why, when you never typed a port?" revealLabel="Compare">
+   `80` for `http://` and `443` for `https://`. With no port in the URL, the scheme decides (RFC 9110).
+   </Think>
+
+3. **Start the lesson 1 server again** in its own terminal:
+
+   ```console
+   $ cd /tmp/pe-l1 && python3 -m http.server 8000
+   ```
+
+   If `/tmp/pe-l1` is gone, recreate it with the commands from [lesson 1](../0001-why-your-laptop-is-not-a-server/#hands-on).
+
+4. **Give your laptop a name.** Add one line to the hosts file. It asks for your Mac password, because the file belongs to the system:
+
+   ```console
+   $ echo '127.0.0.1 dristi.test' | sudo tee -a /etc/hosts
+   ```
+
+   Then:
+
+   ```console
+   $ curl -si http://dristi.test:8000
+   $ dig dristi.test +noall +comments | grep status
+   ```
+
+   I couldn't run this one on your Mac for you, because it needs your password. I expect curl to print `HTTP/1.0 200 OK` and your page.
+
+   <Think id="pe-l2-dig-after-hosts" prompt="Predict before running: will dig now find dristi.test? Then run it. What did it say, and why?" revealLabel="Compare">
+   Still `NXDOMAIN`. `dig` asks a DNS server directly and never reads `/etc/hosts`. curl uses the system lookup, which does read it. If you saw something else, tell me in the chat.
+   </Think>
+
+5. **Drop the port.** Open `http://dristi.test` in your browser, and run:
+
+   ```console
+   $ curl -sS http://dristi.test
+   ```
+
+   <Think id="pe-l2-no-port" prompt="Predict first, then run. What happened, and which part of the URL explains it?" revealLabel="Compare">
+   It fails to connect. The name still resolves to `127.0.0.1`, but with no port written and an `http` scheme, curl goes to port `80`, and nothing listens there. When I tried `http://localhost/` I got: `curl: (7) Failed to connect to localhost port 80 after 0 ms: Couldn't connect to server`.
+   </Think>
+
+6. **Clean up.** Stop the server with `Ctrl+C`, and remove your line from the hosts file:
+
+   ```console
+   $ sudo sed -i '' '/dristi\.test/d' /etc/hosts
+   $ grep dristi /etc/hosts
+   ```
+
+   The `grep` should print nothing.
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="A DNS A record for dristi.example.com tells the browser what?"
+  options={[
+    'Which port the Dristi program listens on',
+    'Which IPv4 address the name points at',
+    'How long the browser must wait to connect',
+  ]}
+  answer={1}
+>
+An `A` record maps a name to an IPv4 address. DNS has no idea about ports; the scheme or the URL supplies those.
+</Quiz>
+
+<Quiz
+  question="Someone opens https://dristi.example.com with no port. Where does it connect?"
+  options={[
+    'To port 443 at the address DNS gave',
+    'To port 8080, where Dristi is listening',
+    'To port 80, since that is the web port',
+  ]}
+  answer={0}
+>
+With no port written, `https` means `443`. Dristi on `8080` is never reached directly; lesson 5 adds the program on `443` that passes requests on.
+</Quiz>
+
+<Quiz
+  question="You change your A record to a new address. Some people still reach the old one. Why?"
+  options={[
+    'The new address needs a restart to work',
+    'Browsers only check DNS once each week',
+    'Caches keep the old answer until its TTL',
+  ]}
+  answer={2}
+>
+Every record carries a TTL, "a time limit on how long an RR can be kept in a cache" (RFC 1034). Until it runs out, a cache may keep handing out the old address.
+</Quiz>
+
+<Quiz
+  question="dristi.test opens fine in curl, but dig says NXDOMAIN. What explains it?"
+  options={[
+    'The name lives only in your hosts file',
+    'The dig program on macOS is out of date',
+    'Your router is blocking all DNS requests',
+  ]}
+  answer={0}
+>
+curl uses the system lookup, which reads `/etc/hosts`. `dig` asks a DNS server directly, and no DNS server has ever heard of `dristi.test`.
+</Quiz>
+
+## Your turn
+
+<Think id="pe-l2-teachback" prompt="In 3–4 sentences, explain what happens between typing https://dristi.example.com and a program answering: what finds the address, what decides the port, and where Dristi's 8080 fits in." revealLabel="Compare with a model answer">
+*Model answer:* The browser sees the `https` scheme and no port, so it will use port `443`. It asks DNS for the `A` record of `dristi.example.com` and gets an IPv4 address back, possibly from a cache for up to the record's TTL. It connects to that address on port `443`, and whatever program listens there answers. Dristi listens on `8080`, so something on `443` has to pass the request on to it (lesson 5).
+</Think>
+
+<Think id="pe-l2-domain" prompt="Do you already own a domain name you'd use for Dristi? If yes, where is it registered? (Write the registrar, not the name, if you'd rather keep it private.)" />
+
+Anything unclear, or did a command print something different from mine? **Ask in the chat.** Your teacher (Claude) is there for exactly that.
+
+The short version lives on the reference sheet: [Addresses, ports and DNS](../../reference/addresses-ports-dns/).
+
+**Next:** Lesson 3, money first, then renting a computer: a budget alarm before anything else, then an EC2 instance and an Elastic IP, the fixed address your `A` record will point at.

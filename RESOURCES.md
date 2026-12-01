@@ -10,6 +10,24 @@
   203.0.113.0/24 and friends. Use for: example addresses in lessons, so no real IP is published.
 - [RFC 3022: Traditional IP Network Address Translator](https://www.rfc-editor.org/rfc/rfc3022)
   How a home router shares one public address (NAT). Use for: why a friend cannot reach your laptop.
+- [MDN: What is a domain name?](https://developer.mozilla.org/en-US/docs/Learn_web_development/Howto/Web_mechanics/What_is_a_domain_name)
+  Names, DNS servers, caching. Use for: lesson 2 primary source.
+- [MDN: What is a URL?](https://developer.mozilla.org/en-US/docs/Learn_web_development/Howto/Web_mechanics/What_is_a_URL)
+  URL parts; the port is omitted for the standard 80/443. Use for: lesson 2.
+- [RFC 9110 §4.2: http and https URI schemes](https://www.rfc-editor.org/rfc/rfc9110#section-4.2.1)
+  Default ports 80 and 443. Use for: why a URL needs no port.
+- [RFC 1034: DNS concepts](https://www.rfc-editor.org/rfc/rfc1034)
+  Records, the A type, TTL as a cache time limit. Use for: reading dig output.
+- [RFC 3596: DNS extensions for IPv6](https://www.rfc-editor.org/rfc/rfc3596)
+  The AAAA record. Use for: IPv6 asides.
+- [RFC 2606: Reserved top-level DNS names](https://www.rfc-editor.org/rfc/rfc2606)
+  `.test` for testing, `example.com` for documentation. Use for: safe names in lessons.
+- [Julia Evans: What happens when you update your DNS?](https://jvns.ca/blog/how-updating-dns-works/)
+  Why DNS changes take time: resolvers, TTLs. Use for: launch day (lesson 12).
+- [capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html)
+  CAP_NET_BIND_SERVICE for ports below 1024. Use for: why Dristi stays on 8080 behind a proxy.
+- macOS `man 5 hosts`
+  The hosts file feeds getaddrinfo alongside DNS. Use for: local names, dig vs curl.
 - [Python docs: http.server](https://docs.python.org/3/library/http.server.html)
   The one-line test server; the docs say it is not for production. Use for: lesson 1 hands-on.
 - [AWS: What is Amazon EC2? (concepts)](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/concepts.html)
@@ -46,4 +64,3 @@ Hari wants communities listed (confirmed 2026-12-01).
 
 - Postgres backup and restore (pg_dump / pg_restore docs) not yet verified. Needed for lesson 9.
 - AWS Budgets and Session Manager docs not yet verified. Needed for lessons 3–4.
-- DNS primary source not yet chosen. Needed for lesson 2.

@@ -21,4 +21,7 @@
 - Hari's Mac: private address 192.168.1.88 on en0; the ISP gives IPv6 as well as IPv4.
 
 ## Working notes
-- 2026-12-01: site scaffolded, lesson 1 and reference sheet `laptop-vs-server` written. Next: lesson 2, addresses, ports and DNS.
+- 2026-12-01: site scaffolded, lesson 1 and reference sheet `laptop-vs-server` written.
+- 2026-12-01: Hari pasted a GitHub token into a Think box; GitHub revoked it. Gist was rebuilt clean; Think.astro now has "Change token" and refuses to sync token-like text.
+- 2026-12-01: Hari moved on to lesson 2 before doing lesson 1's hands-on (only a test answer in the gist; Experiment B not reported). Lesson 2 opens with lesson 1 recall. Check both before lesson 3.
+- 2026-12-01: lesson 2 (addresses, ports, DNS) and reference `addresses-ports-dns` written. Asked whether Hari owns a domain (Think `pe-l2-domain`); the answer shapes lesson 3's money section. Next: lesson 3.
