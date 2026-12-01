@@ -23,5 +23,9 @@
 ## Working notes
 - 2026-12-01: site scaffolded, lesson 1 and reference sheet `laptop-vs-server` written.
 - 2026-12-01: Hari pasted a GitHub token into a Think box; GitHub revoked it. Gist was rebuilt clean; Think.astro now has "Change token" and refuses to sync token-like text.
-- 2026-12-01: Hari moved on to lesson 2 before doing lesson 1's hands-on (only a test answer in the gist; Experiment B not reported). Lesson 2 opens with lesson 1 recall. Check both before lesson 3.
+- 2026-12-01: Hari moved on to lesson 2 before doing lesson 1's hands-on (only a test answer in the gist; Experiment B not reported). Lesson 2 opens with lesson 1 recall. Done later the same day; see learning records 0001–0002.
 - 2026-12-01: lesson 2 (addresses, ports, DNS) and reference `addresses-ports-dns` written. Asked whether Hari owns a domain (Think `pe-l2-domain`); the answer shapes lesson 3's money section. Next: lesson 3.
+- 2026-12-01: Hari's domain is a DuckDNS subdomain (free, under duckdns.org; they wrote ".com", probably a slip). No domain purchase needed. Keep the exact name out of this public repo.
+- 2026-12-01: AWS free plan closes the account at 6 months or when credit runs out (verified). Split old lesson 3 into 3 "Money first" and 4 "Renting a computer"; course is now 13 lessons. Paid-plan decision goes in lesson 13.
+- 2026-12-01: lesson 3 written. Hari's console reports are needed for: budget template thresholds (`pe-l3-thresholds`), whether budgets count credits (`pe-l3-credits-counted`). Use them in lesson 4.
+- Planned instance: t4g.small (Arm64) in ap-south-1. Images must be arm64 (lessons 7–8). 2 GiB may be tight for JVM + Postgres; measure, resize to t4g.medium if needed.

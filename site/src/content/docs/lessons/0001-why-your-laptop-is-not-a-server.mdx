@@ -66,7 +66,7 @@ Python  40309 hari.joshi    4u  IPv6 0x…                 0t0  TCP *:8000 (LIST
 `*:8000` means "port 8000 on every address this machine has", not only on `localhost`. Keep that in mind for the experiments.
 
 <Aside type="caution">
-The Python docs say plainly that `http.server` "is not recommended for production" ([Python docs](https://docs.python.org/3/library/http.server.html)). It is a test tool. Dristi will be served by a real setup from lesson 5 onward.
+The Python docs say plainly that `http.server` "is not recommended for production" ([Python docs](https://docs.python.org/3/library/http.server.html)). It is a test tool. Dristi will be served by a real setup from lesson 6 onward.
 </Aside>
 
 ## Brick 2 · Private address, public address
@@ -142,7 +142,7 @@ Put the two bricks together. For a librarian anywhere to open Dristi, the comput
 
 One analogy, then we drop it: your laptop is a flat inside an apartment building. The building has one street address, and the post room has no list of which flat ordered what. A server is a house with its own street address, lights on all night, and a front door you hold the key to.
 
-Lesson 3 rents exactly that from AWS: a computer that stays on, with an address that does not change (an Elastic IP: "An Elastic IP address is static; it does not change over time", [AWS docs](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/elastic-ip-addresses-eip.html)), behind doors you configure yourself.
+Lesson 4 rents exactly that from AWS (after lesson 3 sets a budget alarm): a computer that stays on, with an address that does not change (an Elastic IP: "An Elastic IP address is static; it does not change over time", [AWS docs](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/elastic-ip-addresses-eip.html)), behind doors you configure yourself.
 
 ## Hands-on
 
@@ -238,7 +238,7 @@ NAT only knows where to send replies to conversations a device inside started. A
   ]}
   answer={1}
 >
-A static public address gives clients, and later a domain name, one fixed place to send requests. Staying on and controlling the doors are separate requirements; lessons 3 and 4 handle them.
+A static public address gives clients, and later a domain name, one fixed place to send requests. Staying on and controlling the doors are separate requirements; lessons 4 and 5 handle them.
 </Quiz>
 
 ## Your turn

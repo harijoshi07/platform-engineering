@@ -1,6 +1,6 @@
 ---
 title: 'The map'
-description: The 12 lessons from laptop to live, and the bricks each one adds.
+description: The 13 lessons from laptop to live, and the bricks each one adds.
 sidebar:
   label: 'The map'
   order: 2
@@ -18,17 +18,18 @@ import { Aside } from '@astrojs/starlight/components';
 flowchart TB
     L1["1 · Why your laptop is not a server"]
     L2["2 · Addresses, ports and DNS"]
-    L3["3 · Money first, then renting a computer"]
-    L4["4 · Doors: security groups, SSH vs Session Manager"]
-    L5["5 · Trust: HTTPS, certificates, a reverse proxy"]
-    L6["6 · Boxes: images, containers, compose"]
-    L7["7 · Where the box comes from: CI and a registry"]
-    L8["8 · State: Postgres, Redis, S3"]
-    L9["9 · Backups and a real restore"]
-    L10["10 · Config and secrets"]
-    L11["11 · IAM"]
-    L12["12 · Going live with Dristi, debugging, a runbook"]
-    L1 --> L2 --> L3 --> L4 --> L5 --> L6 --> L7 --> L8 --> L9 --> L10 --> L11 --> L12
+    L3["3 · Money first"]
+    L4["4 · Renting a computer"]
+    L5["5 · Doors: security groups, SSH vs Session Manager"]
+    L6["6 · Trust: HTTPS, certificates, a reverse proxy"]
+    L7["7 · Boxes: images, containers, compose"]
+    L8["8 · Where the box comes from: CI and a registry"]
+    L9["9 · State: Postgres, Redis, S3"]
+    L10["10 · Backups and a real restore"]
+    L11["11 · Config and secrets"]
+    L12["12 · IAM"]
+    L13["13 · Going live with Dristi, debugging, a runbook"]
+    L1 --> L2 --> L3 --> L4 --> L5 --> L6 --> L7 --> L8 --> L9 --> L10 --> L11 --> L12 --> L13
 ```
 
 ## Every lesson
@@ -39,13 +40,14 @@ flowchart TB
 |---|---|---|---|
 | 1 | [Why your laptop is not a server](../../lessons/0001-why-your-laptop-is-not-a-server/) | a server is a program listening on a port · private vs public address · NAT · the three things a deploy target needs | ✅ |
 | 2 | [Addresses, ports and DNS](../../lessons/0002-addresses-ports-and-dns/) | a URL's scheme picks the port (80/443) · DNS turns a name into an address · A/AAAA records and TTL · the hosts file | ✅ |
-| 3 | Money first, then renting a computer | budget alarm · EC2 instance · region · a public address that stays put (Elastic IP) | 🔜 |
-| 4 | Doors | security groups · SSH keys vs Session Manager | |
-| 5 | Trust | HTTPS · certificates · Let's Encrypt · Caddy as a reverse proxy | |
-| 6 | Boxes | image · container · compose | |
-| 7 | Where the box comes from | CI · container registry | |
-| 8 | State | Postgres · Redis · S3 · what dies with the server | |
-| 9 | Backups and a real restore | dump · copy off the server · restore drill | |
-| 10 | Config and secrets | config in the environment · where secrets live | |
-| 11 | IAM | users vs roles · least privilege | |
-| 12 | Going live with Dristi | the full deploy · debugging · a runbook | |
+| 3 | [Money first](../../lessons/0003-money-first/) | free plan vs paid plan · how AWS charges (hours, GB-months, idle addresses) · a budget alarm | ✅ |
+| 4 | Renting a computer | region · EC2 instance · AMI · an address that stays put (Elastic IP) | 🔜 |
+| 5 | Doors | security groups · SSH keys vs Session Manager | |
+| 6 | Trust | HTTPS · certificates · Let's Encrypt · Caddy as a reverse proxy | |
+| 7 | Boxes | image · container · compose | |
+| 8 | Where the box comes from | CI · container registry | |
+| 9 | State | Postgres · Redis · S3 · what dies with the server | |
+| 10 | Backups and a real restore | dump · copy off the server · restore drill | |
+| 11 | Config and secrets | config in the environment · where secrets live | |
+| 12 | IAM | users vs roles · least privilege | |
+| 13 | Going live with Dristi | the paid-plan decision · the full deploy · debugging · a runbook | |

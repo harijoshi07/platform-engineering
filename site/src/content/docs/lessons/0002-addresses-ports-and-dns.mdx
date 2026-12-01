@@ -29,7 +29,7 @@ The router does NAT. It only knows where to send replies to conversations a devi
 
 ## The problem
 
-Lesson 3 will rent a computer with a fixed public address, something like `203.0.113.10` ([a documentation address](https://www.rfc-editor.org/rfc/rfc5737), not a real one). Dristi will listen on port `8080` there. So a librarian could type `http://203.0.113.10:8080`.
+Lesson 4 will rent a computer with a fixed public address, something like `203.0.113.10` ([a documentation address](https://www.rfc-editor.org/rfc/rfc5737), not a real one). Dristi will listen on port `8080` there. So a librarian could type `http://203.0.113.10:8080`.
 
 Nobody will. People type `dristi.something.com`, with no number and no port. Two things have to happen for that to work: something must turn the **name** into the **address**, and something must decide the **port**. This lesson is those two things.
 
@@ -61,7 +61,11 @@ $ curl -4sv -o /dev/null https://example.com 2>&1 | grep -E "Trying|Connected"
 
 Same name, same address, different port, chosen only by `http` versus `https`. (`example.com` is reserved for examples like this one: [RFC 2606](https://www.rfc-editor.org/rfc/rfc2606).)
 
-This is why Dristi can't stay at `8080` on its own. Visitors will arrive at `443`. On Linux, a program needs a special permission to listen on a port below 1024 ([capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html): "Bind a socket to Internet domain privileged ports (port numbers less than 1024)"). Lesson 5 puts a separate program on `443` that passes requests on to Dristi's `8080`.
+This is why Dristi can't stay at `8080` on its own. Visitors will arrive at `443`. On Linux, a program needs a special permission to listen on a port below 1024 ([capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html): "Bind a socket to Internet domain privileged ports (port numbers less than 1024)"). Lesson 6 puts a separate program on `443` that passes requests on to Dristi's `8080`.
+
+<Aside type="note" title="Why not just let Dristi listen on 443 itself?">
+You could. Spring Boot can serve HTTPS itself through its `server.ssl.*` settings ([Spring Boot docs](https://docs.spring.io/spring-boot/how-to/webserver.html)). The port permission isn't the real obstacle either, since there are ways around it. The real reasons are about HTTPS. You need a certificate, and a free Let's Encrypt one is "valid for 90 days", so it has to be renewed again and again ([Let's Encrypt FAQ](https://letsencrypt.org/docs/faq/)). Getting one usually needs port `80` answered too ("The HTTP-01 challenge can only be done on port 80", [Let's Encrypt](https://letsencrypt.org/docs/challenge-types/)). And anyone who types `http://` should be sent to `https://`. Spring Boot does none of the fetching, renewing or redirecting by itself. A reverse proxy like Caddy "redirects HTTP (default port `80`) to HTTPS (default port `443`) automatically" and keeps its certificates renewed ([Caddy docs](https://caddyserver.com/docs/automatic-https)). So the firewall opens `80` and `443`, Caddy listens on both, and Dristi stays on `8080`, where the outside world can't reach it directly. That's lesson 6.
+</Aside>
 
 ## Brick 2 · DNS turns a name into an address
 
@@ -125,12 +129,12 @@ Here is the whole trip for the URL Dristi will eventually have:
   │  port 443   a program listening  ◀── here │
   │  port 8080  Dristi                        │
   └──────────────────────────────────────────┘`,
-      note: 'Which program sits on 443, and how it reaches Dristi on 8080, is lesson 5.',
+      note: 'Which program sits on 443, and how it reaches Dristi on 8080, is lesson 6.',
     },
   ]}
 />
 
-To have a name like `dristi.example.com` you need a **domain** of your own, registered and paid for yearly. That cost belongs to lesson 3 (money first). On launch day you will add one `A` record that points your name at your server's fixed address.
+To have a name like `dristi.example.com` you need a **domain** of your own, usually registered and paid for yearly (a free service like [DuckDNS](https://www.duckdns.org/faqs.jsp) gives you a name under `duckdns.org` instead). On launch day you will add one `A` record that points your name at your server's fixed address.
 
 > 📖 **Primary source:** [MDN: What is a domain name?](https://developer.mozilla.org/en-US/docs/Learn_web_development/Howto/Web_mechanics/What_is_a_domain_name) (about 10 min). For the caching part, [Julia Evans: What happens when you update your DNS?](https://jvns.ca/blog/how-updating-dns-works/)
 
@@ -250,7 +254,7 @@ An `A` record maps a name to an IPv4 address. DNS has no idea about ports; the s
   ]}
   answer={0}
 >
-With no port written, `https` means `443`. Dristi on `8080` is never reached directly; lesson 5 adds the program on `443` that passes requests on.
+With no port written, `https` means `443`. Dristi on `8080` is never reached directly; lesson 6 adds the program on `443` that passes requests on.
 </Quiz>
 
 <Quiz
@@ -280,7 +284,7 @@ curl uses the system lookup, which reads `/etc/hosts`. `dig` asks a DNS server d
 ## Your turn
 
 <Think id="pe-l2-teachback" prompt="In 3–4 sentences, explain what happens between typing https://dristi.example.com and a program answering: what finds the address, what decides the port, and where Dristi's 8080 fits in." revealLabel="Compare with a model answer">
-*Model answer:* The browser sees the `https` scheme and no port, so it will use port `443`. It asks DNS for the `A` record of `dristi.example.com` and gets an IPv4 address back, possibly from a cache for up to the record's TTL. It connects to that address on port `443`, and whatever program listens there answers. Dristi listens on `8080`, so something on `443` has to pass the request on to it (lesson 5).
+*Model answer:* The browser sees the `https` scheme and no port, so it will use port `443`. It asks DNS for the `A` record of `dristi.example.com` and gets an IPv4 address back, possibly from a cache for up to the record's TTL. It connects to that address on port `443`, and whatever program listens there answers. Dristi listens on `8080`, so something on `443` has to pass the request on to it (lesson 6).
 </Think>
 
 <Think id="pe-l2-domain" prompt="Do you already own a domain name you'd use for Dristi? If yes, where is it registered? (Write the registrar, not the name, if you'd rather keep it private.)" />
@@ -289,4 +293,4 @@ Anything unclear, or did a command print something different from mine? **Ask in
 
 The short version lives on the reference sheet: [Addresses, ports and DNS](../../reference/addresses-ports-dns/).
 
-**Next:** Lesson 3, money first, then renting a computer: a budget alarm before anything else, then an EC2 instance and an Elastic IP, the fixed address your `A` record will point at.
+**Next:** [Lesson 3, money first](../0003-money-first/): what the $100 credit really is, what Dristi's server will cost each month, and a budget alarm before anything is rented.

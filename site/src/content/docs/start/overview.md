@@ -32,4 +32,4 @@ Lessons are read once. [Reference sheets](../../reference/laptop-vs-server/) are
 
 - **This site is public.** No keys, tokens, real IP addresses or server details ever go in it. Examples use the documentation ranges from [RFC 5737](https://www.rfc-editor.org/rfc/rfc5737) or a redacted address like `27.34.x.x`.
 - **You run every command on the real deploy.** The point is ownership, not a working server you can't explain.
-- **Money first.** Before anything is rented (lesson 3), a budget alarm goes on.
+- **Money first.** A budget alarm goes on in lesson 3, before anything is rented in lesson 4.

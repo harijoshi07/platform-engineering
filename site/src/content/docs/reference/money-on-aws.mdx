@@ -1,0 +1,42 @@
+---
+title: Money on AWS
+description: The free plan's rules, what Dristi's server costs per month, and what a budget alarm can and can't do.
+sidebar:
+  order: 3
+---
+
+From [lesson 3](../../lessons/0003-money-first/).
+
+## The credit and the two plans ([AWS](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html))
+
+| | Free plan | Paid plan |
+|---|---|---|
+| Signup credit | $100 | $100 |
+| Extra credit | up to $100, $20 per activity | |
+| Ends | after 6 months or when credit is used, whichever first | doesn't end |
+| Then | account closes; data deleted after 90 days | your card pays after the credit |
+| Upgrade | anytime; leftover credit carries over | |
+
+## Dristi's server, per month (Mumbai `ap-south-1`, prices from 2026-12-01)
+
+| Piece | Price | × 730 h or 20 GB | Month |
+|---|---|---|---|
+| `t4g.small` (2 vCPU, 2 GiB, Arm) | $0.0112 / h | 730 h | $8.18 |
+| Public IPv4 (in use **or idle**) | $0.005 / h | 730 h | $3.65 |
+| EBS `gp3` disk (charged by size, not use) | $0.0912 / GB-month | 20 GB | $1.82 |
+| **Total** | | | **≈ $13.65** |
+
+Not included: network traffic, tax, Unlimited-mode CPU surplus. Bigger options: `t3.small` (Intel, 2 GiB) $0.0224 / h, `t4g.medium` (Arm, 4 GiB) $0.0224 / h. You can change the type later, but only while the instance is stopped ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-resize.html)).
+
+## Budget alarm ([AWS Budgets](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-managing-costs.html))
+
+- Emails on **actual** or **forecasted** spend over an amount you set.
+- Free for plain alert budgets ([pricing](https://aws.amazon.com/aws-cost-management/aws-budgets/pricing/)).
+- Lags: updated up to 3 times a day, typically 8–12 hours apart.
+- Only warns; stops nothing.
+- Console: Billing and Cost Management → Budgets → Create budget → Use a template (simplified) → Monthly cost budget.
+
+## Habits
+
+- Release any public address you don't use: idle ones cost the same as used ones.
+- Decide on the paid plan before Dristi goes live, or the account closes at month six.

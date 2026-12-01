@@ -1,0 +1,177 @@
+---
+title: '3 · Money first'
+description: What the $100 credit really is, what Dristi's server will cost each month, and a budget alarm before anything is rented.
+sidebar:
+  label: '3 · Money first'
+  order: 3
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 3 bricks · ≈30 min">
+**what the credit is** → **how AWS charges** → **the budget alarm**. Win: you work out Dristi's monthly bill yourself, and a budget alarm on your account will email you before the money surprises you.
+</Aside>
+
+## First, from memory
+
+<Think id="pe-l3-recall-dns" prompt="Someone types https://dristi.example.com. What does DNS give the browser, and what decides the port?" revealLabel="Check">
+DNS gives an address (from an `A` record, IPv4). DNS never gives a port. With no port written, the scheme decides: `https` means `443`. ([Lesson 2](../0002-addresses-ports-and-dns/))
+</Think>
+
+<Think id="pe-l3-recall-public" prompt="In lesson 1, curl -4 ifconfig.me printed an address. Whose address was it, the laptop's or the router's, and why couldn't your friend use it to reach your server?" revealLabel="Check">
+The router's. The laptop only has a private address (`192.168.x.x`). The router shares its one public address with every device in the house (NAT). A request arriving from outside matches no conversation a device started, so the router doesn't know which device to hand it to and it goes nowhere. ([Lesson 1](../0001-why-your-laptop-is-not-a-server/#brick-2--private-address-public-address))
+</Think>
+
+## The problem
+
+Lesson 4 rents a computer that runs day and night. AWS charges for it by the hour, whether anyone uses Dristi or not. You have a credit. Before you rent anything, you should know three things: what the credit really covers, what Dristi will cost per month, and how you'll find out if something costs more than you planned.
+
+## Brick 1 · What the $100 credit really is
+
+From AWS's own docs ([AWS Free Tier](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html)):
+
+- **The credit.** "If you are new to AWS, you receive USD $100 in credits after you create an account." You can earn up to $100 more: "Each activity earns USD $20 in credits", and one of the activities is setting up a cost budget, which you'll do today ([activities](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans-activities.html)).
+- **Two plans.** A new account is on the **free plan** or the **paid plan**. The free plan "ends after six months or when your credits are fully used - whichever occurs first."
+- **What happens then.** This is the part that matters for a live app: "After your free account plan expires, your account closes automatically, and you lose access to your resources and data. AWS retains your content for 90 days before permanently deleting your account."
+- **The way out.** You can upgrade to the paid plan, and "Any remaining credits from your free account plan are automatically applied to future AWS bills." On the paid plan, "Account doesn't close when credits are depleted". Your card is charged instead.
+
+So on the free plan, Dristi has a built-in end date. That's fine while you learn. It is not fine for a library that relies on it.
+
+<Aside type="caution" title="A decision for later, written down now">
+Before Dristi goes live (lesson 13), you'll choose: upgrade to the paid plan (Dristi keeps running, your card pays after the credits are used), or stay on the free plan and accept that the account closes. Upgrading isn't needed for lessons 4–12.
+</Aside>
+
+## Brick 2 · How AWS charges
+
+AWS bills each piece separately, mostly by time. These are the three pieces Dristi's server needs. The prices are for the Mumbai region (`ap-south-1`), the closest to you, taken from AWS's published price list on 2026-12-01. Prices differ by region; lesson 4 covers regions.
+
+| Piece | What it is | Price |
+|---|---|---|
+| **Instance** `t4g.small` | the computer: 2 vCPU, 2 GiB memory | $0.0112 per hour |
+| **Public IPv4 address** | the fixed address from lesson 1's list of requirements | $0.005 per hour, "In-use" or "Idle" |
+| **Disk** (EBS `gp3`) | the computer's storage | $0.0912 per GB-month of "provisioned storage" |
+
+Three things to notice in that table:
+
+1. **An address costs money even when nothing uses it.** AWS's price list has the same price for an "Idle public IPv4 address" as for an in-use one. Forget an address after deleting the server, and you keep paying.
+2. **Disk is charged by size, not by use.** It says *provisioned*: you pay for the 20 GB you ask for, even if only 3 GB hold anything.
+3. **`t4g` is Arm, not Intel.** `t4g` runs on AWS Graviton (Arm64) processors ([AWS instance types](https://docs.aws.amazon.com/ec2/latest/instancetypes/gp.html)). It is half the price of the Intel `t3.small` ($0.0224 per hour) with the same 2 GiB. Java runs fine on Arm. It will matter in lessons 7–8, when Dristi gets packaged for this machine.
+
+One more line in the docs: `t4g` instances "launch in Unlimited mode by default". If the CPU stays busy for a long time, "the instance is billed for the additional usage at a flat additional rate per vCPU-hour" ([AWS: Unlimited mode](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/burstable-performance-instances-unlimited-mode-concepts.html)). An admin-only Dristi will sit mostly idle, but a bug that spins the CPU would show up on the bill. That is one more reason for Brick 3.
+
+A month is about 730 hours (365 × 24 ÷ 12). You'll do the sum yourself in the hands-on.
+
+<Aside type="note" title="Why t4g.small, and not bigger?">
+2 GiB has to hold Dristi's JVM, Postgres, and a little more. That may be tight. The docs say you can change the size later: "you can resize your instance by changing its instance type", though "You must stop your instance before you can change its instance type" ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-resize.html)). We start small and measure. `t4g.medium` (4 GiB) is $0.0224 per hour if we need it.
+</Aside>
+
+> 📖 **Primary source:** [AWS: Free Tier plans](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html). It is short; read all of it (about 10 min). It's the page that decides whether Dristi stays up.
+
+## Brick 3 · A budget alarm is a smoke alarm, not a fuse
+
+An **AWS Budget** watches what your account costs and emails you. A *monthly cost budget* "notifies you if you exceed, or are forecasted to exceed, the budget amount" ([AWS: budget templates](https://docs.aws.amazon.com/cost-management/latest/userguide/budget-templates.html)). *Forecasted* means it can warn you before the money is spent: "You can choose to be alerted for both actual (after accruing) and forecasted (before accruing) spends" ([AWS: managing costs with budgets](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-managing-costs.html)).
+
+A plain alert budget costs nothing: "You can monitor and receive notifications on your budgets free of charge" ([AWS Budgets pricing](https://aws.amazon.com/aws-cost-management/aws-budgets/pricing/)).
+
+Two limits to know:
+
+- **It's slow.** "AWS Budgets information is updated up to three times a day. Updates typically occur 8–12 hours after the previous update." A runaway bug can cost several hours of money before the email arrives.
+- **It only warns.** It emails you and nothing more: it doesn't stop anything. You still have to act.
+
+That is why it's a smoke alarm and not a fuse. It's still the cheapest protection there is, and it goes on before anything is rented.
+
+## Hands-on
+
+All of this is in the AWS console in your browser. Nothing here costs money.
+
+<Steps>
+
+1. **Find your plan and credits.** Sign in to the [AWS console](https://console.aws.amazon.com/). The docs say free-plan accounts can see "expiration date, credit balance, and days remaining" on the Console Home page and in Billing and Cost Management.
+
+   <Think id="pe-l3-plan" prompt="Which plan is your account on, how much credit is left, and when does the free plan end? (No account ID or card details here: this answer is synced to your gist.)" />
+
+2. **Work out Dristi's monthly bill.** Use the prices in Brick 2, 730 hours a month, and a 20 GB disk.
+
+   <Think id="pe-l3-bill" prompt="Write the sum for each of the three pieces, the monthly total, and how many months $100 lasts. Then: on the free plan, what ends first, the credit or the six months?" revealLabel="Compare">
+   Instance: 0.0112 × 730 = **$8.18**. Address: 0.005 × 730 = **$3.65**. Disk: 0.0912 × 20 = **$1.82**. Total about **$13.65 a month**. $100 lasts about 7.3 months, so on the free plan the **six months end first**: the account would close in month 6 with about $18 of credit unused. The other small charges (for example network traffic, tax lines) aren't in this sum. The alarm is there to catch those.
+   </Think>
+
+3. **Look for the $20 activity.** On Console Home, find the **Explore AWS** widget. "Set up a cost budget using AWS Budgets" is listed as one of the activities that earn $20 ([AWS](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans-activities.html)). If it's there, start the budget from it. I couldn't confirm whether starting from the widget is what counts, so use it if you see it.
+
+4. **Create the budget.** In the console search bar, open **Billing and Cost Management**, then **Budgets**, then **Create budget**. Choose **Use a template (simplified)** and the **Monthly cost budget** template. Set:
+   - the amount: **$15**, a little above your estimate, so the alarm means "something is different from the plan";
+   - your email address as the recipient.
+
+   Then choose **Create budget**.
+
+   <Think id="pe-l3-thresholds" prompt="Before you press Create: the template screen describes when it will email you. Copy what it says (the percentages, and whether 'actual' or 'forecasted'). I couldn't find this in the docs, so your screen is the source." />
+
+5. **Check what it counts.** Open your new budget and look for its settings about **charge types** or **credits**. The docs list "Credit" as a charge type, but don't say whether a new budget counts it by default.
+
+   <Think id="pe-l3-credits-counted" prompt="Does your budget include or exclude credits? If credits are subtracted, the budget may show $0 spent all month. Is that what you want from an alarm? Why or why not?" />
+
+</Steps>
+
+Not sure what you're looking at on an AWS screen? Paste what it says in the chat and **ask**. Your teacher (Claude) will read it with you. Leave out your account ID and card details.
+
+## Check yourself
+
+<Quiz
+  question="Your account is on the free plan. What happens when month six ends?"
+  options={[
+    'Your card is charged for the extra use',
+    'The account closes and access is lost',
+    'Nothing changes while credit remains',
+  ]}
+  answer={1}
+>
+"After your free account plan expires, your account closes automatically, and you lose access to your resources and data." Credit left over doesn't keep it open. Upgrading to the paid plan does.
+</Quiz>
+
+<Quiz
+  question="You delete the server but keep its public IPv4 address. What does it cost?"
+  options={[
+    'Nothing, since no server is using it',
+    'Only the price of the next DNS lookup',
+    'Still $0.005 for every hour it is kept',
+  ]}
+  answer={2}
+>
+AWS's price list charges $0.005 per hour for an "Idle public IPv4 address", the same as for one in use. Release addresses you no longer need.
+</Quiz>
+
+<Quiz
+  question="A bug starts burning CPU at 9 am. By 3 pm, no budget email has come. Why?"
+  options={[
+    'Budget data can lag by 8 to 12 hours',
+    'Budget alarms only send emails at night',
+    'Arm instances are never charged for CPU',
+  ]}
+  answer={0}
+>
+"AWS Budgets information is updated up to three times a day. Updates typically occur 8–12 hours after the previous update." A budget is a smoke alarm with a delay, not a fuse.
+</Quiz>
+
+<Quiz
+  question="Why does this course pick t4g.small over t3.small for Dristi?"
+  options={[
+    't3.small has less memory for the JVM',
+    'Same 2 GiB memory at half the hourly price',
+    'Only t4g instances get a public address',
+  ]}
+  answer={1}
+>
+Both have 2 GiB. In Mumbai `t4g.small` is $0.0112 per hour and `t3.small` is $0.0224. The catch: `t4g` is Arm, which matters when Dristi is packaged (lessons 7–8).
+</Quiz>
+
+## Your turn
+
+<Think id="pe-l3-teachback" prompt="In 3–4 sentences, explain to a friend with a new AWS account: what their $100 really buys, the one date they must not miss, what an idle address costs, and what a budget alarm can and can't do." revealLabel="Compare with a model answer">
+*Model answer:* The $100 is credit, and on the free plan it lasts six months or until it's used, whichever comes first. Then the account closes and everything in it is lost unless you've upgraded to the paid plan, where leftover credit carries over. A public IPv4 address costs $0.005 an hour even when it's idle, so release ones you don't use. A budget alarm emails you when spending passes, or is forecast to pass, an amount you set. It's free, but it can lag 8–12 hours and it doesn't stop anything.
+</Think>
+
+The short version lives on the reference sheet: [Money on AWS](../../reference/money-on-aws/).
+
+**Next:** Lesson 4, renting the computer: choosing a region, launching the `t4g.small`, giving it an Elastic IP, and seeing what happens when you knock on a door that isn't open yet.

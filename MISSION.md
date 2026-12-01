@@ -18,7 +18,7 @@ Put Dristi (the library-management app: a Kotlin/Spring Boot backend with the Re
 - Dristi is live on AWS, and Hari can debug it from a written runbook.
 
 ## Constraints
-- Budget: the $100 AWS credit.
+- Budget: the $100 AWS credit. On the AWS free plan the account closes after six months or when credit runs out; going live needs a decision on the paid plan (lesson 13).
 - Only what Dristi's admin-only launch needs.
 - Lessons are read first, then done (confirmed 2026-12-01).
 - No keys, tokens, IP addresses or server details in the public course repo.

@@ -28,6 +28,30 @@
   CAP_NET_BIND_SERVICE for ports below 1024. Use for: why Dristi stays on 8080 behind a proxy.
 - macOS `man 5 hosts`
   The hosts file feeds getaddrinfo alongside DNS. Use for: local names, dig vs curl.
+- [AWS: Free Tier plans](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html)
+  Free vs paid plan; free plan ends at 6 months or when credit is used, then the account closes. Use for: lesson 3, the go-live decision.
+- [AWS: Free Tier activities](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans-activities.html)
+  $20 per activity, up to $100 extra. Use for: lesson 3.
+- [AWS Budgets: managing costs](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-managing-costs.html) and [templates](https://docs.aws.amazon.com/cost-management/latest/userguide/budget-templates.html)
+  Actual vs forecasted alerts, update lag 8–12 h. Use for: the budget alarm.
+- [AWS Budgets pricing](https://aws.amazon.com/aws-cost-management/aws-budgets/pricing/)
+  Plain alert budgets are free.
+- [AWS price list API (bulk files)](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonVPC/current/ap-south-1/index.json)
+  Machine-readable prices per region (AmazonEC2, AmazonVPC). Use for: every price quoted. Re-fetch before quoting; prices change.
+- [AWS: burstable instances](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/burstable-performance-instances.html) and [Unlimited mode](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/burstable-performance-instances-unlimited-mode-concepts.html)
+  T-family baseline and CPU credits; T4g is Unlimited by default. Use for: lessons 3–4.
+- [AWS: general purpose instance types](https://docs.aws.amazon.com/ec2/latest/instancetypes/gp.html)
+  T4g is Graviton (Arm64). Use for: instance choice, image architecture (lessons 7–8).
+- [AWS: change the instance type](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-resize.html)
+  Resize later; the instance must be stopped. Use for: if 2 GiB is too small.
+- [AWS: Regions](https://docs.aws.amazon.com/global-infrastructure/latest/regions/aws-regions.html)
+  ap-south-1 = Mumbai; pick a region close to users. Use for: lesson 4.
+- [Let's Encrypt: challenge types](https://letsencrypt.org/docs/challenge-types/) and [FAQ](https://letsencrypt.org/docs/faq/)
+  HTTP-01 only on port 80; certificates valid 90 days. Use for: lesson 6.
+- [Spring Boot: embedded web server how-to](https://docs.spring.io/spring-boot/how-to/webserver.html)
+  server.ssl.*, running behind a front-end proxy. Use for: lesson 6.
+- [DuckDNS FAQ](https://www.duckdns.org/faqs.jsp)
+  Free dynamic DNS; update call takes an optional ip. Use for: Dristi's name (lesson 13). No TXT records documented, so plan on the HTTP-01 challenge.
 - [Python docs: http.server](https://docs.python.org/3/library/http.server.html)
   The one-line test server; the docs say it is not for production. Use for: lesson 1 hands-on.
 - [AWS: What is Amazon EC2? (concepts)](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/concepts.html)
@@ -63,4 +87,6 @@ Hari wants communities listed (confirmed 2026-12-01).
 ## Gaps
 
 - Postgres backup and restore (pg_dump / pg_restore docs) not yet verified. Needed for lesson 9.
-- AWS Budgets and Session Manager docs not yet verified. Needed for lessons 3–4.
+- Session Manager docs not yet verified. Needed for lesson 5.
+- Whether a new cost budget counts credits by default: not in the docs; Hari to report from the console.
+- Data transfer out pricing not yet fetched.
