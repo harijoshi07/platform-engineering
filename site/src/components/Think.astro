@@ -26,6 +26,8 @@ const hasAnswer = Astro.slots.has('default');
   let gist: Promise<Gist | null> | null = null;
 
   const token = () => { try { return localStorage.getItem(TOKEN_KEY); } catch { return null; } };
+  // A GitHub token pasted into an answer must never be synced to the gist.
+  const looksLikeToken = (text: string) => /\b(github_pat_|gh[pousr]_)[A-Za-z0-9_]{20,}/.test(text);
 
   async function gh(path: string, init: RequestInit = {}) {
     const res = await fetch(`https://api.github.com${path}`, {
@@ -70,6 +72,7 @@ const hasAnswer = Astro.slots.has('default');
       const push = async () => {
         const text = ta.value.trim();
         if (!text) return;
+        if (looksLikeToken(text)) { say('This looks like a GitHub token, so it was not synced. Delete it from the box.'); return; }
         try {
           const g = await loadGist();
           if (!g) return;
@@ -89,6 +92,9 @@ const hasAnswer = Astro.slots.has('default');
         say('Saved in this browser only.');
         connect.hidden = false;
       } else {
+        // Always allow replacing a token, e.g. after GitHub revokes one.
+        connect.textContent = 'Change token';
+        connect.hidden = false;
         say('Loading…');
         loadGist().then((g) => {
           if (!g) return;
@@ -106,9 +112,12 @@ const hasAnswer = Astro.slots.has('default');
       });
       reveal?.addEventListener('click', () => { if (ans) ans.hidden = false; reveal.hidden = true; });
       connect.addEventListener('click', () => {
-        const t = prompt('Paste a GitHub fine-grained token with "Gists: Read and write" access. It stays in this browser.');
-        if (!t?.trim()) return;
-        try { localStorage.setItem(TOKEN_KEY, t.trim()); } catch {}
+        const t = prompt('Paste a GitHub fine-grained token with "Gists: Read and write" access. It stays in this browser. Leave empty to disconnect.');
+        if (t === null) return;
+        try {
+          if (t.trim()) localStorage.setItem(TOKEN_KEY, t.trim());
+          else localStorage.removeItem(TOKEN_KEY);
+        } catch {}
         location.reload();
       });
     }
