@@ -1,0 +1,47 @@
+---
+title: Renting a computer
+description: Dristi's EC2 launch settings, what each instance state costs, and how an Elastic IP keeps the address fixed.
+sidebar:
+  order: 4
+---
+
+From [lesson 4](../../lessons/0004-renting-a-computer/).
+
+## Dristi's launch settings
+
+| Setting | Value |
+|---|---|
+| Region | Asia Pacific (Mumbai) `ap-south-1` (check the menu, top right) |
+| Name | `dristi` |
+| Image (AMI) | Amazon Linux 2023, **64-bit (Arm)** |
+| Instance type | `t4g.small` (Graviton Arm64, 2 vCPU, 2 GiB) |
+| Key pair | none for now (lesson 5) |
+| Network | default network, **no inbound "Allow … traffic" ticked** |
+| Storage | 20 GiB `gp3` |
+
+## States and what they cost ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-lifecycle.html))
+
+| State | Instance | Disk | Undo? |
+|---|---|---|---|
+| running | billed per second, even idle | billed | stop |
+| stopped | not billed | billed | start |
+| terminated | not billed | root disk deleted by default | **never** |
+
+## Addresses
+
+| Address | Where it comes from | Changes when |
+|---|---|---|
+| private | the subnet's range | stays with the instance |
+| automatic public IPv4 | given at launch in the default network | released on stop, hibernate, terminate, or when an Elastic IP is attached |
+| Elastic IP | allocated to your account | only when you release it |
+
+- Elastic IP console path: EC2 → Network & Security → Elastic IPs → Allocate; then Actions → Associate Elastic IP address → Resource type: Instance.
+- Charged in use **or** idle ($0.005 / h). Default quota: 5 per region.
+- Never put the real address in a public repo or answer box.
+
+## Reading a curl failure
+
+| Output | Means |
+|---|---|
+| `curl: (7) … Couldn't connect to server`, instantly | the machine replied: nothing listens on that port |
+| `curl: (28) Connection timed out after … ms` | no reply at all: dropped on the way (closed door, wrong address) |

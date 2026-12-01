@@ -29,3 +29,5 @@
 - 2026-12-01: AWS free plan closes the account at 6 months or when credit runs out (verified). Split old lesson 3 into 3 "Money first" and 4 "Renting a computer"; course is now 13 lessons. Paid-plan decision goes in lesson 13.
 - 2026-12-01: lesson 3 written. Hari's console reports are needed for: budget template thresholds (`pe-l3-thresholds`), whether budgets count credits (`pe-l3-credits-counted`). Use them in lesson 4.
 - Planned instance: t4g.small (Arm64) in ap-south-1. Images must be arm64 (lessons 7–8). 2 GiB may be tight for JVM + Postgres; measure, resize to t4g.medium if needed.
+- 2026-12-02: Hari asked for lesson 4 with lesson 3 barely done (only filler in `pe-l3-bill`; budget unconfirmed; NAT recall unanswered). Lesson 4 starts with a "no budget, no launch" gate and repeats the NAT recall. Ask in chat whether the budget exists.
+- Lesson 4 launches without a key pair (plan: Session Manager in lesson 5; needs an IAM instance role, so lesson 5 must touch IAM lightly before lesson 12). Unverified for lesson 5: wizard's default SSH rule, default VPC CIDR, whether no inbound rules = all inbound blocked.

@@ -1,0 +1,230 @@
+---
+title: '4 · Renting a computer'
+description: Pick a region, launch Dristi's server on EC2, give it an address that never changes, and knock on a door that isn't open yet.
+sidebar:
+  label: '4 · Renting a computer'
+  order: 4
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 3 bricks · ≈40 min">
+**region and image** → **what you pay for in each state** → **an address that stays put**. Win: a computer of yours runs in Mumbai with a fixed public address, and you see what knocking on its closed doors looks like.
+</Aside>
+
+<Aside type="danger" title="Stop here if lesson 3 isn't done">
+From this lesson on, things cost money by the hour. Before you launch anything, open **Billing and Cost Management → Budgets** and check that your monthly cost budget from [lesson 3](../0003-money-first/) is listed with your email on it. No budget, no launch.
+</Aside>
+
+## First, from memory
+
+<Think id="pe-l4-recall-idle" prompt="You stop using a public IPv4 address but keep it in your account. What does it cost per hour, and why does lesson 3 say to release it?" revealLabel="Check">
+$0.005 per hour, the same as an address in use. AWS charges for "Idle" public IPv4 addresses too, so a forgotten one keeps costing money. ([Lesson 3](../0003-money-first/))
+</Think>
+
+<Think id="pe-l4-recall-nat" prompt="At home, a request from outside arrives at your router's public address and goes nowhere. In one sentence: why?" revealLabel="Check">
+The router shares one public address among many devices, and its NAT only knows where to send replies to conversations started from inside. A new request from outside matches nothing, so the router can't tell which device it's for. ([Lesson 1](../0001-why-your-laptop-is-not-a-server/#brick-2--private-address-public-address))
+</Think>
+
+## The problem
+
+[Lesson 1](../0001-why-your-laptop-is-not-a-server/#brick-3--what-a-place-to-deploy-must-have) said a place to deploy needs three things: **always on**, **a public address that doesn't change**, and **doors you control**. Today you rent a computer that gives you the first two. The third is lesson 5, so today every door stays shut on purpose.
+
+## Brick 1 · Where, and starting from what
+
+**An instance** is a virtual computer you rent from EC2 ([AWS: EC2 concepts](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/concepts.html)). You choose four things when you launch it:
+
+| Choice | For Dristi | Why |
+|---|---|---|
+| **Region**: which data centre area | Asia Pacific (Mumbai), `ap-south-1` | "you can lower network latency when you select a Region that is close to the majority of your users" ([AWS: Regions](https://docs.aws.amazon.com/global-infrastructure/latest/regions/aws-regions.html)). Lesson 3's prices were for Mumbai. |
+| **Image (AMI)**: the disk the computer starts from, with an operating system on it | Amazon Linux 2023, **64-bit (Arm)** | AWS's own Linux, "provided at no additional charge" ([AWS](https://docs.aws.amazon.com/linux/al2023/ug/what-is-amazon-linux.html)). Arm because `t4g` runs on Graviton (Arm64) processors; an Intel (x86) image won't run on it. |
+| **Instance type**: size of the computer | `t4g.small` | 2 vCPU, 2 GiB, $0.0112 per hour ([lesson 3](../0003-money-first/#brick-2--how-aws-charges)). |
+| **Storage**: the disk | 20 GiB `gp3` | room for the system, Dristi, and its database. $1.82 a month. |
+
+One more reason for Amazon Linux 2023: it's on AWS's list of images where the Systems Manager agent is usually already installed ([AWS](https://docs.aws.amazon.com/systems-manager/latest/userguide/ami-preinstalled-agent.html)). That agent is one way of getting into the server without opening a door, and lesson 5 uses it.
+
+The region is a choice you live with. An instance, its disk and its address all belong to one region. When you look for them later, check that the console's region menu (top right) says **Mumbai**.
+
+## Brick 2 · Running, stopped, terminated
+
+An instance moves between states, and each one costs differently ([AWS: instance lifecycle](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-lifecycle.html)):
+
+| State | The instance | The disk | Can you go back? |
+|---|---|---|---|
+| **running** | billed "for each second, with a one-minute minimum", "even if it remains idle" | billed | yes, stop it |
+| **stopped** | "You are not charged for usage" | "Charges are incurred for the storage of any Amazon EBS volumes" | yes, start it |
+| **terminated** | not billed | the root disk is deleted by default | **no.** "Terminating an instance is permanent and irreversible." ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/terminating-instances.html)) |
+
+So **stop** is a pause button that still costs a little (disk, and the address from Brick 3). **Terminate** is the delete button. Once Dristi's data lives on this disk, terminate also deletes the data. Lesson 10 makes sure there's a copy somewhere else first.
+
+## Brick 3 · An address that stays put
+
+When you launch into your account's default network, "we assign it a public IP address by default" ([AWS: instance addressing](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-instance-addressing.html)). That sounds like requirement two is solved. It isn't:
+
+> "We release the public IP address when the instance is stopped, hibernated, or terminated."
+
+Stop the server once to save money or resize it, and it comes back at a **new** address. Your DNS record would then point at a stranger.
+
+An **Elastic IP** fixes this. It is a public address you allocate to your account and attach to an instance: "An Elastic IP address is static; it does not change over time" ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/elastic-ip-addresses-eip.html)). It stays yours until you release it. Two facts from the same docs:
+
+- Attaching it replaces the automatic one: "We release the public IP address when you associate an Elastic IP address with the instance." You pay for one address, not two.
+- It costs money whether attached or not: "There is a charge for all Elastic IP addresses whether they are in use ... or idle". That's lesson 3's $3.65 a month.
+
+The instance also has a **private** address, taken "from the CIDR range of the subnet". It is like your laptop's `192.168.1.88`: it only means something inside AWS's network.
+
+Here is the difference from your home router. At home, one public address is shared by every device, so the router can't tell who an incoming request is for. An Elastic IP is attached to **one** instance, so there's no question which machine it is for. If a request still doesn't get through, something else is stopping it.
+
+<Stepper
+  caption="Why a plain public IP breaks your DNS record, and an Elastic IP doesn't. Step through with the buttons or ← →."
+  steps={[
+    {
+      title: 'Launch: AWS hands out a public IP',
+      art: `  DNS:  dristi.example.com  A  203.0.113.10
+                                   │
+                                   ▼
+  instance  (running)   public 203.0.113.10   private (from the subnet)`,
+      note: 'Works: the name points at the address the instance has.',
+    },
+    {
+      title: 'Stop and start the instance',
+      art: `  DNS:  dristi.example.com  A  203.0.113.10   ──▶  (nobody, or someone else)
+
+  instance  (running)   public 203.0.113.77   private (unchanged)`,
+      note: '"We release the public IP address when the instance is stopped." The record now points at an address you no longer have.',
+    },
+    {
+      title: 'With an Elastic IP',
+      art: `  DNS:  dristi.example.com  A  203.0.113.50
+                                   │
+                                   ▼
+  Elastic IP 203.0.113.50  (yours until you release it)
+                                   │  associated with
+                                   ▼
+  instance  (stopped, started, resized … still here)`,
+      note: 'The address belongs to your account, not to one run of the instance. Stop and start as often as you like.',
+    },
+  ]}
+/>
+
+(All addresses above are [documentation addresses](https://www.rfc-editor.org/rfc/rfc5737). Yours will be real; keep them out of anything public, including this site's answer boxes.)
+
+> 📖 **Primary source:** [AWS: Elastic IP addresses](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/elastic-ip-addresses-eip.html) (about 10 min), then the "Public IPv4 addresses" part of [instance addressing](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-instance-addressing.html).
+
+## Hands-on
+
+Everything below is in the AWS console, with the region set to **Asia Pacific (Mumbai)** (top right). I can't see your account, so I can't show you my output for these steps. Read your screen carefully, and paste anything confusing into the chat.
+
+<Steps>
+
+1. **Check the budget** (see the red box at the top). On Console Home, the **Explore AWS** widget lists "launch an EC2 instance" as a $20 activity ([AWS](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans-activities.html)). If it's there, start from it.
+
+2. **Launch the instance.** EC2 → **Launch instance**. The wizard has these sections ([AWS: launch wizard](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-launch-instance-wizard.html)):
+   - **Name and tags:** `dristi`.
+   - **Application and OS Images:** Amazon Linux 2023, architecture **64-bit (Arm)**.
+   - **Instance type:** `t4g.small`.
+   - **Key pair (login):** choose **Proceed without a key pair (not recommended)**. Lesson 5 compares the ways in, and the one we'll start with needs no key file lying on your laptop. If that turns out wrong, relaunching costs cents.
+   - **Network settings:** keep the default network. If any box saying **Allow … traffic from** is ticked, **untick it**. No doors today.
+   - **Configure storage:** **20** GiB, **gp3**.
+
+   Then **Launch instance**. Open the instance list and wait until **Instance state** says **Running**.
+
+   <Think id="pe-l4-before-eip" prompt="Select the instance. What does the console show for 'Private IPv4 address' and 'Public IPv4 address'? Don't paste the public one; describe it (does it look private or public by lesson 1's rules?) and paste only the first two numbers of the private one." />
+
+3. **Allocate an Elastic IP.** EC2 → **Network & Security → Elastic IPs** → **Allocate Elastic IP address** → **Allocate**.
+
+4. **Attach it.** Select the new address → **Actions → Associate Elastic IP address**. For **Resource type**, choose **Instance**, pick `dristi`, and **Associate**.
+
+   <Think id="pe-l4-after-eip" prompt="Look at the instance again. Which of its two addresses changed, and to what (describe, don't paste)? Which AWS sentence predicted that?" revealLabel="Compare">
+   The public IPv4 address is now the Elastic IP; the old automatic one is gone. "We release the public IP address when you associate an Elastic IP address with the instance." The private address didn't change.
+   </Think>
+
+5. **Knock on the door.** On your laptop, with `<EIP>` replaced by your Elastic IP:
+
+   ```console
+   $ curl -sS -m 5 http://<EIP>/
+   ```
+
+   `-m 5` gives up after 5 seconds. Here are two failures I captured on my side, so you can tell them apart. Nothing listening on a port of a machine that answered (like lesson 2's port 80):
+
+   ```text
+   curl: (7) Failed to connect to localhost port 9 after 0 ms: Couldn't connect to server
+   ```
+
+   And no answer at all, using a documentation address that goes nowhere:
+
+   ```text
+   curl: (28) Connection timed out after 5004 milliseconds
+   ```
+
+   <Think id="pe-l4-knock" prompt="Predict first: (7) right away, or (28) after 5 seconds? Then run it. Which did you get, and what does that say about whether anything at your Elastic IP answered at all?" revealLabel="Compare">
+   I expect `(28) Connection timed out`: no answer at all, not even "nobody is listening here". Something between your laptop and the instance is dropping the request without a reply. That something is the doors you didn't open in step 2, and it's lesson 5. If you got `(7)` instead, tell me in the chat.
+   </Think>
+
+6. **Decide: keep it running or stop it.** Running costs about $0.45 a day in total (lesson 3's $13.65 ÷ 30). Stopped, you only pay for the disk and the Elastic IP, and the Elastic IP keeps the address the same when you start it again. Either is fine. **Don't terminate it.**
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="You stop and start an instance that has no Elastic IP. What happens to its public IPv4?"
+  options={[
+    'It keeps the same public address as before',
+    'It is released and a new one is handed out',
+    'It turns into a private address inside AWS',
+  ]}
+  answer={1}
+>
+"We release the public IP address when the instance is stopped, hibernated, or terminated." When the instance starts again it gets a different one, and any DNS record pointing at the old one breaks.
+</Quiz>
+
+<Quiz
+  question="Why did we choose the 64-bit (Arm) image for Dristi's server?"
+  options={[
+    'Because t4g runs on Graviton Arm processors',
+    'Because Arm images get a free Elastic IP',
+    'Because x86 images cost more in Mumbai',
+  ]}
+  answer={0}
+>
+`t4g` is AWS Graviton (Arm64), so it needs an Arm image. The image itself is free either way: AL2023 is "provided at no additional charge".
+</Quiz>
+
+<Quiz
+  question="The instance is stopped for a month. What are you still billed for?"
+  options={[
+    'Nothing, since stopped means switched off',
+    'The full instance hours, as if it ran',
+    'The disk and the Elastic IP, but no hours',
+  ]}
+  answer={2}
+>
+"You are not charged for usage ... when it is `stopped`. Charges are incurred for the storage of any Amazon EBS volumes." And Elastic IPs are charged "whether they are in use ... or idle".
+</Quiz>
+
+<Quiz
+  question="curl to your Elastic IP waits 5 seconds and prints (28). What does that tell you?"
+  options={[
+    'Dristi crashed while handling the request',
+    'Nothing at the address replied at all',
+    'The Elastic IP was released by AWS',
+  ]}
+  answer={1}
+>
+A timeout means no reply of any kind came back, not even "nothing is listening on this port", which would have been the instant `(7)`. Something is dropping the request: the closed doors. Lesson 5 opens them.
+</Quiz>
+
+## Your turn
+
+<Think id="pe-l4-teachback" prompt="In 3–4 sentences, explain to a friend why your Dristi server needs an Elastic IP and not just the public IP AWS gives at launch, what stop and terminate each cost you, and why your curl timed out." revealLabel="Compare with a model answer">
+*Model answer:* The public IP from launch is released whenever the instance stops, so after a restart it would have a new address and my DNS record would point at nothing. An Elastic IP belongs to my account until I release it, so the address stays the same; it costs $0.005 an hour, used or idle. Stopping pauses the instance charge but I still pay for the disk and the Elastic IP; terminating is permanent and deletes the root disk. My curl timed out because no doors are open yet, so the request was dropped without any reply.
+</Think>
+
+Stuck on a screen in the console, or something didn't match? **Ask in the chat.** Your teacher (Claude) can walk through any step with you.
+
+The short version lives on the reference sheet: [Renting a computer](../../reference/renting-a-computer/).
+
+**Next:** Lesson 5, doors: what is silently dropping your request (security groups), how to open exactly ports 80 and 443, and how to get a shell on the server without leaving port 22 open to the world.

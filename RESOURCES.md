@@ -44,6 +44,16 @@
   T4g is Graviton (Arm64). Use for: instance choice, image architecture (lessons 7–8).
 - [AWS: change the instance type](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-resize.html)
   Resize later; the instance must be stopped. Use for: if 2 GiB is too small.
+- [AWS: instance lifecycle](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-lifecycle.html) and [terminating](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/terminating-instances.html)
+  What each state bills; terminate is irreversible and deletes the root disk by default. Use for: lesson 4.
+- [AWS: launch instance wizard](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-launch-instance-wizard.html)
+  The wizard's sections; "Proceed without a key pair". Use for: lesson 4.
+- [AWS: Elastic IPs, working with](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/working-with-eips.html)
+  Allocate, associate, quota of 5 per region. Use for: lesson 4.
+- [Amazon Linux 2023](https://docs.aws.amazon.com/linux/al2023/ug/what-is-amazon-linux.html) and [SSM Agent preinstalled AMIs](https://docs.aws.amazon.com/systems-manager/latest/userguide/ami-preinstalled-agent.html)
+  AL2023 is free; SSM Agent usually preinstalled. Use for: lessons 4–5.
+- [AWS: security groups](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-security-groups.html)
+  Stateful; default group used if none chosen. Use for: lesson 5.
 - [AWS: Regions](https://docs.aws.amazon.com/global-infrastructure/latest/regions/aws-regions.html)
   ap-south-1 = Mumbai; pick a region close to users. Use for: lesson 4.
 - [Let's Encrypt: challenge types](https://letsencrypt.org/docs/challenge-types/) and [FAQ](https://letsencrypt.org/docs/faq/)
