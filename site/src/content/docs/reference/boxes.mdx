@@ -1,0 +1,79 @@
+---
+title: Boxes
+description: Image, container, volume and Compose in one page, with Dristi's compose.yaml and the Docker commands from lesson 7.
+sidebar:
+  order: 7
+---
+
+From [lesson 7](../../lessons/0007-boxes/).
+
+## Words
+
+| Word | Is | Lives until |
+|---|---|---|
+| image | immutable, layered package: OS files, runtime, app, start command | you delete it |
+| container | a running, isolated process started from an image, plus a writable layer | it's removed (its writes go with it) |
+| volume | storage managed by Docker, mounted into containers | you delete it (`docker volume rm`, `down -v`) |
+| bind mount | a server folder mounted into a container | it's yours |
+
+Name `caddy:2.11.9` = repository `caddy`, tag `2.11.9`, from Docker Hub by default. Pin versions.
+
+Arm: the image must match the server (`linux/arm64`). Official images pick it automatically; images you build elsewhere must be built for it.
+
+## Dockerfile ([reference](https://docs.docker.com/reference/dockerfile/))
+
+```dockerfile
+FROM python:3.15-alpine          # start from this image
+WORKDIR /site                    # folder inside the image
+COPY index.html .                # add my file
+EXPOSE 8080                      # a note only; publishes nothing
+CMD ["python", "-m", "http.server", "8080"]   # what runs
+```
+
+## `~/server/compose.yaml`
+
+```yaml
+services:
+  web:
+    build: ./web
+    restart: unless-stopped
+  caddy:
+    image: caddy:2.11.9
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]     # server:container, only Caddy publishes
+    volumes:
+      - ./conf:/etc/caddy           # bind mount: the Caddyfile
+      - caddy_data:/data            # volume: certificates + private keys
+      - caddy_config:/config
+volumes:
+  caddy_data:
+  caddy_config:
+```
+
+`conf/Caddyfile`:
+
+```
+<you>.duckdns.org {
+	reverse_proxy web:8080
+}
+```
+
+Services reach each other by service name.
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `docker compose up -d --build` | build, create, start everything in the background |
+| `docker compose ps` | what's running, and which ports are published |
+| `docker compose logs -f caddy` | follow one service's log (`Ctrl+C` stops watching only) |
+| `docker compose exec caddy sh` | a shell inside a running container |
+| `docker compose down` | remove containers and network, **keep volumes** |
+| `docker compose down -v` | **also delete volumes: never on the server** |
+| `docker run --rm -v notes:/data alpine …` | one-off container with a volume, removed on exit |
+
+## Always on
+
+- `sudo systemctl enable --now docker`: Docker starts at boot.
+- `restart: unless-stopped`: Docker restarts the container, unless you stopped it yourself.
+- `docker` group = root-level access. Only `ec2-user`.

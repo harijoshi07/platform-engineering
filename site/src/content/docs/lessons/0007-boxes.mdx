@@ -1,0 +1,367 @@
+---
+title: '7 · Boxes'
+description: What an image and a container are, why a container forgets everything, how a volume keeps the certificate safe, and one Compose file that runs Caddy and a web app on your server and survives a reboot.
+sidebar:
+  label: '7 · Boxes'
+  order: 7
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈50 min">
+**image** → **container (and what it forgets)** → **volume** → **Compose**. Win: one file, `compose.yaml`, runs Caddy and a web app as containers on your server. `https://<you>.duckdns.org` works, keeps its certificate through a restart, and comes back on its own after you reboot the server.
+</Aside>
+
+<Aside type="caution" title="Needs lesson 6's server">
+The hands-on part uses the `dristi` server, SSH (lesson 5), and your DuckDNS name pointing at the Elastic IP (lesson 6). If you're reading ahead, read it all now and do the hands-on after lesson 6's.
+</Aside>
+
+## First, from memory
+
+<Think id="pe-l7-recall-cert" prompt="Where did Caddy keep the certificate and its private key in lesson 6, and why must that folder survive?" revealLabel="Check">
+In its data directory, `$HOME/.local/share/caddy` (for you, `/home/ec2-user/.local/share/caddy`). If it's lost, Caddy has to ask for a new certificate, and Let's Encrypt allows only 5 for the same name per 7 days. The private key in it is a secret. ([Lesson 6](../0006-trust/#brick-3--how-lets-encrypt-checks-that-you-control-the-name))
+</Think>
+
+<Think id="pe-l7-recall-arm" prompt="What kind of processor does your t4g.small have, and why did lesson 6 download a file called caddy_…_linux_arm64?" revealLabel="Check">
+Arm64 (AWS Graviton). A program built for Intel/AMD (`x86_64`/`amd64`) won't run on it, so every program, and from today every image, has to be the Arm version. ([Lesson 4](../0004-renting-a-computer/))
+</Think>
+
+## The problem
+
+In lesson 6 you installed Caddy by hand: downloaded a file, checked it, moved it, gave it a permission, started it in a terminal. It stopped when you closed the window. Dristi needs more than Caddy: Java, then Postgres and Redis (lesson 9). Doing all of that by hand means:
+
+- **It dies with your SSH window**, and doesn't come back after a reboot.
+- **Nobody can repeat it exactly.** Six months from now, which version of what did you install, and how?
+- **Your laptop and the server differ.** Something works on one and fails on the other.
+
+Docker's guide puts the fix in one line: containers package "an app together with everything it needs to run, so it runs the same way on every machine that has Docker" ([Docker: what is a container](https://docs.docker.com/get-started/docker-concepts/the-basics/what-is-a-container/)).
+
+## Brick 1 · An image is a packed box
+
+An **image** is "a package of everything a container needs to start: the operating system files, the language runtime, the app's dependencies and code, and settings such as which command to run" (same Docker page). Two properties matter:
+
+- **Immutable.** "Once built, an image never changes." To change it, you build a new one.
+- **Layers.** It's a stack of file changes. Your image starts from someone else's (say, an official Python image) and adds layers with your files on top.
+
+You write the recipe in a **Dockerfile**. This one packs lesson 6's test page with Python ([Dockerfile reference](https://docs.docker.com/reference/dockerfile/)):
+
+```dockerfile
+FROM python:3.15-alpine
+WORKDIR /site
+COPY index.html .
+EXPOSE 8080
+CMD ["python", "-m", "http.server", "8080"]
+```
+
+| Line | Means |
+|---|---|
+| `FROM python:3.15-alpine` | start from the official Python image (a small Linux, Alpine, with Python 3.15) |
+| `WORKDIR /site` | work in the folder `/site` inside the image |
+| `COPY index.html .` | copy `index.html` from my folder into it |
+| `EXPOSE 8080` | a note that the app listens on 8080. It "doesn't actually publish the port" |
+| `CMD [...]` | the command to run when a container starts |
+
+An image name has a **repository** and a **tag**: in `caddy:2.11.9`, `caddy` is the repository and `2.11.9` the tag (version). Without a registry in front, Docker fetches from Docker Hub. Pin real versions, not `latest`, so the server runs exactly what you tested.
+
+**Arm.** Containers share the server's kernel, so "the code that's running inside the container must be compatible with the host's architecture" ([Docker: multi-platform](https://docs.docker.com/build/building/multi-platform/)). Official images like `caddy` and `python` hold several variants, and "Docker automatically selects the correct variant based on the host's architecture". I checked: `caddy:2.11.9` includes `linux/arm64`. An image you build *on* the server is Arm automatically. Lesson 8 builds Dristi's image elsewhere, so it will have to ask for Arm.
+
+## Brick 2 · A container is a running box that forgets
+
+A **container** is "an ordinary process on your computer … that runs in isolation" (Docker). It has its own files (from the image), its own view of processes and network, and it shares the server's kernel. So it isn't a whole virtual machine: no operating system boots, and it starts in about a second.
+
+When a container runs, it uses the image's layers unchanged and "adds one thin writable layer of its own on top". That layer belongs to the container: "Delete the container and the to-dos you added go with it."
+
+I ran this on my laptop:
+
+```console
+$ docker run --name note1 alpine sh -c "echo hello > /note.txt && cat /note.txt"
+hello
+$ docker rm note1
+note1
+$ docker run --rm alpine cat /note.txt
+cat: can't open '/note.txt': No such file or directory
+```
+
+The first container wrote the file into its own layer. After it was removed, a new container from the same image starts from the image's files again, and the note is gone. (`--rm` removes the container as soon as it exits.)
+
+This is good: every start is clean and identical. It's also a trap. Put Caddy in a container, and the certificate it fetches lands in that throwaway layer. Replace the container (a new version, a config change) and the certificate is gone. Caddy asks for another one, and after 5 in a week Let's Encrypt says no.
+
+## Brick 3 · A volume is storage outside the box
+
+A **volume** is storage Docker manages outside any container. "A volume's contents exist outside the lifecycle of a given container … the data is persisted even if the container using it is removed" ([Docker: volumes](https://docs.docker.com/engine/storage/volumes/)). You attach it to a folder inside the container with `-v name:/folder`:
+
+```console
+$ docker run --rm -v notes:/data alpine sh -c "echo hello > /data/note.txt"
+$ docker run --rm -v notes:/data alpine cat /data/note.txt
+hello
+```
+
+Two different containers, both gone, and the note survived because it lives in the volume `notes`.
+
+Caddy's official image keeps its data directory at `/data`, and its documentation says "it's very important to persist the data directory", quoting Caddy's own docs: it "must not be treated as a cache" ([Caddy image docs](https://github.com/docker-library/docs/blob/master/caddy/content.md)). So Caddy gets a volume at `/data`.
+
+The other kind of mount is a **bind mount**: a folder from the server itself, mounted inside the container. We use one for Caddy's config file (`./conf:/etc/caddy`), because you want to edit that file on the server.
+
+## Brick 4 · Compose: the whole server in one file
+
+You could start each container with a long `docker run …` command, but then the setup lives only in your shell history. **Docker Compose** reads a file, `compose.yaml`, describing all the containers (Compose calls them **services**), and starts them together. This is the one for today, based on the Caddy image's own Compose example:
+
+```yaml
+services:
+  web:
+    build: ./web
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.11.9
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./conf:/etc/caddy
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:
+```
+
+And Caddy's config file, `conf/Caddyfile`. In lesson 6 the command-line flags said the same thing:
+
+```
+<you>.duckdns.org {
+	reverse_proxy web:8080
+}
+```
+
+Four ideas are packed into those two files:
+
+- **`build: ./web`** builds the image from the Dockerfile in `./web`. **`image: caddy:2.11.9`** downloads a ready one.
+- **`ports: "80:80"`** publishes a port: *server port : container port*. A container's ports are private until published ([Docker: port publishing](https://docs.docker.com/engine/network/port-publishing/)). Only Caddy publishes. `web` publishes nothing, so nothing outside Docker can reach it, not even from the server itself, let alone through the security group.
+- **`web:8080`**: Compose puts all services on one private network, and "each service registers its name with an internal DNS server, so containers can reach each other using the service name directly" ([Docker: Compose networking](https://docs.docker.com/compose/how-tos/networking/)). DNS again (lesson 2), inside the server.
+- **`restart: unless-stopped`**: Docker restarts the container "if it exits or if the daemon restarts, but not if you stopped the container yourself" ([Docker: restart policies](https://docs.docker.com/engine/containers/start-containers-automatically/)). With Docker set to start at boot, your site comes back after a reboot.
+
+I ran the same files on my laptop. The Caddyfile there said `:80` instead of a name (so no certificate), and port 8081 was published instead of 80:
+
+```console
+$ docker compose up -d --build
+ Network server_default Creating
+ Volume server_caddy_data Creating
+ Volume server_caddy_config Creating
+ …
+ Container server-web-1 Started
+ Container server-caddy-1 Started
+$ docker compose ps
+NAME             IMAGE          COMMAND                  SERVICE   CREATED         STATUS         PORTS
+server-caddy-1   caddy:2.11.9   "caddy run --config …"   caddy     4 seconds ago   Up 3 seconds   443/tcp, 2019/tcp, 443/udp, 0.0.0.0:8081->80/tcp, [::]:8081->80/tcp
+server-web-1     server-web     "python -m http.serv…"   web       4 seconds ago   Up 3 seconds   8080/tcp
+$ curl -si http://localhost:8081/
+HTTP/1.1 200 OK
+…
+Server: SimpleHTTP Python/3.15.2
+Via: 1.0 Caddy
+
+<h1>Dristi will live here</h1>
+$ docker compose exec caddy wget -qO- http://web:8080/
+<h1>Dristi will live here</h1>
+```
+
+In the `PORTS` column, Caddy has `0.0.0.0:8081->80/tcp` (published), while `web` has only `8080/tcp` (not published). Names come from the folder: the folder was called `server`, so Compose named everything `server_…` and `server-…-1`. The last command ran `wget` *inside* the Caddy container and reached `web` by its name.
+
+Then the part that matters for certificates:
+
+```console
+$ docker compose down
+ Container server-caddy-1 Removed
+ Container server-web-1 Removed
+ Network server_default Removed
+$ docker volume ls --filter name=server_
+DRIVER    VOLUME NAME
+local     server_caddy_config
+local     server_caddy_data
+$ docker compose down -v
+ …
+ Volume server_caddy_data Removed
+ Volume server_caddy_config Removed
+```
+
+`down` removes the containers and the network but **keeps the volumes**. `down -v` removes the volumes too ("Remove named volumes declared in the volumes section", says its help). On the real server, `down -v` deletes your certificate and private key. **Never use `-v` there.**
+
+> 📖 **Primary source:** [Docker: What is a container?](https://docs.docker.com/get-started/docker-concepts/the-basics/what-is-a-container/) (about 10 min), then the "Default network and service discovery" section of [Compose networking](https://docs.docker.com/compose/how-tos/networking/).
+
+## Hands-on
+
+All on the server over SSH (`ssh -i ~/.ssh/dristi.pem ec2-user@<EIP>`), except where it says laptop. `<you>` is your DuckDNS subdomain.
+
+<Steps>
+
+1. **Install Docker and start it at boot.** AWS's steps for Amazon Linux 2023 ([AWS](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/create-container-image.html)), with `systemctl enable` added so Docker also starts after a reboot ([Docker: post-install](https://docs.docker.com/engine/install/linux-postinstall/)):
+
+   ```console
+   $ sudo dnf install -y docker
+   $ sudo systemctl enable --now docker
+   $ sudo usermod -aG docker ec2-user
+   $ exit
+   ```
+
+   The last two let `ec2-user` use Docker without `sudo`. Docker warns that "the docker group grants root-level privileges to the user". `ec2-user` can already `sudo`, so you lose nothing, but never add any other user to that group. `exit` logs you out: the group takes effect when you log back in. SSH in again, then:
+
+   ```console
+   $ docker run --rm alpine echo it works
+   ```
+
+2. **Add Compose.** Check whether it's already there:
+
+   ```console
+   $ docker compose version
+   ```
+
+   If it prints a version, skip to step 3. If it says `compose` is not a docker command, install the plugin by hand as Docker describes ([Docker: install Compose](https://docs.docker.com/compose/install/linux/)), using the Arm file and checking it:
+
+   ```console
+   $ cd /tmp
+   $ curl -sSLO https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-aarch64
+   $ curl -sSLO https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-aarch64.sha256
+   $ sha256sum -c docker-compose-linux-aarch64.sha256
+   $ sudo mkdir -p /usr/local/lib/docker/cli-plugins
+   $ sudo install -m 755 docker-compose-linux-aarch64 /usr/local/lib/docker/cli-plugins/docker-compose
+   $ docker compose version
+   ```
+
+   `sha256sum` must print `docker-compose-linux-aarch64: OK`.
+
+3. **Feel the forgetting.** Run the three commands from brick 2 (`note1`), then the two volume commands from brick 3.
+
+   <Think id="pe-l7-forget" prompt="Did the server print the same as my laptop? In one sentence each: where did the first note.txt live, and where did the one in the volume live?" revealLabel="Compare">
+   It should match line for line. The first file lived in the container's own writable layer, which was deleted with the container. The second lived in the volume `notes`, which Docker keeps outside any container. Clean up with `docker volume rm notes`.
+   </Think>
+
+4. **Write the files.** Make sure nothing from lesson 6 is still running: `sudo ss -tlnp` should show nothing on `:80`, `:443` or `:8080`. Then:
+
+   ```console
+   $ mkdir -p ~/server/web ~/server/conf && cd ~/server
+   $ echo '<h1>Dristi will live here</h1>' > web/index.html
+   $ nano web/Dockerfile
+   ```
+
+   Paste the Dockerfile from brick 1, save (`Ctrl+O`, `Enter`) and exit (`Ctrl+X`). Do the same for `nano compose.yaml` (brick 4) and `nano conf/Caddyfile` (brick 4, with your real subdomain in place of `<you>`). `cat` each file to check it. In YAML the spaces matter: two per level, no tabs.
+
+5. **Start it.**
+
+   ```console
+   $ docker compose up -d --build
+   $ docker compose logs -f caddy
+   ```
+
+   As in lesson 6, wait for `"certificate obtained successfully"`, then press `Ctrl+C` to stop *watching* (the containers keep running). This is a new certificate, because the new Caddy has an empty volume. That's your second for this name this week, well inside the 5. If it fails, stop with `docker compose down` (no `-v`) and paste the error.
+
+6. **Knock.** On your **laptop**:
+
+   ```console
+   $ curl -si https://<you>.duckdns.org/
+   ```
+
+   <Think id="pe-l7-knock" prompt="Which two headers show that two different programs handled this request? And why can't you reach the web container directly from your laptop, even if you opened 8080 in the security group?" revealLabel="Compare">
+   `Server: SimpleHTTP Python/…` (the web container made the page) and `Via: 1.0 Caddy` (Caddy passed it on). `web` publishes no port: `docker compose ps` shows only `8080/tcp` for it, with no `0.0.0.0:` mapping, so nothing on the server listens on 8080 for the outside. Only other containers on the Compose network can reach `web:8080`.
+   </Think>
+
+7. **Replace the containers, keep the certificate.**
+
+   ```console
+   $ docker compose down
+   $ docker compose up -d
+   $ docker compose logs caddy | grep -c "obtaining certificate"
+   ```
+
+   <Think id="pe-l7-keep" prompt="What number did grep print, and why? Then: what single extra letter on the down command would have made it different?" revealLabel="Compare">
+   `0`. The new Caddy container found the certificate in the `caddy_data` volume and didn't ask Let's Encrypt again. (The logs belong to the new container, so the first run's lines aren't counted.) `docker compose down -v` would have deleted the volume, and the count would be 1: a fresh certificate, one more towards the weekly limit.
+   </Think>
+
+8. **Reboot the whole server.**
+
+   ```console
+   $ sudo reboot
+   ```
+
+   Your SSH session closes. Wait a minute, then on your laptop run `curl -sI https://<you>.duckdns.org/` until it answers. You didn't log in or start anything.
+
+   <Think id="pe-l7-reboot" prompt="Which two settings brought the site back on its own after the reboot?" revealLabel="Compare">
+   `systemctl enable docker` started Docker at boot, and `restart: unless-stopped` made Docker start both containers again. If you had stopped them yourself with `docker compose stop` before the reboot, they would have stayed stopped: that's the "unless stopped".
+   </Think>
+
+9. **Tidy up lesson 6.** The hand-installed Caddy and its old data aren't used anymore:
+
+   ```console
+   $ sudo rm /usr/local/bin/caddy
+   $ rm -rf ~/.local/share/caddy ~/pe-l5 ~/pe-l6
+   ```
+
+   That folder held lesson 6's private key. Deleting it is fine: the container has its own now, in the volume.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the message (without your name or IP) into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="You remove a container and start a new one from the same image. What's inside?"
+  options={[
+    'Every file the old container wrote',
+    'Only the image\'s files, as built',
+    'Nothing until you rebuild the image',
+  ]}
+  answer={1}
+>
+Each container's writes go into its own writable layer, which is deleted with it. A new container starts from the image's unchanged layers.
+</Quiz>
+
+<Quiz
+  question="Which command, run on the server, would lose your certificate?"
+  options={[
+    'docker compose down -v',
+    'docker compose down',
+    'sudo reboot',
+  ]}
+  answer={0}
+>
+`-v` removes the named volumes, and `caddy_data` holds the certificate and private key. Plain `down` keeps volumes, and a reboot doesn't touch them.
+</Quiz>
+
+<Quiz
+  question="How does Caddy find the web app in the Compose setup?"
+  options={[
+    'Through the published port 8080 on the server',
+    'By the server\'s Elastic IP and port 8080',
+    'By its service name, web, on the Compose network',
+  ]}
+  answer={2}
+>
+Compose gives every service a name in an internal DNS server. `reverse_proxy web:8080` looks up `web` and gets the container's current address, which can change on every restart.
+</Quiz>
+
+<Quiz
+  question="Your laptop is Intel and builds an image for the t4g server. What goes wrong?"
+  options={[
+    'Nothing, Docker images run on any processor',
+    'It\'s built for x86, so it won\'t run on Arm',
+    'Docker refuses to build on an Intel machine',
+  ]}
+  answer={1}
+>
+Containers share the server's kernel and processor, so the code must match its architecture. Pulled official images pick the right variant on their own; images you build elsewhere must be built for `linux/arm64`. Lesson 8 does that.
+</Quiz>
+
+## Your turn
+
+<Think id="pe-l7-teachback" prompt="In 3–4 sentences, explain to a friend: image vs container, why Caddy's certificate needs a volume, and what compose.yaml gives you that typing docker run commands doesn't." revealLabel="Compare with a model answer">
+*Model answer:* An image is an immutable, layered package of an app and everything it needs; a container is a running, isolated process started from it, with its own writable layer that's thrown away when the container is removed. Caddy writes its certificate and private key into its data folder, so that folder must be a volume, which lives outside any container; otherwise each new container fetches a new certificate and soon hits Let's Encrypt's weekly limit. `compose.yaml` writes the whole setup down (images, ports, volumes, restart policy), puts the services on a network where they find each other by name, and starts or replaces everything with one command, the same way every time.
+</Think>
+
+The short version lives on the reference sheet: [Boxes](../../reference/boxes/).
+
+**Next:** Lesson 8, where the box comes from: building Dristi's image (for Arm) automatically on every push with GitHub Actions, storing it in a registry, and pulling it onto the server.

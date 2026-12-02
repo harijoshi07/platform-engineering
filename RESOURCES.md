@@ -86,6 +86,20 @@
   Encryption, integrity, authentication; handshake; certificates; HSTS. Use for: lesson 6.
 - [Public Suffix List](https://publicsuffix.org/list/public_suffix_list.dat)
   Includes duckdns.org, so each DuckDNS name is its own registered domain for rate limits.
+- [Docker: What is a container?](https://docs.docker.com/get-started/docker-concepts/the-basics/what-is-a-container/)
+  Container = isolated process, image = immutable layers, writable layer dies with the container, registry/repository/tag. Use for: lesson 7 primary source.
+- [Docker: volumes](https://docs.docker.com/engine/storage/volumes/), [port publishing](https://docs.docker.com/engine/network/port-publishing/), [restart policies](https://docs.docker.com/engine/containers/start-containers-automatically/), [Dockerfile reference](https://docs.docker.com/reference/dockerfile/)
+  Volumes outlive containers; ports private until published; unless-stopped; EXPOSE publishes nothing. Use for: lesson 7.
+- [Docker: Compose networking](https://docs.docker.com/compose/how-tos/networking/) and [install Compose on Linux](https://docs.docker.com/compose/install/linux/)
+  Services found by name on <project>_default; manual plugin install to /usr/local/lib/docker/cli-plugins. Use for: lesson 7.
+- [Docker: multi-platform builds](https://docs.docker.com/build/building/multi-platform/)
+  Image must match host architecture; official images auto-select. Use for: lessons 7–8 (t4g is arm64).
+- [Docker: Linux post-install](https://docs.docker.com/engine/install/linux-postinstall/)
+  docker group = root-level; systemctl enable for boot. Use for: lesson 7.
+- [AWS: install Docker on Amazon Linux 2023](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/create-container-image.html)
+  yum/dnf install docker, usermod -aG docker ec2-user. Use for: lesson 7.
+- [Caddy Docker image docs](https://github.com/docker-library/docs/blob/master/caddy/content.md)
+  /data must persist (certs, keys), /config, Compose example, NET_ADMIN optional. Use for: lesson 7.
 - [Python docs: http.server](https://docs.python.org/3/library/http.server.html)
   The one-line test server; the docs say it is not for production. Use for: lesson 1 hands-on.
 - [AWS: What is Amazon EC2? (concepts)](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/concepts.html)
