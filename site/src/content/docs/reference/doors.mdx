@@ -1,6 +1,6 @@
 ---
 title: Doors
-description: Security group rules, Dristi's inbound rules, Session Manager setup, and how to read the three answers to curl.
+description: Security group rules, Dristi's inbound rules, logging in with SSH, and how to read the three answers to curl.
 sidebar:
   order: 5
 ---
@@ -12,24 +12,33 @@ From [lesson 5](../../lessons/0005-doors/).
 - Allow-only: no deny rules.
 - New group: **no inbound** rules (nothing gets in), **all outbound** allowed.
 - Stateful: replies to the instance's own requests always get back in.
-- Source `0.0.0.0/0` = every IPv4 address.
+- Source `0.0.0.0/0` = every IPv4 address. **My IP** = your router's current public address.
 
 ## Dristi's inbound rules
 
 | Type | Port | Source | Why |
 |---|---|---|---|
+| SSH | 22 | **My IP** | you, with your key |
 | HTTP | 80 | `0.0.0.0/0` | Caddy: redirect to HTTPS, Let's Encrypt HTTP-01 |
 | HTTPS | 443 | `0.0.0.0/0` | Caddy: the app |
 
-Never: 22 (use Session Manager), 8080 (Dristi stays behind Caddy).
+Never: 8080 (Dristi stays behind Caddy), 22 from `0.0.0.0/0` unless you've decided to rely on the key alone.
 
-## Session Manager setup ([AWS](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-instance-permissions.html))
+## SSH ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/connect-linux-inst-ssh.html))
 
-1. IAM → Roles → Create role → AWS service → EC2 → policy **AmazonSSMManagedInstanceCore** → name `dristi-server`.
-2. EC2 → instance → Actions → Security → **Modify IAM role** → `dristi-server` → Update IAM role.
-3. Instance → **Connect** → Session Manager → Connect. You are `ssm-user` (has admin rights).
+```console
+$ ssh -i ~/.ssh/dristi.pem ec2-user@<EIP>
+```
 
-Needs: SSM Agent (usually preinstalled on Amazon Linux 2023), outbound HTTPS 443 (open by default).
+- Public key on the server (`~/.ssh/authorized_keys`), private key `dristi.pem` on your laptop (`chmod 400`, never shared, can't be recovered).
+- First connect asks to trust the server's fingerprint; it's remembered in `~/.ssh/known_hosts`.
+- Passwords must be off: `sudo sshd -T | grep -i passwordauthentication` → `passwordauthentication no`.
+
+| SSH says | Means | Fix |
+|---|---|---|
+| hangs, `Operation timed out` | security group dropped you (address changed?) | SSH rule → **My IP** → Save |
+| `Permission denied (publickey)` | wrong key or user | `-i ~/.ssh/dristi.pem`, user `ec2-user` |
+| `UNPROTECTED PRIVATE KEY FILE` | key readable by others | `chmod 400 ~/.ssh/dristi.pem` |
 
 ## Three answers to curl
 

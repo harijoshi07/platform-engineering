@@ -58,6 +58,12 @@
   Allow-only, no inbound by default, all outbound by default, stateful, 0.0.0.0/0. Use for: lesson 5 primary source.
 - [AWS Systems Manager: Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html), [prerequisites](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-prerequisites.html), [instance permissions](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-instance-permissions.html), [starting a session](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-sessions-start.html)
   No inbound ports or SSH keys; outbound 443; AmazonSSMManagedInstanceCore; ssm-user. Use for: lesson 5.
+- [AWS: EC2 key pairs](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-key-pairs.html), [create a key pair](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/create-key-pairs.html), [connection prerequisites](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/connection-prereqs-general.html)
+  Public key in authorized_keys, private key unrecoverable, ED25519 + .pem, only one chance to download, chmod 400, ec2-user. Use for: lessons 4–5 (Hari uses SSH).
+- [AWS: security group rules (console)](https://docs.aws.amazon.com/vpc/latest/userguide/working-with-security-group-rules.html)
+  The "My IP" source option. Use for: port 22 from your address only.
+- [RFC 6598: shared address space](https://www.rfc-editor.org/rfc/rfc6598)
+  100.64.0.0/10 for carrier-grade NAT. Use for: why My IP may cover neighbours.
 - [AWS: attach an IAM role to an instance](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/attach-iam-role.html)
   Running or stopped; one role per instance. Use for: lessons 5, 12.
 - [AWS: connect with SSH](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/connect-linux-inst-ssh.html)

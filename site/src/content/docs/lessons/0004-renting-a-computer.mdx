@@ -44,8 +44,6 @@ The router shares one public address among many devices, and its NAT only knows 
 | **Instance type**: size of the computer | `t4g.small` | 2 vCPU, 2 GiB, $0.0112 per hour ([lesson 3](../0003-money-first/#brick-2--how-aws-charges)). |
 | **Storage**: the disk | 20 GiB `gp3` | room for the system, Dristi, and its database. $1.82 a month. |
 
-One more reason for Amazon Linux 2023: it's on AWS's list of images where the Systems Manager agent is usually already installed ([AWS](https://docs.aws.amazon.com/systems-manager/latest/userguide/ami-preinstalled-agent.html)). That agent is one way of getting into the server without opening a door, and lesson 5 uses it.
-
 The region is a choice you live with. An instance, its disk and its address all belong to one region. When you look for them later, check that the console's region menu (top right) says **Mumbai**.
 
 ## Brick 2 · Running, stopped, terminated
@@ -125,7 +123,14 @@ Everything below is in the AWS console, with the region set to **Asia Pacific (M
    - **Name and tags:** `dristi`.
    - **Application and OS Images:** Amazon Linux 2023, architecture **64-bit (Arm)**.
    - **Instance type:** `t4g.small`.
-   - **Key pair (login):** choose **Proceed without a key pair (not recommended)**. Lesson 5 compares the ways in, and the one we'll start with needs no key file lying on your laptop. If that turns out wrong, relaunching costs cents.
+   - **Key pair (login):** **Create new key pair**. Name `dristi`, type **ED25519**, format **.pem**. Your browser downloads `dristi.pem`. AWS says: "This is the only chance for you to save the private key file" ([AWS: create a key pair](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/create-key-pairs.html)). Lesson 5 explains what it is. For now, on your laptop, move it somewhere safe and make it readable only by you:
+
+     ```console
+     $ mkdir -p ~/.ssh && mv ~/Downloads/dristi.pem ~/.ssh/dristi.pem
+     $ chmod 400 ~/.ssh/dristi.pem
+     ```
+
+     This file is a key to your server. Never put it in a repo, a chat or an answer box.
    - **Network settings:** keep the default network. If any box saying **Allow … traffic from** is ticked, **untick it**. No doors today.
    - **Configure storage:** **20** GiB, **gp3**.
 
@@ -227,4 +232,4 @@ Stuck on a screen in the console, or something didn't match? **Ask in the chat.*
 
 The short version lives on the reference sheet: [Renting a computer](../../reference/renting-a-computer/).
 
-**Next:** [Lesson 5, doors](../0005-doors/): what is silently dropping your request (security groups), how to open exactly ports 80 and 443, and how to get a shell on the server without leaving port 22 open to the world.
+**Next:** [Lesson 5, doors](../0005-doors/): what is silently dropping your request (security groups), how to open exactly ports 80 and 443, and how to get a shell on the server with SSH while port 22 stays open only to you.

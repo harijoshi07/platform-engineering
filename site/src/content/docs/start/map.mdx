@@ -20,7 +20,7 @@ flowchart TB
     L2["2 · Addresses, ports and DNS"]
     L3["3 · Money first"]
     L4["4 · Renting a computer"]
-    L5["5 · Doors: security groups, SSH vs Session Manager"]
+    L5["5 · Doors: security groups, SSH"]
     L6["6 · Trust: HTTPS, certificates, a reverse proxy"]
     L7["7 · Boxes: images, containers, compose"]
     L8["8 · Where the box comes from: CI and a registry"]
@@ -42,7 +42,7 @@ flowchart TB
 | 2 | [Addresses, ports and DNS](../../lessons/0002-addresses-ports-and-dns/) | a URL's scheme picks the port (80/443) · DNS turns a name into an address · A/AAAA records and TTL · the hosts file | ✅ |
 | 3 | [Money first](../../lessons/0003-money-first/) | free plan vs paid plan · how AWS charges (hours, GB-months, idle addresses) · a budget alarm | ✅ |
 | 4 | [Renting a computer](../../lessons/0004-renting-a-computer/) | region · instance · AMI (Arm) · running/stopped/terminated · Elastic IP · timeout vs refused | ✅ |
-| 5 | [Doors](../../lessons/0005-doors/) | security groups (allow-only, stateful) · SSH vs Session Manager · an IAM role for the server · dropped vs served vs refused | ✅ |
+| 5 | [Doors](../../lessons/0005-doors/) | security groups (allow-only, stateful) · SSH with a key pair · port 22 from My IP only · dropped vs served vs refused | ✅ |
 | 6 | [Trust](../../lessons/0006-trust/) | what HTTPS protects · certificates (Domain Validation) · Let's Encrypt HTTP-01 and rate limits · Caddy as a reverse proxy | ✅ |
 | 7 | Boxes | image · container · compose | 🔜 |
 | 8 | Where the box comes from | CI · container registry | |

@@ -1,6 +1,6 @@
 ---
 title: '5 · Doors'
-description: Security groups decide what reaches your server. Get a shell without opening a port, then open exactly one door and see all three answers a server can give.
+description: Security groups decide what reaches your server. Open SSH to your address only, log in with your key, then open port 80 and see all three answers a server can give.
 sidebar:
   label: '5 · Doors'
   order: 5
@@ -12,11 +12,11 @@ import Stepper from '../../../components/Stepper.astro';
 import { Aside, Steps } from '@astrojs/starlight/components';
 
 <Aside type="tip" title="Today: 3 bricks · ≈40 min">
-**security groups** → **a way in without a door (Session Manager)** → **a role that lets the server talk to AWS**. Win: you get a shell on your server with no port open, serve a page from it, and open port 80 to see the three different answers: dropped, served, refused.
+**security groups** → **logging in with a key (SSH)** → **who may knock on port 22**. Win: you get a shell on your server over SSH with port 22 open only to you, serve a page from it, and open port 80 to see the three different answers: dropped, served, refused.
 </Aside>
 
 <Aside type="caution" title="Needs lesson 4's server">
-The hands-on part uses the `dristi` instance and Elastic IP from [lesson 4](../0004-renting-a-computer/). If you're reading ahead, read it all now and do the hands-on after lesson 4's.
+The hands-on part uses the `dristi` instance, its Elastic IP and the `dristi.pem` key from [lesson 4](../0004-renting-a-computer/). If you're reading ahead, read it all now and do the hands-on after lesson 4's.
 </Aside>
 
 ## First, from memory
@@ -31,7 +31,7 @@ Stopped: no instance charge, but the disk (and the Elastic IP) are still billed;
 
 ## The problem
 
-Your server runs, it has a fixed address, and every request to it vanishes. Two things are missing: a way for **you** to get in and work on it, and a way for **librarians** to reach Dristi. Both are about doors. Opening too many is how servers get broken into.
+Your server runs, it has a fixed address, and every request to it vanishes. Two things are missing: a way for **you** to get in and work on it, and a way for **librarians** to reach Dristi. Both are about doors. Opening too many, or opening them too wide, is how servers get broken into.
 
 ## Brick 1 · A security group is a list of open doors
 
@@ -50,83 +50,111 @@ That is what dropped your lesson 4 `curl`: no rule for port 80, so the request n
 Both can block a request from outside, but for different reasons. Your home router's NAT *can't tell which device* a request is for, because many devices share one address. A security group knows exactly which instance the request is for. It drops the request because *you haven't allowed it*. Add a rule, and the request goes through.
 </Aside>
 
-Dristi needs exactly two doors open to the world: **80** (HTTP, so Caddy can redirect to HTTPS and get certificates) and **443** (HTTPS). Not `8080`: Dristi stays behind Caddy ([lesson 2](../0002-addresses-ports-and-dns/#brick-1--a-url-picks-the-port)). And for you?
+Dristi needs exactly two doors open to the world: **80** (HTTP, so Caddy can redirect to HTTPS and get certificates) and **443** (HTTPS). Not `8080`: Dristi stays behind Caddy ([lesson 2](../0002-addresses-ports-and-dns/#brick-1--a-url-picks-the-port)). And one door for you only: **22**, for SSH.
 
-## Brick 2 · Getting in: SSH or Session Manager
+## Brick 2 · Logging in with a key (SSH)
 
-There are two ways to get a shell on the server:
+**SSH** gives you a shell on a remote machine, encrypted. The program on the server, `sshd`, listens on port 22. Instead of a password, you log in with the **key pair** you made in lesson 4 ([AWS: key pairs](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-key-pairs.html)):
 
-| | **SSH** | **Session Manager** |
-|---|---|---|
-| Door needed | inbound port 22 ([AWS](https://docs.aws.amazon.com/vpc/latest/userguide/security-group-rules.html)) | **none**: "without the need to open inbound ports, maintain bastion hosts, or manage SSH keys" ([AWS](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html)) |
-| Secret to guard | a private key file (`.pem`) on your laptop ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/connect-linux-inst-ssh.html)) | your AWS login |
-| Who may connect | anyone the door allows who has the key | whoever AWS permissions allow |
-| How it reaches the server | your laptop connects **in** to port 22 | an agent on the server connects **out** to AWS on port 443 |
+- The **public key** is on the server. "Amazon EC2 stores the public key on your instance", in the file `~/.ssh/authorized_keys` of the default user. It can be seen by anyone; it only lets the server *check* a key.
+- The **private key** is `~/.ssh/dristi.pem` on your laptop. "Anyone who possesses your private key can connect to your instances." And it can't be replaced: "there is no way to recover a private key if you lose it."
 
-AWS's SSH guide says the security group should allow SSH "from your IP address", not from everyone. But your home's public address belongs to your router and can change (lesson 1). Every change would mean editing the rule, or giving up and opening 22 to `0.0.0.0/0`.
+When you connect, the server asks your laptop to prove it holds the private key that matches the public key, without the private key ever being sent. The command ([AWS: connect with SSH](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/connect-linux-inst-ssh.html)):
 
-Session Manager avoids the problem: the server makes the connection outward, so no inbound door is needed. The agent "must also allow HTTPS (port 443) outbound traffic" to AWS's Systems Manager endpoints ([AWS: prerequisites](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-prerequisites.html)), and outbound is open by default. Your shell runs as a user called `ssm-user`, which the agent creates "with root or administrator permissions".
+```console
+$ ssh -i ~/.ssh/dristi.pem ec2-user@<EIP>
+```
+
+`-i` names the key file. `ec2-user` is the default user on Amazon Linux ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/connection-prereqs-general.html)).
+
+The first time, SSH stops and asks:
+
+```
+The authenticity of host '…' can't be established.
+… key fingerprint is SHA256:….
+Are you sure you want to continue connecting (yes/no)?
+```
+
+This is the other direction: the *server* proving who it is to you. Your laptop has never seen this server's key before, so it asks. You type `yes`, and your laptop remembers the key in `~/.ssh/known_hosts`. If the key ever changes for the same address, SSH warns loudly. That can mean someone is in between, which is lesson 6's subject. (AWS's guide shows how to check the fingerprint first, if you want to be strict.)
 
 <Stepper
-  caption="Two ways in. Step through with the buttons or ← →."
+  caption="Two locks on port 22. Step through with the buttons or ← →."
   steps={[
     {
-      title: 'SSH: you knock on port 22',
-      art: `  laptop ───── TCP 22 ─────▶ [ security group ] ──▶ instance (sshd)
-                               needs inbound rule 22
-                               + your .pem key`,
-      note: 'The door has to be open, and the internet can see it is open.',
+      title: 'You knock on port 22',
+      art: `  laptop ───── TCP 22 ─────▶ [ security group ] ──▶ instance (sshd)`,
+      note: 'Your request leaves home through your router, so it arrives from your router\'s public address.',
     },
     {
-      title: 'Session Manager: the server calls out',
-      art: `  instance (SSM agent) ───── HTTPS 443 out ─────▶ AWS Systems Manager
-                               allowed: outbound is open`,
-      note: 'Stateful: the replies to this outbound connection come back in without any inbound rule.',
+      title: 'Lock 1: the security group checks the address',
+      art: `  from <your router's address>?  rule "SSH from My IP"  ✓  let through
+  from anyone else?             no rule               ✗  dropped → (28)`,
+      note: 'Bots scanning the internet never even reach sshd.',
     },
     {
-      title: 'You join through AWS',
-      art: `  you (AWS console) ──▶ AWS Systems Manager ◀═══ already connected ═══ instance
-                                                    inbound rules: none needed`,
-      note: 'Your shell rides on the connection the server opened. Port 22 stays shut.',
+      title: 'Lock 2: sshd checks the key',
+      art: `  sshd: "prove you hold the private key for one of my authorized_keys"
+  laptop: proof made with dristi.pem   ✓  shell as ec2-user`,
+      note: 'Someone on your address without the key (a neighbour behind the same router) still can\'t get in.',
     },
   ]}
 />
 
-We use Session Manager. Port 22 stays shut.
+## Brick 3 · Who may knock on port 22
 
-## Brick 3 · The server needs permission to talk to AWS
+AWS's SSH guide says the security group should allow SSH "from your IP address", not from everyone. The console makes that one click: the source option **My IP** fills in "the public IPv4 address of your local computer" ([AWS: security group rules](https://docs.aws.amazon.com/vpc/latest/userguide/working-with-security-group-rules.html)).
 
-There's a catch. For the agent's call to AWS to be accepted, the instance must be **allowed** to use Systems Manager. You give an instance permissions by attaching an **IAM role** to it, and the role holds policies. For this one, AWS's setup guide names the policy **AmazonSSMManagedInstanceCore** ([AWS: instance permissions](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-instance-permissions.html)).
+But that address isn't really your laptop's. It's your **router's** public address (lesson 1's NAT), and most home connections don't keep it forever: it can change after a router restart, a power cut, or when the ISP decides. When it changes, your next `ssh` hangs and ends in a timeout, the same silence as `(28)`. The security group is dropping you, because the request now comes from an address it doesn't know.
 
-You can attach a role to "an instance that is running or stopped", and "You can only attach one IAM role to an instance" ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/attach-iam-role.html)). That one role will collect every permission the server needs: Session Manager today, backups to S3 later. Lesson 12 covers IAM properly. Today, one role with one policy is enough.
+The fix takes ten seconds: AWS console → the security group → **Edit inbound rules** → on the SSH rule choose **My IP** again → **Save**. The console works from anywhere, so you can never be fully locked out while you can sign in to AWS.
 
-> 📖 **Primary source:** [AWS: Control traffic to your AWS resources using security groups](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-security-groups.html) (about 10 min), then the first screen of [Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html).
+<Aside type="note" title="If your ISP shares one address among many customers">
+Some ISPs use **carrier-grade NAT**: your router gets an address from `100.64.0.0/10` ([RFC 6598](https://www.rfc-editor.org/rfc/rfc6598)), and many customers leave through one public address. Then "My IP" also lets in everyone sharing it. Lock 2 still stops them, because they don't have your key. You can tell by comparing the internet (WAN) address on your router's admin page with `curl -4 ifconfig.me`: if they differ, you're behind one.
+</Aside>
+
+Lock 2 only works if `sshd` refuses passwords, so a key is the only way in. You'll check that on the server in the hands-on.
+
+If your address changes so often that clicking My IP gets annoying, many people open 22 to everyone and rely on the key alone. That's acceptable if passwords are off and the server gets updates, because bugs in `sshd` itself do happen. Start with My IP.
+
+<Aside type="note" title="The other way in: Session Manager">
+AWS also has **Session Manager**, which gives a shell with *no* inbound port: an agent on the server connects out to AWS ([AWS](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html)). It needs an IAM role on the instance and works only on AWS. We use SSH, which works on any server anywhere.
+</Aside>
+
+> 📖 **Primary source:** [AWS: Control traffic to your AWS resources using security groups](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-security-groups.html) (about 10 min), then [AWS: Amazon EC2 key pairs](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-key-pairs.html) (5 min).
 
 ## Hands-on
 
-AWS console, region **Mumbai**. As in lesson 4, I can't see your account, so the console steps have no output from me. The curl outputs are ones I captured on my laptop earlier.
+AWS console, region **Mumbai**, plus your laptop's terminal. As in lesson 4, I can't see your account, so the console steps have no output from me. The curl outputs are ones I captured on my laptop earlier.
 
 <Steps>
 
-1. **Create the role.** IAM → **Roles** → **Create role**. Trusted entity: **AWS service**, use case **EC2**. On the permissions page, search for **AmazonSSMManagedInstanceCore** and tick it. Name the role `dristi-server` and create it.
+1. **Open the door for you.** EC2 → `dristi` → **Security** tab → click its security group → **Edit inbound rules** → **Add rule**: Type **SSH** (TCP 22), Source **My IP**. Save.
 
-2. **Attach it to the instance.** EC2 → Instances → select `dristi` → **Actions → Security → Modify IAM role**. Choose `dristi-server`, then **Update IAM role**.
+2. **Log in.** On your **laptop**:
 
-3. **Connect without a door.** Select `dristi` → **Connect** → **Session Manager** tab → **Connect**. A terminal opens in your browser. If the console says the instance isn't ready for Session Manager, wait a few minutes and try again. If it still won't, paste the message into the chat.
+   ```console
+   $ ssh -i ~/.ssh/dristi.pem ec2-user@<EIP>
+   ```
 
-   Then run:
+   Type `yes` at the fingerprint question. You should land at a prompt on the server. If it goes wrong:
+   - **Hangs, then `Operation timed out`:** lock 1. Check the SSH rule's source is **My IP**, and that you used the Elastic IP.
+   - **`Permission denied (publickey)`:** lock 2. Wrong key file, or a user other than `ec2-user`.
+   - **`UNPROTECTED PRIVATE KEY FILE`:** run `chmod 400 ~/.ssh/dristi.pem` and try again.
+
+3. **Look around.** On the server:
 
    ```console
    $ whoami
    $ curl -s -4 ifconfig.me
    $ sudo ss -tlnp
+   $ sudo sshd -T | grep -i passwordauthentication
    ```
 
-   <Think id="pe-l5-inside" prompt="What did whoami print? Without pasting the address: is the ifconfig.me answer your Elastic IP? Why could the server reach ifconfig.me when no inbound rule exists? And which ports does ss show something listening on?" revealLabel="Compare">
-   `ssm-user`. Yes, the server's requests leave from its Elastic IP. Outbound is allowed by default, and the security group is stateful, so the replies get back in. In `ss` you'll probably see `sshd` listening on `:22`. **Listening is not the same as reachable**: sshd is waiting, but no rule lets anyone reach port 22.
+   <Think id="pe-l5-inside" prompt="What did whoami print? Without pasting the address: is the ifconfig.me answer your Elastic IP? Which ports does ss show something listening on? And what did the last command print?" revealLabel="Compare">
+   `ec2-user`. Yes, the server's requests leave from its Elastic IP; outbound is allowed by default, and replies get back in because the security group is stateful. In `ss` you'll see `sshd` on `:22`: the program you're talking to right now. The last line should be `passwordauthentication no`: keys only, so lock 2 holds. If it says `yes`, tell me before going on.
    </Think>
 
-4. **Serve a page on port 80.** Still in the session:
+4. **Serve a page on port 80.** Still on the server:
 
    ```console
    $ mkdir -p ~/pe-l5 && cd ~/pe-l5
@@ -136,7 +164,7 @@ AWS console, region **Mumbai**. As in lesson 4, I can't see your account, so the
 
    `sudo` because Linux needs special permission to listen below port 1024 (lesson 2). If `python3` isn't found, tell me.
 
-5. **Knock: door shut, someone home.** On your **laptop**:
+5. **Knock: door shut, someone home.** In a **second** terminal window on your laptop:
 
    ```console
    $ curl -sS -m 5 http://<EIP>/
@@ -146,19 +174,19 @@ AWS console, region **Mumbai**. As in lesson 4, I can't see your account, so the
    Still `(28) Connection timed out`. The program is listening, but no rule lets the request through. The door decides before the program ever sees the request.
    </Think>
 
-6. **Open one door.** EC2 → `dristi` → **Security** tab → click its security group → **Edit inbound rules** → **Add rule**: Type **HTTP** (TCP 80), Source **Anywhere-IPv4** (`0.0.0.0/0`). Save. Run the same curl again.
+6. **Open one door to everyone.** Same security group → **Edit inbound rules** → **Add rule**: Type **HTTP** (TCP 80), Source **Anywhere-IPv4** (`0.0.0.0/0`). Save. Run the same curl again.
 
-   <Think id="pe-l5-knock-open" prompt="What came back this time? And what new line appeared in the server's log in the session tab?" revealLabel="Compare">
-   Your `<h1>Hello from my server</h1>` (curl with `-si` would show `HTTP/1.0 200 OK`, like lesson 1). The log line starts with **your home router's public address**: the same address `curl -4 ifconfig.me` showed on your laptop in lesson 1. That is your first page served to the internet.
+   <Think id="pe-l5-knock-open" prompt="What came back this time? And what new line appeared in the server's log in your SSH window?" revealLabel="Compare">
+   Your `<h1>Hello from my server</h1>` (curl with `-si` would show `HTTP/1.0 200 OK`, like lesson 1). The log line starts with **your home router's public address**: the same address the My IP rule holds. That is your first page served to the internet.
    </Think>
 
-7. **Door open, nobody home.** In the session, stop the server with `Ctrl+C`. Then curl again from your laptop.
+7. **Door open, nobody home.** In the SSH window, stop the server with `Ctrl+C`. Then curl again from your laptop.
 
    <Think id="pe-l5-knock-nobody" prompt="Predict, then run: which error now, and why is it different from step 5?" revealLabel="Compare">
    `(7) … Couldn't connect to server`, instantly. The door is open, so the request reaches the instance, and the instance replies at once that nothing listens on port 80. In step 5 the door was shut, so nothing replied at all and curl waited 5 seconds for `(28)`.
    </Think>
 
-8. **Add the second door.** Same security group → **Edit inbound rules** → **Add rule**: Type **HTTPS** (TCP 443), Source **Anywhere-IPv4**. Save. You'll now have exactly two inbound rules: 80 and 443. Check that there's **no** rule for 22 or 8080.
+8. **Add the last door.** Same security group → **Edit inbound rules** → **Add rule**: Type **HTTPS** (TCP 443), Source **Anywhere-IPv4**. Save. You now have exactly three inbound rules: **22 from My IP**, **80** and **443** from anywhere. Check there's **no** rule for 8080, and that 22 isn't open to `0.0.0.0/0`. Log out with `exit`.
 
 </Steps>
 
@@ -179,25 +207,25 @@ Anything look different from what the lesson says? Paste the message (not your I
 </Quiz>
 
 <Quiz
-  question="Why can Session Manager reach your server with port 22 closed?"
+  question="SSH worked yesterday. Today it hangs and times out. Most likely?"
   options={[
-    'It quietly opens port 22 for each session',
-    'AWS can skip security groups for its staff',
-    'The agent on the server connects out to AWS',
+    'The private key file expired overnight',
+    'Your router got a new public address',
+    'The server deleted your public key',
   ]}
-  answer={2}
+  answer={1}
 >
-The SSM agent opens an outbound HTTPS connection to Systems Manager. Outbound is allowed, and replies come back in because security groups are stateful. Your shell rides on that connection.
+A timeout means something dropped you without a reply: lock 1. The SSH rule still holds yesterday's router address. Choose My IP again and save. A key problem would give a quick `Permission denied (publickey)` instead.
 </Quiz>
 
 <Quiz
   question="Port 80 is open, and curl instantly prints (7) Couldn't connect. What is true?"
   options={[
     'The security group dropped the request',
-    'Nothing on the server listens on port 80',
     'The Elastic IP is not attached anymore',
+    'Nothing on the server listens on port 80',
   ]}
-  answer={1}
+  answer={2}
 >
 An instant refusal means the request reached the machine and the machine answered "nobody here". A shut door would have given silence and `(28)` after the timeout.
 </Quiz>
@@ -206,18 +234,18 @@ An instant refusal means the request reached the machine and the machine answere
   question="Which inbound rules should Dristi's server have when it goes live?"
   options={[
     'TCP 22, 80, 443 and 8080 from anywhere',
+    'TCP 22 from you; 80 and 443 from anyone',
     'TCP 8080 from anywhere, nothing else',
-    'TCP 80 and 443 from anywhere, nothing else',
   ]}
-  answer={2}
+  answer={1}
 >
-80 and 443 for Caddy (redirects, certificates, HTTPS). Dristi's 8080 stays private behind Caddy, and you get in through Session Manager, so 22 stays shut.
+22 for you only, 80 and 443 for Caddy (redirects, certificates, HTTPS). Dristi's 8080 stays private behind Caddy.
 </Quiz>
 
 ## Your turn
 
-<Think id="pe-l5-teachback" prompt="In 3–4 sentences, explain to a friend: what a security group is, why you get a shell without opening port 22, and the three answers a server can give to curl (and what each means)." revealLabel="Compare with a model answer">
-*Model answer:* A security group is an allow-only list of the inbound traffic that may reach an instance. Anything not listed is dropped, while outbound is open and replies come back because it's stateful. Session Manager works because an agent on the server connects out to AWS over 443; the instance just needs an IAM role with AmazonSSMManagedInstanceCore, and port 22 never opens. A page means the door is open and something listens. An instant `(7)` means the door is open but nothing listens. A `(28)` timeout means the door is shut and nothing answered at all.
+<Think id="pe-l5-teachback" prompt="In 3–4 sentences, explain to a friend: what a security group is, how logging in with an SSH key works and why port 22 is open only to your address, and the three answers a server can give to curl (and what each means)." revealLabel="Compare with a model answer">
+*Model answer:* A security group is an allow-only list of the inbound traffic that may reach an instance. Anything not listed is dropped, while outbound is open and replies come back because it's stateful. For SSH, the server holds my public key and I hold the private key; I prove I have it without sending it, and passwords are off. Port 22 is open only to my router's address, so strangers are dropped before they reach sshd; if my address changes, I pick My IP again. A page means the door is open and something listens. An instant `(7)` means the door is open but nothing listens. A `(28)` timeout means the door is shut and nothing answered at all.
 </Think>
 
 The short version lives on the reference sheet: [Doors](../../reference/doors/).

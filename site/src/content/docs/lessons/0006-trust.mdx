@@ -16,13 +16,13 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 </Aside>
 
 <Aside type="caution" title="Needs lesson 5's server">
-The hands-on part uses the `dristi` instance, its Elastic IP, Session Manager and the 80/443 rules from [lesson 5](../0005-doors/). If you're reading ahead, read it all now and do the hands-on after lesson 5's.
+The hands-on part uses the `dristi` instance, its Elastic IP, your SSH key and the 22/80/443 rules from [lesson 5](../0005-doors/). If you're reading ahead, read it all now and do the hands-on after lesson 5's.
 </Aside>
 
 ## First, from memory
 
 <Think id="pe-l6-recall-rules" prompt="Which inbound rules does Dristi's security group have after lesson 5, and why isn't 8080 one of them?" revealLabel="Check">
-TCP 80 and 443 from `0.0.0.0/0`, nothing else. 8080 is where Dristi listens, and it stays private: visitors go to Caddy on 80/443, and Caddy passes requests on. ([Lesson 5](../0005-doors/#brick-1--a-security-group-is-a-list-of-open-doors))
+TCP 22 from your address only (My IP), and TCP 80 and 443 from `0.0.0.0/0`. 8080 is where Dristi listens, and it stays private: visitors go to Caddy on 80/443, and Caddy passes requests on. ([Lesson 5](../0005-doors/#brick-1--a-security-group-is-a-list-of-open-doors))
 </Think>
 
 <Think id="pe-l6-recall-a-record" prompt="What does a DNS A record hold, and what does its TTL control?" revealLabel="Check">
@@ -76,7 +76,7 @@ Read it line by line: TLS 1.3; the certificate is for `caddyserver.com`; the nam
 What a Let's Encrypt certificate proves is narrow. They are **Domain Validation** certificates ([FAQ](https://letsencrypt.org/docs/faq/)): they prove that whoever asked *controlled the name* when it was checked. They say nothing about who you are or whether the site is honest. For Dristi that's exactly enough: librarians type your name, and the padlock means they reached the server that controls that name.
 
 <Aside type="note" title="Your name becomes public">
-Every certificate Let's Encrypt issues is published in public **Certificate Transparency** logs. Shortly after, "automated CT crawling bots will be able to discover your domain, attempt to access it" ([FAQ](https://letsencrypt.org/docs/faq/)). Expect strangers' requests in your logs within minutes. That's normal, and it's one more reason only 80 and 443 are open.
+Every certificate Let's Encrypt issues is published in public **Certificate Transparency** logs. Shortly after, "automated CT crawling bots will be able to discover your domain, attempt to access it" ([FAQ](https://letsencrypt.org/docs/faq/)). Expect strangers' requests in your logs within minutes. That's normal, and it's one more reason 22 is open only to you and nothing but 80 and 443 is open to everyone.
 </Aside>
 
 ## Brick 3 · How Let's Encrypt checks that you control the name
@@ -170,7 +170,7 @@ The visitor Python sees is `127.0.0.1`, which is Caddy, not the real client. Rem
 
 ## Hands-on
 
-You need **two** browser tabs with Session Manager (lesson 5, step 3) plus your laptop's terminal. Everywhere below, `<you>` stands for your DuckDNS subdomain and `<EIP>` for your Elastic IP. Never paste either into an answer box.
+You need **two** SSH windows on the server (`ssh -i ~/.ssh/dristi.pem ec2-user@<EIP>` in each; call them A and B) plus a third, plain terminal on your laptop. Everywhere below, `<you>` stands for your DuckDNS subdomain and `<EIP>` for your Elastic IP. Never paste either into an answer box.
 
 <Steps>
 
@@ -186,7 +186,7 @@ You need **two** browser tabs with Session Manager (lesson 5, step 3) plus your 
    It should print exactly your Elastic IP. If it shows an older address, your resolver probably still has the old answer cached and will ask again when the TTL runs out. `dig +short @1.1.1.1 <you>.duckdns.org` asks a different DNS server directly. Nothing below works until this prints the Elastic IP.
    </Think>
 
-2. **Install Caddy.** In **tab A** (Session Manager):
+2. **Install Caddy.** In **window A** (SSH):
 
    ```console
    $ uname -m
@@ -202,7 +202,7 @@ You need **two** browser tabs with Session Manager (lesson 5, step 3) plus your 
 
    `uname -m` must say `aarch64` (Arm, lesson 4). If it says `x86_64`, stop and tell me: you'd need the `amd64` file. `sha512sum` must print `caddy_2.11.9_linux_arm64.tar.gz: OK`, which shows the file you downloaded matches the one Caddy published. If `setcap` isn't found, run `sudo dnf install -y libcap` and try again.
 
-3. **Start the back office.** Still in tab A:
+3. **Start the back office.** Still in window A:
 
    ```console
    $ mkdir -p ~/pe-l6 && cd ~/pe-l6
@@ -212,7 +212,7 @@ You need **two** browser tabs with Session Manager (lesson 5, step 3) plus your 
 
    No `sudo` this time: 8080 is above 1024. Leave it running.
 
-4. **Start the front desk.** In **tab B**:
+4. **Start the front desk.** In **window B**:
 
    ```console
    $ caddy reverse-proxy --from <you>.duckdns.org --to 127.0.0.1:8080
@@ -221,7 +221,7 @@ You need **two** browser tabs with Session Manager (lesson 5, step 3) plus your 
    Caddy prints one JSON line per event. Watch for `"obtaining certificate"` and then `"certificate obtained successfully"`. That usually takes seconds. If you see `"error"` lines about the challenge, press `Ctrl+C` **once**, don't retry, and paste the error into the chat (remove your name and address first).
 
    <Think id="pe-l6-caddy-log" prompt="Did you see 'certificate obtained successfully'? In the 'trying to solve challenge' line, what was challenge_type (http-01 or tls-alpn-01)? Copy the storage path from the 'cleaning storage unit' line (it shows your home folder, not your name)." revealLabel="Compare">
-   You should see the success line. Caddy has two challenges enabled by default and picks one at random ([Caddy](https://caddyserver.com/docs/automatic-https#acme-challenges)), so `tls-alpn-01` (port 443) is just as fine as `http-01`. The storage path is probably `/home/ssm-user/.local/share/caddy`: that's `$HOME/.local/share/caddy` for `ssm-user`.
+   You should see the success line. Caddy has two challenges enabled by default and picks one at random ([Caddy](https://caddyserver.com/docs/automatic-https#acme-challenges)), so `tls-alpn-01` (port 443) is just as fine as `http-01`. The storage path should be `/home/ec2-user/.local/share/caddy`: that's `$HOME/.local/share/caddy` for `ec2-user`.
    </Think>
 
 5. **Knock with a name.** On your **laptop**:
@@ -248,9 +248,9 @@ You need **two** browser tabs with Session Manager (lesson 5, step 3) plus your 
    `(28)`, a timeout. Reason 1: the security group has no rule for 8080, so the request is dropped before it reaches the server (lesson 5). Reason 2: even if it got in, Python listens only on `127.0.0.1`, so it accepts connections only from the server itself. Two locks on one door.
    </Think>
 
-7. **Look at the logs.** In tab A, Python's log shows `127.0.0.1` for every request: Caddy. You may also see requests you didn't make, from the CT bots in brick 2.
+7. **Look at the logs.** In window A, Python's log shows `127.0.0.1` for every request: Caddy. You may also see requests you didn't make, from the CT bots in brick 2.
 
-8. **Stop both.** `Ctrl+C` in tab B, then in tab A. Then:
+8. **Stop both.** `Ctrl+C` in window B, then in window A. Then:
 
    ```console
    $ ls -R ~/.local/share/caddy/certificates
