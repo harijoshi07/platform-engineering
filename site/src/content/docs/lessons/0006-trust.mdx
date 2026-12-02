@@ -1,0 +1,323 @@
+---
+title: '6 · Trust'
+description: What HTTPS protects, what a certificate proves, and how Caddy gets one from Let's Encrypt for your DuckDNS name while passing requests to a program on 8080.
+sidebar:
+  label: '6 · Trust'
+  order: 6
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈45 min">
+**what HTTPS protects** → **what a certificate proves** → **how Let's Encrypt checks you** → **Caddy in front of 8080**. Win: `https://<you>.duckdns.org` opens in your browser with a padlock. The certificate comes from Let's Encrypt, Caddy fetched it on its own, and the page comes from a program on `8080` that the internet can't reach directly.
+</Aside>
+
+<Aside type="caution" title="Needs lesson 5's server">
+The hands-on part uses the `dristi` instance, its Elastic IP, Session Manager and the 80/443 rules from [lesson 5](../0005-doors/). If you're reading ahead, read it all now and do the hands-on after lesson 5's.
+</Aside>
+
+## First, from memory
+
+<Think id="pe-l6-recall-rules" prompt="Which inbound rules does Dristi's security group have after lesson 5, and why isn't 8080 one of them?" revealLabel="Check">
+TCP 80 and 443 from `0.0.0.0/0`, nothing else. 8080 is where Dristi listens, and it stays private: visitors go to Caddy on 80/443, and Caddy passes requests on. ([Lesson 5](../0005-doors/#brick-1--a-security-group-is-a-list-of-open-doors))
+</Think>
+
+<Think id="pe-l6-recall-a-record" prompt="What does a DNS A record hold, and what does its TTL control?" revealLabel="Check">
+An A record maps a name to an IPv4 address. The TTL is how long DNS servers that looked it up may keep (cache) the answer before asking again. ([Lesson 2](../0002-addresses-ports-and-dns/#brick-2--dns-turns-a-name-into-an-address))
+</Think>
+
+## The problem
+
+After lesson 5, your server answers on port 80 with plain HTTP. Every request and response crosses your Wi-Fi, your ISP, AWS and every network in between as readable text. When a librarian logs in to Dristi, their password would travel that way too. And nothing tells the browser it's really talking to *your* server and not to someone in between.
+
+## Brick 1 · What HTTPS protects
+
+HTTPS is HTTP sent through **TLS**. MDN lists what TLS gives a connection ([MDN: TLS](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Transport_Layer_Security)):
+
+| | Meaning | Without it |
+|---|---|---|
+| **Encryption** | data in transit "can't be read by any attackers" | anyone on the path reads the password |
+| **Integrity** | an attacker "can't secretly modify data (without detection)" | anyone on the path can change the page |
+| **Authentication** | the server proves it is who it claims to be | anyone on the path can pretend to be you |
+
+The attack it stops is the "manipulator in the middle": someone between the browser and the server who reads and changes traffic.
+
+It does **not** protect the server itself. A bug in Dristi, a weak password or a leaked key is still a problem over HTTPS. HTTPS protects the trip, not the ends.
+
+Encryption alone isn't enough. You could encrypt perfectly to the wrong server. The third row, authentication, is where certificates come in.
+
+## Brick 2 · A certificate ties a key to a name
+
+When a connection starts, the two sides do a **TLS handshake**. They agree on the TLS version and the algorithms, the server proves who it is, and they settle on a secret key that encrypts everything after, "including HTTP headers as well as bodies" (MDN).
+
+To prove who it is, the server shows a **certificate**. It "contains a digitally signed copy of the public key which is the counterpart of the website's private key. This binds the website's keys to their domain name" (MDN). Three parts matter:
+
+- **A name.** Which domain this certificate is for.
+- **A public key.** Only the holder of the matching **private key** can use it. The private key never leaves the server.
+- **A signature from a certificate authority (CA).** Browsers come with a list of CAs they trust. A certificate signed by one of them is believed.
+
+This is a real one, from Caddy's own site (`-v` makes curl print the handshake; `grep` keeps the certificate lines):
+
+```console
+$ curl -sS -vo /dev/null https://caddyserver.com/ 2>&1 | grep -E 'SSL connection|subject:|issuer:|date:|subjectAltName'
+* SSL connection using TLSv1.3 / AEAD-CHACHA20-POLY1305-SHA256 / [blank] / UNDEF
+*  subject: CN=caddyserver.com
+*  start date: Oct 12 12:02:35 2026 GMT
+*  expire date: Jan 10 12:02:34 2027 GMT
+*  subjectAltName: host "caddyserver.com" matched cert's "caddyserver.com"
+*  issuer: C=US; O=Let's Encrypt; CN=YE1
+```
+
+Read it line by line: TLS 1.3; the certificate is for `caddyserver.com`; the name in the URL matched the name in the certificate; Let's Encrypt signed it; and it lasts from 12 October to 10 January, about 90 days. Let's Encrypt's certificates "are valid for 90 days" ([Let's Encrypt FAQ](https://letsencrypt.org/docs/faq/)), so something has to renew them, over and over.
+
+What a Let's Encrypt certificate proves is narrow. They are **Domain Validation** certificates ([FAQ](https://letsencrypt.org/docs/faq/)): they prove that whoever asked *controlled the name* when it was checked. They say nothing about who you are or whether the site is honest. For Dristi that's exactly enough: librarians type your name, and the padlock means they reached the server that controls that name.
+
+<Aside type="note" title="Your name becomes public">
+Every certificate Let's Encrypt issues is published in public **Certificate Transparency** logs. Shortly after, "automated CT crawling bots will be able to discover your domain, attempt to access it" ([FAQ](https://letsencrypt.org/docs/faq/)). Expect strangers' requests in your logs within minutes. That's normal, and it's one more reason only 80 and 443 are open.
+</Aside>
+
+## Brick 3 · How Let's Encrypt checks that you control the name
+
+Nobody at Let's Encrypt looks at your request. A program on your server (an **ACME client**) and Let's Encrypt talk to each other automatically using a protocol called ACME ([Let's Encrypt: how it works](https://letsencrypt.org/how-it-works/)). The check we'll use is called **HTTP-01** ([challenge types](https://letsencrypt.org/docs/challenge-types/)):
+
+<Stepper
+  caption="One HTTP-01 check. Step through with the buttons or ← →."
+  steps={[
+    {
+      title: '1. Ask',
+      art: `  your server (ACME client) ───▶ Let's Encrypt
+     "I want a certificate for <you>.duckdns.org"`,
+      note: 'Let\'s Encrypt answers with a random token: put this where I can fetch it.',
+    },
+    {
+      title: '2. Put the token up',
+      art: `  your server serves:
+  http://<you>.duckdns.org/.well-known/acme-challenge/<TOKEN>
+      → the token + a thumbprint of your account key`,
+      note: 'Only someone who controls the server at that name can put a file there.',
+    },
+    {
+      title: '3. Let\'s Encrypt looks up the name',
+      art: `  Let's Encrypt ──DNS──▶ <you>.duckdns.org  A  <EIP>`,
+      note: 'The A record decides which machine gets checked. Wrong A record, wrong machine, failed check.',
+    },
+    {
+      title: '4. Let\'s Encrypt fetches it, from several places',
+      art: `  Let's Encrypt (many vantage points) ──HTTP, port 80──▶ <EIP>
+      [ security group: 80 open ] ──▶ your server ──▶ token ✓`,
+      note: 'Always port 80: "The HTTP-01 challenge can only be done on port 80." This is why lesson 5 opened 80.',
+    },
+    {
+      title: '5. Certificate issued',
+      art: `  Let's Encrypt ───▶ your server: signed certificate for <you>.duckdns.org
+                   (90 days; renew before it runs out)`,
+      note: 'Your server made the private key itself. Let\'s Encrypt never sees it: "No. Never."',
+    },
+  ]}
+/>
+
+Each step can fail for a reason you've already met: no A record or a wrong one (lesson 2), port 80 shut (lesson 5), nothing listening on 80 (lesson 5's `(7)`).
+
+**Failures are rate limited.** Let's Encrypt allows "up to 5 authorization failures per identifier … every hour", and "up to 5 certificates … per exact same set of identifiers every 7 days" ([rate limits](https://letsencrypt.org/docs/rate-limits/)). It names a common way to hit the second one: "deleting your ACME client's configuration data each time you deploy". So two rules: if getting a certificate fails, **stop and read the error** instead of retrying in a loop; and **keep the folder where the certificate is stored** (lesson 7 will matter here).
+
+(`duckdns.org` is on the [Public Suffix List](https://publicsuffix.org/list/public_suffix_list.dat), so Let's Encrypt counts your DuckDNS name as its own domain. Other DuckDNS users don't use up your limits.)
+
+## Brick 4 · Caddy sits in front
+
+You could run an ACME client, a TLS setup and a redirect separately (lesson 2's aside). **Caddy** does all three. Caddy's docs list what it needs to get a certificate on its own ([Caddy: automatic HTTPS](https://caddyserver.com/docs/automatic-https)):
+
+- "your domain's A/AAAA records point to your server" → DuckDNS, today
+- "ports 80 and 443 are open externally" → lesson 5
+- "Caddy can bind to those ports" → a Linux permission, below
+- "your data directory is writeable and persistent" → where the certificate and private key are kept
+- "your domain name appears somewhere relevant in the config" → one command-line flag
+
+Then it "provisions TLS certificates for all your sites and keeps them renewed" and "redirects HTTP to HTTPS".
+
+The other half of Caddy's job is being a **reverse proxy**. Think of a front desk: visitors only ever talk to the desk, the desk takes each request to the back office, and brings the answer back. Visitors never see the back office. Here the back office is a program on `127.0.0.1:8080`: today a test page, from lesson 13 Dristi.
+
+I ran this on my laptop. Python serves a page on 8080, bound to `127.0.0.1` so only the same machine can reach it, and Caddy forwards port 2080 to it (`caddy reverse-proxy --from :2080 --to 127.0.0.1:8080`, with no name, so no HTTPS):
+
+```console
+$ curl -si http://localhost:2080/
+HTTP/1.1 200 OK
+Content-Length: 33
+Content-Type: text/html
+Date: Wed, 02 Dec 2026 08:54:54 GMT
+Last-Modified: Wed, 02 Dec 2026 08:54:51 GMT
+Server: SimpleHTTP Python/3.15.2
+Via: 1.0 Caddy
+
+<h1>Hello from behind Caddy</h1>
+```
+
+`Server:` is Python's, since Python made the page. `Via: 1.0 Caddy` is what Caddy added on the way back. Python's log said:
+
+```
+127.0.0.1 - - [...] "GET / HTTP/1.1" 200 -
+```
+
+The visitor Python sees is `127.0.0.1`, which is Caddy, not the real client. Remember this for lesson 13: Dristi will need to be told where the real visitor came from.
+
+**Port permission.** Linux needs a special permission to listen below 1024 (lesson 2). You could run Caddy with `sudo`, but then all of it runs as root. Caddy's docs give a narrower way: grant the binary just that one permission with `setcap cap_net_bind_service=+p`, and Caddy "raises it only when binding a privileged port" ([Caddy: reverse proxy quick-start](https://caddyserver.com/docs/quick-starts/reverse-proxy)).
+
+**Where it keeps things.** On Linux, Caddy's data directory is `$HOME/.local/share/caddy` ([Caddy: conventions](https://caddyserver.com/docs/conventions)). The certificate *and its private key* are kept there.
+
+> 📖 **Primary source:** [Caddy: Automatic HTTPS](https://caddyserver.com/docs/automatic-https), the Overview, Activation and ACME challenges sections (about 10 min). Then [Let's Encrypt: How It Works](https://letsencrypt.org/how-it-works/) (5 min).
+
+## Hands-on
+
+You need **two** browser tabs with Session Manager (lesson 5, step 3) plus your laptop's terminal. Everywhere below, `<you>` stands for your DuckDNS subdomain and `<EIP>` for your Elastic IP. Never paste either into an answer box.
+
+<Steps>
+
+1. **Point your name at the server.** Sign in at [duckdns.org](https://www.duckdns.org/). Your domain's row has a box for its current IP. Type your Elastic IP and press **update ip**. If the page looks different, tell me in the chat. (Don't use the update URL with your token in it here: the token controls your name, so it's a secret, like a password.)
+
+   Then on your **laptop**:
+
+   ```console
+   $ dig +short <you>.duckdns.org
+   ```
+
+   <Think id="pe-l6-dig" prompt="Without pasting it: does dig print your Elastic IP? If it printed an older address or nothing, what might be going on (think TTL)?" revealLabel="Compare">
+   It should print exactly your Elastic IP. If it shows an older address, your resolver probably still has the old answer cached and will ask again when the TTL runs out. `dig +short @1.1.1.1 <you>.duckdns.org` asks a different DNS server directly. Nothing below works until this prints the Elastic IP.
+   </Think>
+
+2. **Install Caddy.** In **tab A** (Session Manager):
+
+   ```console
+   $ uname -m
+   $ cd ~
+   $ curl -sSLO https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_arm64.tar.gz
+   $ curl -sSLO https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_checksums.txt
+   $ sha512sum -c --ignore-missing caddy_2.11.9_checksums.txt
+   $ tar -xzf caddy_2.11.9_linux_arm64.tar.gz caddy
+   $ sudo mv caddy /usr/local/bin/caddy
+   $ sudo setcap cap_net_bind_service=+p /usr/local/bin/caddy
+   $ caddy version
+   ```
+
+   `uname -m` must say `aarch64` (Arm, lesson 4). If it says `x86_64`, stop and tell me: you'd need the `amd64` file. `sha512sum` must print `caddy_2.11.9_linux_arm64.tar.gz: OK`, which shows the file you downloaded matches the one Caddy published. If `setcap` isn't found, run `sudo dnf install -y libcap` and try again.
+
+3. **Start the back office.** Still in tab A:
+
+   ```console
+   $ mkdir -p ~/pe-l6 && cd ~/pe-l6
+   $ echo '<h1>Dristi will live here</h1>' > index.html
+   $ python3 -m http.server 8080 --bind 127.0.0.1
+   ```
+
+   No `sudo` this time: 8080 is above 1024. Leave it running.
+
+4. **Start the front desk.** In **tab B**:
+
+   ```console
+   $ caddy reverse-proxy --from <you>.duckdns.org --to 127.0.0.1:8080
+   ```
+
+   Caddy prints one JSON line per event. Watch for `"obtaining certificate"` and then `"certificate obtained successfully"`. That usually takes seconds. If you see `"error"` lines about the challenge, press `Ctrl+C` **once**, don't retry, and paste the error into the chat (remove your name and address first).
+
+   <Think id="pe-l6-caddy-log" prompt="Did you see 'certificate obtained successfully'? In the 'trying to solve challenge' line, what was challenge_type (http-01 or tls-alpn-01)? Copy the storage path from the 'cleaning storage unit' line (it shows your home folder, not your name)." revealLabel="Compare">
+   You should see the success line. Caddy has two challenges enabled by default and picks one at random ([Caddy](https://caddyserver.com/docs/automatic-https#acme-challenges)), so `tls-alpn-01` (port 443) is just as fine as `http-01`. The storage path is probably `/home/ssm-user/.local/share/caddy`: that's `$HOME/.local/share/caddy` for `ssm-user`.
+   </Think>
+
+5. **Knock with a name.** On your **laptop**:
+
+   ```console
+   $ curl -sSI http://<you>.duckdns.org/
+   $ curl -sS -vo /dev/null https://<you>.duckdns.org/ 2>&1 | grep -E 'subject:|issuer:|date:'
+   $ curl -sS https://<you>.duckdns.org/
+   ```
+
+   <Think id="pe-l6-knock-name" prompt="What status code and Location did the http:// request get? Who is the certificate's issuer, and how many days from start to expiry? What did the last curl print?" revealLabel="Compare">
+   `308 Permanent Redirect` with `Location: https://<you>.duckdns.org/` and `Server: Caddy`, the same as `caddyserver.com` gives (`curl -sI http://caddyserver.com/` printed exactly that for me). The issuer is `O=Let's Encrypt`, valid for about 90 days. The last curl printed `<h1>Dristi will live here</h1>`: Python made it, Caddy encrypted it.
+   </Think>
+
+   Now open `https://<you>.duckdns.org` in your browser. Click the padlock (or the icon left of the address) and look at the certificate.
+
+6. **Try the back door.** On your laptop:
+
+   ```console
+   $ curl -sS -m 5 http://<EIP>:8080/
+   ```
+
+   <Think id="pe-l6-back-door" prompt="Predict, then run: 200, (7) or (28)? Give two separate reasons it can't succeed." revealLabel="Compare">
+   `(28)`, a timeout. Reason 1: the security group has no rule for 8080, so the request is dropped before it reaches the server (lesson 5). Reason 2: even if it got in, Python listens only on `127.0.0.1`, so it accepts connections only from the server itself. Two locks on one door.
+   </Think>
+
+7. **Look at the logs.** In tab A, Python's log shows `127.0.0.1` for every request: Caddy. You may also see requests you didn't make, from the CT bots in brick 2.
+
+8. **Stop both.** `Ctrl+C` in tab B, then in tab A. Then:
+
+   ```console
+   $ ls -R ~/.local/share/caddy/certificates
+   ```
+
+   You'll see a folder for Let's Encrypt with your name inside, holding a `.crt` (public, the certificate) and a `.key` (**secret**, the private key). Never print, copy or paste the `.key` file. Leave the folder alone: next time Caddy starts, it reuses the certificate instead of asking for a new one.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the message (without your name or IP) into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="What does a Let's Encrypt certificate prove to a librarian's browser?"
+  options={[
+    'Whoever asked for it controlled the name',
+    'The site belongs to a registered company',
+    'The server has no security bugs in its code',
+  ]}
+  answer={0}
+>
+They are Domain Validation certificates: proof of control over the name at the time of the check. Nothing about who runs the site, and nothing about the server's own safety.
+</Quiz>
+
+<Quiz
+  question="Port 80 is shut but 443 is open. Which Let's Encrypt check fails?"
+  options={[
+    'All of them, as TLS also needs port 80',
+    'HTTP-01, which only ever uses port 80',
+    'None of them, since 443 is open for TLS',
+  ]}
+  answer={1}
+>
+"The HTTP-01 challenge can only be done on port 80." TLS-ALPN-01 would still work on 443, but Caddy also needs 80 to redirect `http://` visitors, so keep both open.
+</Quiz>
+
+<Quiz
+  question="Caddy keeps failing to get a certificate. What should you do?"
+  options={[
+    'Delete its data folder and restart it',
+    'Restart it every minute until it works',
+    'Stop it, read the error, fix the cause',
+  ]}
+  answer={2}
+>
+Five failures per name per hour and five certificates per name per week. Deleting the data folder forces a brand-new certificate, which is exactly the way into the weekly limit. The cause is nearly always DNS, a shut door, or nothing listening.
+</Quiz>
+
+<Quiz
+  question="Where does the private key for your certificate come from?"
+  options={[
+    'Let\'s Encrypt sends it with the certificate',
+    'Caddy makes it on your server and keeps it',
+    'DuckDNS stores it next to your A record',
+  ]}
+  answer={1}
+>
+Let's Encrypt never generates or stores your private key: "No. Never." Caddy creates it and keeps it in its data directory. That folder is a secret and must survive restarts.
+</Quiz>
+
+## Your turn
+
+<Think id="pe-l6-teachback" prompt="In 3–4 sentences, explain to a friend: what HTTPS protects (and what it doesn't), what a certificate proves, how Let's Encrypt checks you control the name, and what Caddy does in front of a program on 8080." revealLabel="Compare with a model answer">
+*Model answer:* HTTPS encrypts the trip between browser and server so nobody in between can read or change it, and it lets the server prove who it is; it doesn't make the server or the app safe. A certificate ties a public key to a domain name and is signed by a CA the browser trusts; from Let's Encrypt it only proves you controlled the name. To check, Let's Encrypt gives a token, looks up the name's A record and fetches the token over port 80 from several places. Caddy does that for you, renews it, redirects `http` to `https`, and passes each request to the program on `127.0.0.1:8080`, which the internet can't reach directly.
+</Think>
+
+The short version lives on the reference sheet: [Trust](../../reference/trust/).
+
+**Next:** Lesson 7, boxes: what an image and a container are, and why Caddy and Dristi will run in them (with the certificate folder kept safe).

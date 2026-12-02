@@ -1,0 +1,62 @@
+---
+title: Trust
+description: What HTTPS protects, what a certificate proves, how HTTP-01 works, Let's Encrypt's limits, and the Caddy commands from lesson 6.
+sidebar:
+  order: 6
+---
+
+From [lesson 6](../../lessons/0006-trust/).
+
+## What TLS gives a connection ([MDN](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Transport_Layer_Security))
+
+| | Stops |
+|---|---|
+| Encryption | reading traffic on the way |
+| Integrity | changing traffic on the way, unnoticed |
+| Authentication | someone pretending to be your server |
+
+It does not protect the server or the app itself.
+
+## A certificate
+
+- A name + a public key + a CA's signature. The private key stays on the server.
+- Let's Encrypt: Domain Validation only (you controlled the name), valid **90 days** ([FAQ](https://letsencrypt.org/docs/faq/)).
+- Published in Certificate Transparency logs: expect bots soon after.
+- Read one: `curl -sS -vo /dev/null https://NAME/ 2>&1 | grep -E 'subject:|issuer:|date:'`
+
+## HTTP-01 ([Let's Encrypt](https://letsencrypt.org/docs/challenge-types/))
+
+1. Client asks for a certificate, gets a token.
+2. Serves it at `http://NAME/.well-known/acme-challenge/TOKEN`.
+3. Let's Encrypt looks up NAME's A record and fetches it over **port 80** from several places.
+4. Certificate issued.
+
+Fails when: wrong or missing A record, port 80 shut, nothing listening on 80.
+
+## Limits ([rate limits](https://letsencrypt.org/docs/rate-limits/))
+
+| Limit | Value |
+|---|---|
+| Failed validations, per name per account | 5 per hour |
+| Certificates for the same set of names | 5 per 7 days |
+
+On failure: stop, read the error, fix the cause. Never delete Caddy's data folder to "start fresh".
+
+## Caddy ([automatic HTTPS](https://caddyserver.com/docs/automatic-https))
+
+Needs: A record → server, 80 and 443 open, permission to bind them, a persistent data folder, the name in its config.
+
+```console
+$ sudo setcap cap_net_bind_service=+p /usr/local/bin/caddy
+$ caddy reverse-proxy --from NAME --to 127.0.0.1:8080
+```
+
+| Caddy log line | Means |
+|---|---|
+| `obtaining certificate` | started |
+| `trying to solve challenge` | `challenge_type` says http-01 or tls-alpn-01 |
+| `certificate obtained successfully` | done |
+
+- Redirects `http://` to `https://` with `308 Permanent Redirect`.
+- Adds `Via: 1.0 Caddy` to responses. The program behind it sees `127.0.0.1` as the client.
+- Data folder on Linux: `$HOME/.local/share/caddy` ([conventions](https://caddyserver.com/docs/conventions)). Holds the private keys: secret, keep it.

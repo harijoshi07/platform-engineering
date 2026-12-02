@@ -68,8 +68,18 @@
   HTTP-01 only on port 80; certificates valid 90 days. Use for: lesson 6.
 - [Spring Boot: embedded web server how-to](https://docs.spring.io/spring-boot/how-to/webserver.html)
   server.ssl.*, running behind a front-end proxy. Use for: lesson 6.
-- [DuckDNS FAQ](https://www.duckdns.org/faqs.jsp)
-  Free dynamic DNS; update call takes an optional ip. Use for: Dristi's name (lesson 13). No TXT records documented, so plan on the HTTP-01 challenge.
+- [DuckDNS FAQ](https://www.duckdns.org/faqs.jsp) and [spec](https://www.duckdns.org/spec.jsp)
+  Free dynamic DNS; update URL takes the account token (a secret) and an optional ip. A TXT API exists, but we use HTTP-01 so no token lives on the server. Use for: lesson 6.
+- [Caddy: Automatic HTTPS](https://caddyserver.com/docs/automatic-https)
+  Five requirements, HTTP/TLS-ALPN challenges picked at random, staging for tests, retries and issuer fallback. Use for: lesson 6 primary source.
+- [Caddy: reverse proxy quick-start](https://caddyserver.com/docs/quick-starts/reverse-proxy), [command line](https://caddyserver.com/docs/command-line), [conventions](https://caddyserver.com/docs/conventions), [install](https://caddyserver.com/docs/install)
+  `caddy reverse-proxy --from --to`; `setcap cap_net_bind_service=+p` (v2.11.8+); data dir `$HOME/.local/share/caddy`. Releases on GitHub with SHA-512 checksums. Use for: lesson 6.
+- [Let's Encrypt: How It Works](https://letsencrypt.org/how-it-works/) and [rate limits](https://letsencrypt.org/docs/rate-limits/)
+  ACME, domain validation from multiple vantage points; 5 failures/name/hour, 5 certs per exact set per 7 days. Use for: lesson 6, and lesson 7 (keep the data volume).
+- [MDN: Transport Layer Security](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Transport_Layer_Security)
+  Encryption, integrity, authentication; handshake; certificates; HSTS. Use for: lesson 6.
+- [Public Suffix List](https://publicsuffix.org/list/public_suffix_list.dat)
+  Includes duckdns.org, so each DuckDNS name is its own registered domain for rate limits.
 - [Python docs: http.server](https://docs.python.org/3/library/http.server.html)
   The one-line test server; the docs say it is not for production. Use for: lesson 1 hands-on.
 - [AWS: What is Amazon EC2? (concepts)](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/concepts.html)
