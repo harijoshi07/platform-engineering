@@ -31,3 +31,6 @@
 - Planned instance: t4g.small (Arm64) in ap-south-1. Images must be arm64 (lessons 7–8). 2 GiB may be tight for JVM + Postgres; measure, resize to t4g.medium if needed.
 - 2026-12-02: Hari asked for lesson 4 with lesson 3 barely done (only filler in `pe-l3-bill`; budget unconfirmed; NAT recall unanswered). Lesson 4 starts with a "no budget, no launch" gate and repeats the NAT recall. Ask in chat whether the budget exists.
 - Lesson 4 launches without a key pair (plan: Session Manager in lesson 5; needs an IAM instance role, so lesson 5 must touch IAM lightly before lesson 12). Unverified for lesson 5: wizard's default SSH rule, default VPC CIDR, whether no inbound rules = all inbound blocked.
+- 2026-12-02: Hari chose **read ahead, do later**: keep writing lessons; they'll do the hands-on parts afterwards, in order. Keep the list below current and remind them at the end of each turn.
+- Hands-on waiting (none done yet beyond lessons 1–2): L3 budget alarm + plan/credits; L4 launch t4g.small + Elastic IP + curl knock; L5 IAM role dristi-server + Session Manager + port 80/443 rules.
+- Lesson 5 written. Lesson 6 plan: HTTPS/certificates/Let's Encrypt HTTP-01, Caddy on the server (no containers yet? decide: install Caddy directly, then containerise in lesson 7), DuckDNS A record → EIP.

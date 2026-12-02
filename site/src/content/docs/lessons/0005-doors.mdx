@@ -1,0 +1,225 @@
+---
+title: '5 · Doors'
+description: Security groups decide what reaches your server. Get a shell without opening a port, then open exactly one door and see all three answers a server can give.
+sidebar:
+  label: '5 · Doors'
+  order: 5
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 3 bricks · ≈40 min">
+**security groups** → **a way in without a door (Session Manager)** → **a role that lets the server talk to AWS**. Win: you get a shell on your server with no port open, serve a page from it, and open port 80 to see the three different answers: dropped, served, refused.
+</Aside>
+
+<Aside type="caution" title="Needs lesson 4's server">
+The hands-on part uses the `dristi` instance and Elastic IP from [lesson 4](../0004-renting-a-computer/). If you're reading ahead, read it all now and do the hands-on after lesson 4's.
+</Aside>
+
+## First, from memory
+
+<Think id="pe-l5-recall-stop" prompt="What's the difference in cost and in risk between stopping and terminating your instance?" revealLabel="Check">
+Stopped: no instance charge, but the disk (and the Elastic IP) are still billed; you can start it again. Terminated: nothing billed, but it is "permanent and irreversible" and the root disk is deleted by default. ([Lesson 4](../0004-renting-a-computer/#brick-2--running-stopped-terminated))
+</Think>
+
+<Think id="pe-l5-recall-timeout" prompt="curl to your Elastic IP printed (28) Connection timed out after 5 seconds. What did that tell you, compared with an instant (7)?" revealLabel="Check">
+`(28)`: nothing replied at all, so something dropped the request on the way. `(7)`: the machine replied straight away that nothing listens on that port. ([Lesson 4](../0004-renting-a-computer/#hands-on))
+</Think>
+
+## The problem
+
+Your server runs, it has a fixed address, and every request to it vanishes. Two things are missing: a way for **you** to get in and work on it, and a way for **librarians** to reach Dristi. Both are about doors. Opening too many is how servers get broken into.
+
+## Brick 1 · A security group is a list of open doors
+
+Every instance has at least one **security group**: a list of the traffic that may reach it. AWS's rules ([AWS: security group rules](https://docs.aws.amazon.com/vpc/latest/userguide/security-group-rules.html)):
+
+- **Allow-only.** "You can specify allow rules, but not deny rules." Anything not on the list doesn't get in: "The only traffic that reaches the instance is the traffic allowed by the security group rules."
+- **Shut by default.** "When you first create a security group, it has no inbound rules. Therefore, no inbound traffic is allowed until you add inbound rules."
+- **Outbound open by default.** A new group "has an outbound rule that allows all outbound traffic". Your server can call out to the internet.
+- **Stateful.** "If you send a request from an instance, the response traffic for that request is allowed to reach the instance regardless of the inbound security group rules." Replies to your server's own requests always get back in.
+
+An inbound rule names a **protocol and port** (TCP 80) and a **source**, the addresses allowed to use it. `0.0.0.0/0` means every IPv4 address: it "enables anyone to access your instances from any IP address".
+
+That is what dropped your lesson 4 `curl`: no rule for port 80, so the request never reached the instance, and nothing answered.
+
+<Aside type="note" title="Not the same as your home router">
+Both can block a request from outside, but for different reasons. Your home router's NAT *can't tell which device* a request is for, because many devices share one address. A security group knows exactly which instance the request is for. It drops the request because *you haven't allowed it*. Add a rule, and the request goes through.
+</Aside>
+
+Dristi needs exactly two doors open to the world: **80** (HTTP, so Caddy can redirect to HTTPS and get certificates) and **443** (HTTPS). Not `8080`: Dristi stays behind Caddy ([lesson 2](../0002-addresses-ports-and-dns/#brick-1--a-url-picks-the-port)). And for you?
+
+## Brick 2 · Getting in: SSH or Session Manager
+
+There are two ways to get a shell on the server:
+
+| | **SSH** | **Session Manager** |
+|---|---|---|
+| Door needed | inbound port 22 ([AWS](https://docs.aws.amazon.com/vpc/latest/userguide/security-group-rules.html)) | **none**: "without the need to open inbound ports, maintain bastion hosts, or manage SSH keys" ([AWS](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html)) |
+| Secret to guard | a private key file (`.pem`) on your laptop ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/connect-linux-inst-ssh.html)) | your AWS login |
+| Who may connect | anyone the door allows who has the key | whoever AWS permissions allow |
+| How it reaches the server | your laptop connects **in** to port 22 | an agent on the server connects **out** to AWS on port 443 |
+
+AWS's SSH guide says the security group should allow SSH "from your IP address", not from everyone. But your home's public address belongs to your router and can change (lesson 1). Every change would mean editing the rule, or giving up and opening 22 to `0.0.0.0/0`.
+
+Session Manager avoids the problem: the server makes the connection outward, so no inbound door is needed. The agent "must also allow HTTPS (port 443) outbound traffic" to AWS's Systems Manager endpoints ([AWS: prerequisites](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-prerequisites.html)), and outbound is open by default. Your shell runs as a user called `ssm-user`, which the agent creates "with root or administrator permissions".
+
+<Stepper
+  caption="Two ways in. Step through with the buttons or ← →."
+  steps={[
+    {
+      title: 'SSH: you knock on port 22',
+      art: `  laptop ───── TCP 22 ─────▶ [ security group ] ──▶ instance (sshd)
+                               needs inbound rule 22
+                               + your .pem key`,
+      note: 'The door has to be open, and the internet can see it is open.',
+    },
+    {
+      title: 'Session Manager: the server calls out',
+      art: `  instance (SSM agent) ───── HTTPS 443 out ─────▶ AWS Systems Manager
+                               allowed: outbound is open`,
+      note: 'Stateful: the replies to this outbound connection come back in without any inbound rule.',
+    },
+    {
+      title: 'You join through AWS',
+      art: `  you (AWS console) ──▶ AWS Systems Manager ◀═══ already connected ═══ instance
+                                                    inbound rules: none needed`,
+      note: 'Your shell rides on the connection the server opened. Port 22 stays shut.',
+    },
+  ]}
+/>
+
+We use Session Manager. Port 22 stays shut.
+
+## Brick 3 · The server needs permission to talk to AWS
+
+There's a catch. For the agent's call to AWS to be accepted, the instance must be **allowed** to use Systems Manager. You give an instance permissions by attaching an **IAM role** to it, and the role holds policies. For this one, AWS's setup guide names the policy **AmazonSSMManagedInstanceCore** ([AWS: instance permissions](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-instance-permissions.html)).
+
+You can attach a role to "an instance that is running or stopped", and "You can only attach one IAM role to an instance" ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/attach-iam-role.html)). That one role will collect every permission the server needs: Session Manager today, backups to S3 later. Lesson 12 covers IAM properly. Today, one role with one policy is enough.
+
+> 📖 **Primary source:** [AWS: Control traffic to your AWS resources using security groups](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-security-groups.html) (about 10 min), then the first screen of [Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html).
+
+## Hands-on
+
+AWS console, region **Mumbai**. As in lesson 4, I can't see your account, so the console steps have no output from me. The curl outputs are ones I captured on my laptop earlier.
+
+<Steps>
+
+1. **Create the role.** IAM → **Roles** → **Create role**. Trusted entity: **AWS service**, use case **EC2**. On the permissions page, search for **AmazonSSMManagedInstanceCore** and tick it. Name the role `dristi-server` and create it.
+
+2. **Attach it to the instance.** EC2 → Instances → select `dristi` → **Actions → Security → Modify IAM role**. Choose `dristi-server`, then **Update IAM role**.
+
+3. **Connect without a door.** Select `dristi` → **Connect** → **Session Manager** tab → **Connect**. A terminal opens in your browser. If the console says the instance isn't ready for Session Manager, wait a few minutes and try again. If it still won't, paste the message into the chat.
+
+   Then run:
+
+   ```console
+   $ whoami
+   $ curl -s -4 ifconfig.me
+   $ sudo ss -tlnp
+   ```
+
+   <Think id="pe-l5-inside" prompt="What did whoami print? Without pasting the address: is the ifconfig.me answer your Elastic IP? Why could the server reach ifconfig.me when no inbound rule exists? And which ports does ss show something listening on?" revealLabel="Compare">
+   `ssm-user`. Yes, the server's requests leave from its Elastic IP. Outbound is allowed by default, and the security group is stateful, so the replies get back in. In `ss` you'll probably see `sshd` listening on `:22`. **Listening is not the same as reachable**: sshd is waiting, but no rule lets anyone reach port 22.
+   </Think>
+
+4. **Serve a page on port 80.** Still in the session:
+
+   ```console
+   $ mkdir -p ~/pe-l5 && cd ~/pe-l5
+   $ echo '<h1>Hello from my server</h1>' > index.html
+   $ sudo python3 -m http.server 80
+   ```
+
+   `sudo` because Linux needs special permission to listen below port 1024 (lesson 2). If `python3` isn't found, tell me.
+
+5. **Knock: door shut, someone home.** On your **laptop**:
+
+   ```console
+   $ curl -sS -m 5 http://<EIP>/
+   ```
+
+   <Think id="pe-l5-knock-shut" prompt="Something is now listening on port 80. Predict: 200, (7) or (28)? Then run it." revealLabel="Compare">
+   Still `(28) Connection timed out`. The program is listening, but no rule lets the request through. The door decides before the program ever sees the request.
+   </Think>
+
+6. **Open one door.** EC2 → `dristi` → **Security** tab → click its security group → **Edit inbound rules** → **Add rule**: Type **HTTP** (TCP 80), Source **Anywhere-IPv4** (`0.0.0.0/0`). Save. Run the same curl again.
+
+   <Think id="pe-l5-knock-open" prompt="What came back this time? And what new line appeared in the server's log in the session tab?" revealLabel="Compare">
+   Your `<h1>Hello from my server</h1>` (curl with `-si` would show `HTTP/1.0 200 OK`, like lesson 1). The log line starts with **your home router's public address**: the same address `curl -4 ifconfig.me` showed on your laptop in lesson 1. That is your first page served to the internet.
+   </Think>
+
+7. **Door open, nobody home.** In the session, stop the server with `Ctrl+C`. Then curl again from your laptop.
+
+   <Think id="pe-l5-knock-nobody" prompt="Predict, then run: which error now, and why is it different from step 5?" revealLabel="Compare">
+   `(7) … Couldn't connect to server`, instantly. The door is open, so the request reaches the instance, and the instance replies at once that nothing listens on port 80. In step 5 the door was shut, so nothing replied at all and curl waited 5 seconds for `(28)`.
+   </Think>
+
+8. **Add the second door.** Same security group → **Edit inbound rules** → **Add rule**: Type **HTTPS** (TCP 443), Source **Anywhere-IPv4**. Save. You'll now have exactly two inbound rules: 80 and 443. Check that there's **no** rule for 22 or 8080.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the message (not your IP) into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A new security group has no inbound rules. What can reach the instance?"
+  options={[
+    'Only replies to requests it sent out',
+    'Everything, until you add a deny rule',
+    'Only traffic on ports 80 and 443',
+  ]}
+  answer={0}
+>
+"No inbound traffic is allowed until you add inbound rules", and there are no deny rules at all. But security groups are stateful, so replies to the server's own outbound requests still get in.
+</Quiz>
+
+<Quiz
+  question="Why can Session Manager reach your server with port 22 closed?"
+  options={[
+    'It quietly opens port 22 for each session',
+    'AWS can skip security groups for its staff',
+    'The agent on the server connects out to AWS',
+  ]}
+  answer={2}
+>
+The SSM agent opens an outbound HTTPS connection to Systems Manager. Outbound is allowed, and replies come back in because security groups are stateful. Your shell rides on that connection.
+</Quiz>
+
+<Quiz
+  question="Port 80 is open, and curl instantly prints (7) Couldn't connect. What is true?"
+  options={[
+    'The security group dropped the request',
+    'Nothing on the server listens on port 80',
+    'The Elastic IP is not attached anymore',
+  ]}
+  answer={1}
+>
+An instant refusal means the request reached the machine and the machine answered "nobody here". A shut door would have given silence and `(28)` after the timeout.
+</Quiz>
+
+<Quiz
+  question="Which inbound rules should Dristi's server have when it goes live?"
+  options={[
+    'TCP 22, 80, 443 and 8080 from anywhere',
+    'TCP 8080 from anywhere, nothing else',
+    'TCP 80 and 443 from anywhere, nothing else',
+  ]}
+  answer={2}
+>
+80 and 443 for Caddy (redirects, certificates, HTTPS). Dristi's 8080 stays private behind Caddy, and you get in through Session Manager, so 22 stays shut.
+</Quiz>
+
+## Your turn
+
+<Think id="pe-l5-teachback" prompt="In 3–4 sentences, explain to a friend: what a security group is, why you get a shell without opening port 22, and the three answers a server can give to curl (and what each means)." revealLabel="Compare with a model answer">
+*Model answer:* A security group is an allow-only list of the inbound traffic that may reach an instance. Anything not listed is dropped, while outbound is open and replies come back because it's stateful. Session Manager works because an agent on the server connects out to AWS over 443; the instance just needs an IAM role with AmazonSSMManagedInstanceCore, and port 22 never opens. A page means the door is open and something listens. An instant `(7)` means the door is open but nothing listens. A `(28)` timeout means the door is shut and nothing answered at all.
+</Think>
+
+The short version lives on the reference sheet: [Doors](../../reference/doors/).
+
+**Next:** Lesson 6, trust: what HTTPS actually protects, what a certificate proves, and Caddy getting one for your DuckDNS name on its own.

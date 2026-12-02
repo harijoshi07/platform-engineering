@@ -54,6 +54,14 @@
   AL2023 is free; SSM Agent usually preinstalled. Use for: lessons 4–5.
 - [AWS: security groups](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-security-groups.html)
   Stateful; default group used if none chosen. Use for: lesson 5.
+- [AWS: security groups (VPC guide)](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-security-groups.html) and [rules](https://docs.aws.amazon.com/vpc/latest/userguide/security-group-rules.html)
+  Allow-only, no inbound by default, all outbound by default, stateful, 0.0.0.0/0. Use for: lesson 5 primary source.
+- [AWS Systems Manager: Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html), [prerequisites](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-prerequisites.html), [instance permissions](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-instance-permissions.html), [starting a session](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-sessions-start.html)
+  No inbound ports or SSH keys; outbound 443; AmazonSSMManagedInstanceCore; ssm-user. Use for: lesson 5.
+- [AWS: attach an IAM role to an instance](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/attach-iam-role.html)
+  Running or stopped; one role per instance. Use for: lessons 5, 12.
+- [AWS: connect with SSH](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/connect-linux-inst-ssh.html)
+  Needs the .pem key and an inbound rule from your IP. Use for: the SSH comparison.
 - [AWS: Regions](https://docs.aws.amazon.com/global-infrastructure/latest/regions/aws-regions.html)
   ap-south-1 = Mumbai; pick a region close to users. Use for: lesson 4.
 - [Let's Encrypt: challenge types](https://letsencrypt.org/docs/challenge-types/) and [FAQ](https://letsencrypt.org/docs/faq/)
@@ -97,6 +105,5 @@ Hari wants communities listed (confirmed 2026-12-01).
 ## Gaps
 
 - Postgres backup and restore (pg_dump / pg_restore docs) not yet verified. Needed for lesson 9.
-- Session Manager docs not yet verified. Needed for lesson 5.
 - Whether a new cost budget counts credits by default: not in the docs; Hari to report from the console.
 - Data transfer out pricing not yet fetched.

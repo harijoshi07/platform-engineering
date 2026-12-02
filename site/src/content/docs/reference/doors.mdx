@@ -1,0 +1,42 @@
+---
+title: Doors
+description: Security group rules, Dristi's inbound rules, Session Manager setup, and how to read the three answers to curl.
+sidebar:
+  order: 5
+---
+
+From [lesson 5](../../lessons/0005-doors/).
+
+## Security groups ([AWS](https://docs.aws.amazon.com/vpc/latest/userguide/security-group-rules.html))
+
+- Allow-only: no deny rules.
+- New group: **no inbound** rules (nothing gets in), **all outbound** allowed.
+- Stateful: replies to the instance's own requests always get back in.
+- Source `0.0.0.0/0` = every IPv4 address.
+
+## Dristi's inbound rules
+
+| Type | Port | Source | Why |
+|---|---|---|---|
+| HTTP | 80 | `0.0.0.0/0` | Caddy: redirect to HTTPS, Let's Encrypt HTTP-01 |
+| HTTPS | 443 | `0.0.0.0/0` | Caddy: the app |
+
+Never: 22 (use Session Manager), 8080 (Dristi stays behind Caddy).
+
+## Session Manager setup ([AWS](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-instance-permissions.html))
+
+1. IAM → Roles → Create role → AWS service → EC2 → policy **AmazonSSMManagedInstanceCore** → name `dristi-server`.
+2. EC2 → instance → Actions → Security → **Modify IAM role** → `dristi-server` → Update IAM role.
+3. Instance → **Connect** → Session Manager → Connect. You are `ssm-user` (has admin rights).
+
+Needs: SSM Agent (usually preinstalled on Amazon Linux 2023), outbound HTTPS 443 (open by default).
+
+## Three answers to curl
+
+| curl says | Door | Listener |
+|---|---|---|
+| the page / `200 OK` | open | yes |
+| `(7) Couldn't connect`, instantly | open | **no** |
+| `(28) Connection timed out` | **shut** (or wrong address) | unknown |
+
+Listening (`sudo ss -tlnp`) is not the same as reachable.
