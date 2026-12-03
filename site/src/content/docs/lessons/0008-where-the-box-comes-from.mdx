@@ -1,0 +1,358 @@
+---
+title: '8 · Where the box comes from'
+description: How GitHub Actions builds Dristi's image on every push, how a registry stores it, why the image it builds today won't run on your Arm server, and the two-line fix.
+sidebar:
+  label: '8 · Where the box comes from'
+  order: 8
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 3 bricks · ≈45 min">
+**CI (a computer that builds on every push)** → **registry (where images live)** → **building for the right processor**. Win: you push to Dristi's repository, GitHub builds an **Arm** image of Dristi, and your server pulls it and runs Java inside it. Dristi itself starts once its databases (lesson 9) and its settings (lesson 11) exist.
+</Aside>
+
+<Aside type="caution" title="Needs lesson 7's server">
+The hands-on part uses the `dristi` server with Docker (lesson 7), and your Dristi repository on GitHub. If you're reading ahead, read it all now and do the hands-on after lesson 7's.
+</Aside>
+
+## First, from memory
+
+<Think id="pe-l8-recall-arch" prompt="Lesson 7 said an image you build on the server is Arm automatically, but an image built elsewhere 'must ask for Arm'. Why does the processor matter for a container at all?" revealLabel="Check">
+A container is a process that shares the server's kernel and processor; nothing in between translates the program. So the code inside must be built for the server's architecture, `linux/arm64` on a t4g. ([Lesson 7](../0007-boxes/#brick-1--an-image-is-a-packed-box))
+</Think>
+
+<Think id="pe-l8-recall-down" prompt="Which one command on the server would delete Caddy's certificate, and why?" revealLabel="Check">
+`docker compose down -v`. The `-v` removes named volumes, and `caddy_data` holds the certificate and its private key. ([Lesson 7](../0007-boxes/#brick-4--compose-the-whole-server-in-one-file))
+</Think>
+
+## The problem
+
+Dristi's Dockerfile has to compile Kotlin and the React admin app before it can build an image. The Dockerfile gives Gradle 1 GB of memory, and on GitHub's machine the compile alone takes about three minutes. Doing it **on the server**:
+
+- **Starves the app.** A t4g.small has 2 GiB. While Gradle compiles, Dristi, Postgres and Redis fight it for memory.
+- **Needs the source code and the build tools on the server**: more to install, more to keep secret.
+- **Builds whatever happens to be in the folder**, not a known commit.
+
+The fix: build somewhere else, every time, the same way, and have the server only *download* the result. That's two new pieces: a computer that builds (CI), and a place that stores what it built (a registry).
+
+## Brick 1 · CI: a rented computer that follows your recipe on every push
+
+**Continuous integration (CI)** means every push is built (and usually tested) automatically. GitHub's version is **GitHub Actions**, "a continuous integration and continuous delivery (CI/CD) platform that allows you to automate your build, test, and deployment pipeline" ([GitHub: understanding GitHub Actions](https://docs.github.com/en/actions/get-started/understand-github-actions)). Its words, from the same page:
+
+| Word | GitHub's definition |
+|---|---|
+| **workflow** | "a configurable automated process that will run one or more jobs". A YAML file in `.github/workflows/` |
+| **event** | "a specific activity in a repository that triggers a workflow run", like a push |
+| **job** | "a set of steps in a workflow that is executed on the same runner" |
+| **step** | "either a shell script that will be executed, or an action that will be run" |
+| **action** | "a pre-defined, reusable set of jobs or code that performs specific tasks", written by someone else |
+| **runner** | "a server that runs your workflows when they're triggered". GitHub rents you a fresh one for each job |
+
+Your Dristi repository already has one: `.github/workflows/image.yml`. Here it is, with your GitHub name replaced by `<gh-user>` where it shows up later:
+
+```yaml
+name: image
+
+on:
+  push:
+    branches: [main]
+    paths: [backend/**, web/**, ops/aws/Dockerfile, .github/workflows/image.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/dristi" >> "$GITHUB_ENV"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ops/aws/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+```
+
+Read it top to bottom:
+
+| Part | Says |
+|---|---|
+| `on: push: branches: [main]` + `paths` | **event**: run when a push to `main` changes the app, the admin site, the Dockerfile or this file. `workflow_dispatch` adds a "Run workflow" button |
+| `permissions` | what this run's automatic token may do: read the code, **write packages** (push images) |
+| `runs-on: ubuntu-latest` | the **runner**: a fresh Ubuntu machine from GitHub. Remember this line |
+| `actions/checkout` | copy your repository onto the runner |
+| `setup-buildx`, `login-action` | prepare Docker's builder; log in to the registry `ghcr.io` |
+| `Image name` | a shell step: the name becomes `ghcr.io/<gh-user>/dristi` (`,,` makes it lowercase; registries want lowercase) |
+| `build-push-action` | `docker build` with `ops/aws/Dockerfile`, then push it under two tags |
+
+**The token.** `secrets.GITHUB_TOKEN` isn't something you created. "At the start of each workflow job, GitHub automatically creates a unique `GITHUB_TOKEN`", its permissions "are limited to the repository that contains your workflow", and it "expires when the job finishes" ([GitHub: GITHUB_TOKEN](https://docs.github.com/en/actions/concepts/security/github_token)). The `permissions` block trims it "so that you only allow the minimum required access" ([workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)). No password is stored anywhere for the build.
+
+**The recipe.** `ops/aws/Dockerfile` is a *multi-stage* Dockerfile: several `FROM`s, and only the last one becomes the image.
+
+```dockerfile
+FROM node:24-bookworm-slim AS node                 # stage 1: just to borrow Node
+
+FROM eclipse-temurin:25-jdk AS build               # stage 2: JDK + Node, compile
+COPY --from=node /usr/local/ /usr/local/
+WORKDIR /src
+COPY web ./web
+COPY backend ./backend
+WORKDIR /src/backend
+RUN ./gradlew bootJar … && cp build/libs/*.jar /app.jar
+
+FROM eclipse-temurin:25-jre                        # stage 3: the image you ship
+RUN useradd --system --uid 10001 dristi
+COPY --from=build /app.jar /app/dristi.jar
+USER dristi
+ENV SPRING_PROFILES_ACTIVE=prod
+EXPOSE 8080
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=60", "-jar", "/app/dristi.jar"]
+```
+
+The compiler, Gradle, Node and the source code stay in the `build` stage and are thrown away. The shipped image has only a Java runtime (JRE, smaller than the JDK) and one jar, and runs as a plain user `dristi`, not root.
+
+**Money.** Your Dristi repository is private. On a private repository, GitHub Free includes **$12 of runner time a month**; at the listed rate of $0.005 a minute for a 2-core Arm Linux runner, a 5-minute build costs about 2.5 cents ([GitHub: Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)). Public repositories run free.
+
+## Brick 2 · A registry is where images live
+
+A **registry** stores images so other machines can pull them. Docker Hub is one (where `caddy` came from). GitHub has one too, the **Container registry**, at `ghcr.io`. "The Container registry stores container images within your organization or personal account", named `ghcr.io/NAMESPACE/IMAGE_NAME` ([GitHub: Container registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)).
+
+The build pushes one image under **two tags**. This is from Dristi's real build log (2 December):
+
+```
+#21 pushing manifest for ghcr.io/<gh-user>/dristi:latest@sha256:b809042e…
+#21 pushing manifest for ghcr.io/<gh-user>/dristi:f4c2ca83373612640d7743d62c6f99c6e5e6d1ef@sha256:b809042e…
+#21 DONE 11.8s
+```
+
+- **`:latest`** moves: tomorrow's build takes it over.
+- **`:f4c2ca8…`** is the **commit** it was built from (`github.sha`, "the commit SHA that triggered the workflow", [GitHub: variables](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)). It never moves. If a new version breaks, you go back by naming the old commit.
+- **`@sha256:b809042e…`** is the **digest**: a fingerprint of the content itself. Both tags point at the same digest, because they're the same image.
+
+**Who can pull it.** "When you first publish a package, the default visibility is private", and a package published from a workflow is linked to its repository and "inherits the access permissions of the linked repository" (GitHub, same page). Dristi's repository is private, so the image is private, which is right: the jar inside is your whole app.
+
+So your server needs its own permission to pull. The workflow's token is gone when the job ends, so the server uses a **personal access token (classic)**: GitHub Packages "only supports authentication using a personal access token (classic)", and the scope to pull is `read:packages` ("download container images and read their metadata"). Give it **only** that scope: if it leaks, it can download your image and nothing else.
+
+`docker login` saves it on the server. Without a credential helper, "Docker stores credentials in the `config.json` file in a base64-encoded format", in `$HOME/.docker/config.json`, which is "less secure" ([Docker: login](https://docs.docker.com/reference/cli/docker/login/)). Base64 is an encoding, not encryption: anyone who can read that file has the token. Use `--password-stdin` so the token never "end[s] up in the shell's history, or log-files".
+
+**Money.** Storage and bandwidth for `ghcr.io` images are "currently free", and GitHub promises "at least one month in advance" notice of any change ([GitHub: Packages billing](https://docs.github.com/en/billing/concepts/product-billing/github-packages)).
+
+## Brick 3 · Built for the wrong processor
+
+Here's a line from the same build log, where Docker describes the machine it's about to build on:
+
+```
+BuildKit version:      v0.35.1
+Platforms:             linux/amd64, linux/amd64/v2, linux/amd64/v3, linux/amd64/v4, linux/386
+```
+
+`runs-on: ubuntu-latest` rents an Intel/AMD runner, and the workflow never asks for any other platform. So **every Dristi image built so far is `linux/amd64`**. Your t4g server is `linux/arm64`.
+
+What happens when an Arm machine pulls an image that only exists for amd64? I recreated it on my laptop, which is Arm like your server: a tiny image built only for `linux/amd64` (the way the workflow builds, with the same provenance record attached), pushed to a throwaway local registry, then pulled:
+
+```console
+$ docker pull localhost:5099/pe-l8:intel
+Error response from daemon: no matching manifest for linux/arm64/v8 in the manifest list entries: no match for platform in manifest: not found
+```
+
+The image's **manifest list** is its table of contents: one entry per platform. Docker looked for `linux/arm64/v8`, found only `linux/amd64` (plus the provenance record, which isn't a platform), and refused. That's the good outcome: it fails at pull, loudly, not halfway through starting your app.
+
+There are three ways to get an Arm image, according to Docker ([Docker: multi-platform builds](https://docs.docker.com/build/building/multi-platform/)):
+
+1. **Emulation (QEMU)** on the Intel runner. Works, but "can be much slower than native builds, especially for compute-heavy tasks like compilation". Gradle compiling Kotlin is exactly that.
+2. **A native Arm machine.** GitHub rents Arm runners, labelled `ubuntu-24.04-arm`, for public **and private** repositories ([GitHub: hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)).
+3. Cross-compilation. Not needed: Java bytecode is the same on every processor; only the base images (JDK, JRE, Node) differ, and all three have an Arm version. I checked: `eclipse-temurin:25-jre`, `eclipse-temurin:25-jdk` and `node:24-bookworm-slim` all include `linux/arm64/v8`.
+
+We take option 2. The fix is two lines in `image.yml`:
+
+```diff
+   image:
+-    runs-on: ubuntu-latest
++    runs-on: ubuntu-24.04-arm
+     steps:
+ …
+       - uses: docker/build-push-action@v6
+         with:
+           context: .
+           file: ops/aws/Dockerfile
++          platforms: linux/arm64
+           push: true
+```
+
+The first line moves the build onto an Arm machine, so it builds Arm natively. The second says out loud which platform the image is for, so it fails instead of silently building the wrong one if someone changes the runner back.
+
+And the same test on my laptop, for an image built for `linux/arm64`:
+
+```console
+$ docker pull localhost:5099/pe-l8:arm
+arm: Pulling from pe-l8
+…
+Status: Downloaded newer image for localhost:5099/pe-l8:arm
+$ docker image inspect --format '{{.Architecture}}' localhost:5099/pe-l8:arm
+arm64
+$ docker run --rm localhost:5099/pe-l8:arm
+hello from the box
+```
+
+`docker image inspect --format '{{.Architecture}}'` is the one-line check for any image on the server.
+
+<Aside type="note" title="Only Arm, then">
+After this change the image exists only for `linux/arm64`. An x86 server couldn't pull it any more. Your Dristi repository's own `ops/aws/README.md` was written for an x86 server (`t3.small`); this course rents a t4g, so this course's choice wins. Building both (`platforms: linux/amd64,linux/arm64`) is possible, but costs a second build. You don't need it.
+</Aside>
+
+> 📖 **Primary source:** [GitHub: Understanding GitHub Actions](https://docs.github.com/en/actions/get-started/understand-github-actions) (about 10 min), then the "Authenticating with a personal access token (classic)" section of [Working with the Container registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
+
+## Hands-on
+
+`<gh-user>` is your GitHub username in **lowercase**. Steps 1, 4 and 5 are on your laptop, the rest on the server over SSH.
+
+<Steps>
+
+1. **Find the platform in a real build.** On GitHub, open your Dristi repository → **Actions** → workflow **image** → the newest green run → the job **image** → expand the step **Run docker/build-push-action**. Search the log (`Ctrl+F` in the log viewer) for `Platforms:`.
+
+   <Think id="pe-l8-log" prompt="What did the Platforms line say? And how long did the RUN ./gradlew bootJar step take (look for BUILD SUCCESSFUL)?" revealLabel="Compare">
+   `linux/amd64, linux/amd64/v2, …, linux/386`: an Intel/AMD builder, no Arm. On 2 December, the Gradle step said `BUILD SUCCESSFUL in 3m 1s`, and the whole job took about 5½ minutes. Yours should be in the same range.
+   </Think>
+
+2. **Make a pull-only token.** GitHub → your picture → **Settings** → **Developer settings** → **Personal access tokens** → **Tokens (classic)** → **Generate new token (classic)**. Note: `dristi server pull`. Expiration: 90 days (put a reminder in your calendar). Tick **only** `read:packages`. Generate, copy it once.
+
+   <Aside type="danger" title="It's a secret">
+   Never paste it into a Think box, a chat, a file in a repository, or a command line. Step 3 types it where nothing records it. If it leaks: **Delete** it on that same page, make a new one.
+   </Aside>
+
+3. **Log the server in to ghcr.io.**
+
+   ```console
+   $ read -rs CR_PAT
+   $ echo "$CR_PAT" | docker login ghcr.io -u <gh-user> --password-stdin
+   Login Succeeded
+   $ unset CR_PAT
+   ```
+
+   `read -rs` waits for you to paste the token and press `Enter` without showing it (`-s`, silent), into a variable that only this shell has. Then `--password-stdin` hands it to Docker, and `unset` forgets the variable. Docker kept a copy in `~/.docker/config.json`; don't `cat` that file where anyone can see.
+
+   Now pull the image the workflow built:
+
+   ```console
+   $ docker pull ghcr.io/<gh-user>/dristi:latest
+   ```
+
+   <Think id="pe-l8-pull-fail" prompt="What did docker pull say? In one sentence: which part of the image did Docker read before refusing, and what was it looking for?" revealLabel="Compare">
+   `no matching manifest for linux/arm64/v8 in the manifest list entries`. Docker read the manifest list (the image's table of contents, one entry per platform), looked for `linux/arm64/v8`, found only `linux/amd64`, and refused before downloading any layers. If instead you see `unauthorized` or `denied`, the login didn't work: check the username is lowercase and the token has `read:packages`.
+   </Think>
+
+4. **Fix the workflow.** In your Dristi repository on the laptop: `git pull` first (other work may have landed), then make the two-line change from brick 3 in `.github/workflows/image.yml`, and push:
+
+   ```console
+   $ git add .github/workflows/image.yml
+   $ git commit -m "Build the server image for Arm (linux/arm64)"
+   $ git push
+   ```
+
+   The workflow file is in its own `paths` list, so this push starts a build.
+
+5. **Watch it build.** In **Actions**, open the new run (or run `gh run watch` in the repository). Look for `Platforms:` again. When it's green, note the commit's full SHA: `git rev-parse HEAD`.
+
+6. **Pull the Arm image by commit, and check it.** On the server, with your SHA:
+
+   ```console
+   $ docker pull ghcr.io/<gh-user>/dristi:<sha>
+   $ docker image inspect --format '{{.Architecture}}' ghcr.io/<gh-user>/dristi:<sha>
+   $ docker run --rm --entrypoint java ghcr.io/<gh-user>/dristi:<sha> -version
+   ```
+
+   `--entrypoint java` replaces the image's start command (`java … -jar dristi.jar`) for this one run, so you run only `java -version`, inside Dristi's image, on your server. On my laptop, Dristi's base image `eclipse-temurin:25-jre` printed:
+
+   ```
+   openjdk version "25.0.5.1" 2026-11-17 LTS
+   OpenJDK Runtime Environment Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS)
+   OpenJDK 64-Bit Server VM Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS, mixed mode, sharing)
+   ```
+
+   <Think id="pe-l8-arm-check" prompt="What did the two commands print on your server? And why pull by the commit SHA rather than :latest?" revealLabel="Compare">
+   `arm64`, then three `openjdk version "25…"` lines (your exact version may be newer). Java started inside Dristi's image on an Arm processor: the box now fits the server. The SHA tag never moves, so you know exactly which commit is on the server and can go back to an older one by name. `:latest` changes with every push.
+   </Think>
+
+7. **Don't start Dristi yet.** Running the image normally would fail: Dristi needs Postgres and Redis (lesson 9) and its settings and secrets (lesson 11). Today's win is that the box exists, is built for the right processor, and reaches the server.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the message into the chat (without your token, name or IP) and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="Why build Dristi's image in GitHub Actions instead of on the server?"
+  options={[
+    'The server can\'t run Docker build at all',
+    'GitHub images are smaller than server ones',
+    'Compiling would starve the app of the server\'s memory',
+  ]}
+  answer={2}
+>
+The server can build, but Gradle alone wants 1 GB of a 2 GiB machine, and the source code and build tools would have to live there. Building elsewhere means the server only downloads a finished, known image.
+</Quiz>
+
+<Quiz
+  question="Which tag tells you exactly what code is running on the server?"
+  options={[
+    ':latest, because it is always the newest build',
+    'The commit SHA tag, because it never moves',
+    'Neither: tags are only labels for humans',
+  ]}
+  answer={1}
+>
+The SHA tag names the commit it was built from and is never reused. `:latest` points at whatever was pushed last, so it can change under you.
+</Quiz>
+
+<Quiz
+  question="What does the server need to pull Dristi's private image?"
+  options={[
+    'A classic token with only read:packages',
+    'The workflow\'s GITHUB_TOKEN, copied over',
+    'Nothing, ghcr.io images are public by default',
+  ]}
+  answer={0}
+>
+GitHub Packages takes a personal access token (classic). The workflow's `GITHUB_TOKEN` expires when the job ends, and new packages are private by default.
+</Quiz>
+
+<Quiz
+  question="The runner is Intel and the workflow names no platform. What happens on the t4g?"
+  options={[
+    'It pulls, then crashes with a vague error',
+    'docker pull finds no arm64 entry and refuses',
+    'Docker converts the image to Arm on download',
+  ]}
+  answer={1}
+>
+The manifest list has only `linux/amd64`, so the pull fails with `no matching manifest for linux/arm64/v8`. Nothing converts images between processors.
+</Quiz>
+
+## Your turn
+
+<Think id="pe-l8-teachback" prompt="In 3–4 sentences, explain to a friend how Dristi gets from a git push to your server: who builds it, where it's stored, how the server gets permission, and why it has to be built for Arm." revealLabel="Compare with a model answer">
+*Model answer:* A push to `main` triggers a GitHub Actions workflow, which rents a fresh Arm runner, checks out the code, and builds the image with the multi-stage Dockerfile (compile in a JDK stage, ship only a JRE and the jar). It pushes the image to GitHub's Container registry, `ghcr.io`, tagged `latest` and with the commit SHA, using a token GitHub creates for that job only. The image is private like the repository, so the server logs in once with a personal access token that can only read packages, and pulls the image by its commit tag. It's built for `linux/arm64` because a container runs directly on the server's processor, and an amd64-only image doesn't even pull on a t4g.
+</Think>
+
+The short version lives on the reference sheet: [Where the box comes from](../../reference/where-the-box-comes-from/).
+
+**Next:** Lesson 9, state: Postgres, Redis and S3 next to Dristi, and what dies with the server and what mustn't.

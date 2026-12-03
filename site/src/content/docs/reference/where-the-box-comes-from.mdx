@@ -1,0 +1,83 @@
+---
+title: Where the box comes from
+description: GitHub Actions words, Dristi's image workflow, ghcr.io tags and tokens, and building for Arm, from lesson 8.
+sidebar:
+  order: 8
+---
+
+From [lesson 8](../../lessons/0008-where-the-box-comes-from/).
+
+## GitHub Actions ([GitHub](https://docs.github.com/en/actions/get-started/understand-github-actions))
+
+| Word | Is |
+|---|---|
+| workflow | a YAML file in `.github/workflows/` that runs jobs |
+| event | what starts it: a push to `main`, a button (`workflow_dispatch`) |
+| job | steps that run on one runner |
+| step | a shell command (`run:`) or an action (`uses:`) |
+| runner | a fresh machine GitHub rents you per job: `ubuntu-latest` (Intel/AMD), `ubuntu-24.04-arm` (Arm) |
+| `GITHUB_TOKEN` | made automatically per job, limited by `permissions:`, expires when the job ends |
+
+Cost: private repository on GitHub Free = $12 of runner time a month included; 2-core Arm Linux is $0.005/min. Public repositories are free.
+
+## Dristi's `image.yml`, for Arm
+
+```yaml
+permissions:
+  contents: read
+  packages: write          # lets GITHUB_TOKEN push images
+jobs:
+  image:
+    runs-on: ubuntu-24.04-arm          # native Arm runner
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: docker/build-push-action@v6
+        with:
+          file: ops/aws/Dockerfile
+          platforms: linux/arm64       # say it out loud
+          push: true
+          tags: |
+            ghcr.io/<gh-user>/dristi:latest
+            ghcr.io/<gh-user>/dristi:${{ github.sha }}
+```
+
+(The real file computes the lowercase name in a step; the shape is the same.)
+
+## Multi-stage Dockerfile
+
+Build stage (JDK + Node + source, compiles the jar) → final stage (JRE + `dristi.jar`, runs as user `dristi`). Only the last `FROM` ships.
+
+## ghcr.io ([GitHub](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry))
+
+| Name | Means |
+|---|---|
+| `ghcr.io/<gh-user>/dristi:latest` | newest build; moves every push |
+| `…/dristi:<commit sha>` | one exact build; never moves; use this on the server |
+| `…/dristi@sha256:…` | digest: fingerprint of the content |
+
+- New packages are **private**; one linked to a repository inherits its access.
+- Server pulls with a **personal access token (classic)**, scope **only** `read:packages`, with an expiry.
+- Storage and bandwidth for container images: currently free.
+
+```console
+$ read -rs CR_PAT
+$ echo "$CR_PAT" | docker login ghcr.io -u <gh-user> --password-stdin
+$ unset CR_PAT
+```
+
+Saved base64-encoded (not encrypted) in `~/.docker/config.json`. Leaked? Delete the token on GitHub, make a new one, log in again.
+
+## Is it Arm?
+
+```console
+$ docker image inspect --format '{{.Architecture}}' IMAGE     # arm64
+$ docker run --rm --entrypoint java IMAGE -version           # Java runs inside
+```
+
+| You see | Means |
+|---|---|
+| `no matching manifest for linux/arm64/v8` | image built only for amd64: fix the workflow |
+| `unauthorized` / `denied` | not logged in, wrong user (lowercase?), or token lacks `read:packages` |

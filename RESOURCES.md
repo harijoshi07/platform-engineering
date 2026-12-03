@@ -123,6 +123,17 @@
 - [AWS: What is Amazon S3?](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html)
   Buckets and objects. Use for: lessons 8–9 (uploads, backups).
 
+- [GitHub: Understanding GitHub Actions](https://docs.github.com/en/actions/get-started/understand-github-actions)
+  Workflow, event, job, step, action, runner definitions; workflows in .github/workflows. Use for: lesson 8 primary source.
+- [GitHub: GITHUB_TOKEN](https://docs.github.com/en/actions/concepts/security/github_token), [workflow syntax: permissions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax), [variables (GITHUB_SHA)](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)
+  Per-job token, limited to the repo, expires with the job; permissions trims it. Use for: lesson 8.
+- [GitHub: hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) and [Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+  ubuntu-24.04-arm for public and private repos (private: 2 CPU/8 GB). Free plan: $12/month included, Arm Linux $0.005/min; public repos free. Use for: lesson 8.
+- [GitHub: Working with the Container registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) and [Packages billing](https://docs.github.com/en/billing/concepts/product-billing/github-packages)
+  ghcr.io/NAMESPACE/IMAGE; PAT classic only, read:packages to pull; new packages private, linked ones inherit repo access; ghcr storage/bandwidth currently free. Use for: lesson 8.
+- [Docker: multi-platform in GitHub Actions](https://docs.docker.com/build/ci/github-actions/multi-platform/) and [docker login](https://docs.docker.com/reference/cli/docker/login/)
+  platforms input, QEMU vs native runners; credentials base64 in ~/.docker/config.json without a helper, --password-stdin. Use for: lesson 8.
+
 ## Wisdom (Communities)
 
 Hari wants communities listed (confirmed 2026-12-01).
