@@ -1,0 +1,372 @@
+---
+title: '9 · State'
+description: What Dristi remembers and where (Postgres, Redis, S3), what dies with a container, a disk or the whole server, and Dristi's real Postgres and Redis running on your server with data that survives.
+sidebar:
+  label: '9 · State'
+  order: 9
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈50 min">
+**Dristi's three kinds of state** → **what dies with what** → **Postgres and Redis in Compose** → **S3, storage off the server**. Win: Dristi's own Postgres and Redis run on your server next to Caddy, a row you write survives replacing the containers and a reboot, and you own a private S3 bucket that refuses strangers.
+</Aside>
+
+<Aside type="caution" title="Needs lesson 7's server">
+The hands-on part adds to `~/server` from lesson 7. If you're reading ahead, read it all now and do the hands-on after lesson 8's.
+</Aside>
+
+## First, from memory
+
+<Think id="pe-l9-recall-volume" prompt="In lesson 7, what did docker compose down remove, what did it keep, and where did the kept thing live?" revealLabel="Check">
+It removed the containers and the network and kept the named volumes (`caddy_data`, `caddy_config`). A volume is storage Docker manages outside any container, so it outlives them; only `down -v` deletes it. ([Lesson 7](../0007-boxes/#brick-3--a-volume-is-storage-outside-the-box))
+</Think>
+
+<Think id="pe-l9-recall-token" prompt="Why does the server pull Dristi's image by its commit SHA tag and not by :latest?" revealLabel="Check">
+The SHA tag never moves, so you know exactly which build is running and can go back to an older one by name. `:latest` changes with every push. ([Lesson 8](../0008-where-the-box-comes-from/#brick-2--a-registry-is-where-images-live))
+</Think>
+
+## The problem
+
+The image from lesson 8 is the same every time it starts. That's its strength, and it means the image can't hold anything that *changes*: members, payments, who's signed in, photos. That's **state**, and a library app is mostly state. The question for every piece of it: where does it live, and what has to go wrong for it to be lost?
+
+## Brick 1 · What Dristi remembers, and where
+
+I read Dristi's settings and code. It keeps state in three places:
+
+| Store | What Dristi keeps there | If it's lost |
+|---|---|---|
+| **Postgres** (a database) | members, rooms, payments, staff, and sign-in sessions (tables like `staff_sessions`) | the library is gone. This is the truth |
+| **Redis** (an in-memory store) | rate-limit counters, `rl:…` keys that expire on their own (`RateLimits.kt`) | counters reset; people can retry sooner. Annoying, not a disaster |
+| **S3** (object storage) | files: student photos (`S3FileStore.kt`) | photos are gone; the rows that point at them remain |
+
+Dristi finds each one through settings, which on the server become environment variables (`DRISTI_DB_URL`, `DRISTI_REDIS_HOST`, `DRISTI_S3_BUCKET`, …). Lesson 11 is about those. Today is about the stores themselves.
+
+## Brick 2 · What dies with what
+
+You know two layers already: a container's own files die with the container, and a volume survives it. Go further out:
+
+| Event | Container files | Docker volume | The server's disk | S3 |
+|---|---|---|---|---|
+| `docker compose down` / `up` | gone | kept | kept | kept |
+| `docker compose down -v` | gone | **gone** | kept | kept |
+| `sudo reboot`, or stop and start the instance | (restarted) | kept | kept | kept |
+| **terminate** the instance | gone | **gone** | **gone** (by default) | kept |
+| the disk fails | | **gone** | **gone** | kept |
+
+Why the bottom two rows:
+
+- **Volumes are files on the server's disk.** On Linux, Docker keeps them under `/var/lib/docker/volumes/` (you'll see `/var/lib/docker/volumes/server_postgres/_data` below). That disk is the instance's **root EBS volume** from lesson 4.
+- **Terminating deletes the root disk.** "The default is to delete the root volume and preserve any other EBS volumes"; stopping preserves it ([AWS: instance lifecycle](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-lifecycle.html)). You can see it in the console: instance → **Storage** → **Delete on termination: Yes** ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/preserving-volumes-on-termination.html)).
+- **Disks fail.** An EBS volume lives in one Availability Zone and is replicated inside it, and AWS designs ordinary volumes for "99.8%-99.9% durability with an AFR of between 0.1% - 0.2%" ([AWS: EBS features](https://aws.amazon.com/ebs/features/)): roughly 1 or 2 volumes in 1,000 lost per year. Rare, but it's your whole library.
+
+S3 is different: objects are stored "on multiple devices across a minimum of three Availability Zones", "designed to provide 99.999999999% durability" ([AWS: S3 durability](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DataDurability.html)). That's why lesson 10 copies the database **off the server, into S3**. Today, the database lives on the server's disk, and that's the risk you're carrying until then.
+
+## Brick 3 · Postgres and Redis in Compose
+
+These are the two services from your Dristi repository's `ops/aws/compose.yaml`, unchanged:
+
+```yaml
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?set POSTGRES_ADMIN_PASSWORD in .env}
+      DRISTI_DB_PASSWORD: ${DRISTI_DB_PASSWORD:?set DRISTI_DB_PASSWORD in .env}
+    volumes:
+      - postgres:/var/lib/postgresql
+      - ./postgres-init.sh:/docker-entrypoint-initdb.d/10-dristi.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 20
+
+  redis:
+    image: redis:8.0-alpine
+    restart: unless-stopped
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$DRISTI_REDIS_PASSWORD\""]
+    environment:
+      DRISTI_REDIS_PASSWORD: ${DRISTI_REDIS_PASSWORD:?set DRISTI_REDIS_PASSWORD in .env}
+    volumes: [redis:/data]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$DRISTI_REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      retries: 20
+
+volumes:
+  postgres:
+  redis:
+```
+
+Neither publishes a port. Only Dristi, on the same Compose network, will reach `postgres:5432` and `redis:6379`, the way Caddy reaches `web:8080`.
+
+**Passwords come from a file.** `${POSTGRES_ADMIN_PASSWORD:?…}` is filled in by Compose from a file called `.env` "in the project directory", next to `compose.yaml`. The `:?` means: use the value if it's "set and non-empty, otherwise exit with error" ([Docker: interpolation](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/)). So a missing password stops everything instead of starting a database with no password. `$$` is a literal `$`: Compose leaves `$$DRISTI_REDIS_PASSWORD` alone, and the shell *inside* the container fills it in ([Compose: interpolation](https://docs.docker.com/reference/compose-file/interpolation/)). Lesson 11 covers `.env` properly; today it holds three random passwords and nothing else.
+
+**Postgres's data folder.** In PostgreSQL 18 the image keeps its data in `/var/lib/postgresql/18/docker`, and "Mounts and volumes should be targeted at the updated location", `/var/lib/postgresql` ([postgres image docs](https://github.com/docker-library/docs/blob/master/postgres/content.md)). Older guides say `/var/lib/postgresql/data`: that's for 17 and below.
+
+**The first-start script.** Files in `/docker-entrypoint-initdb.d` "are only run if you start the container with a data directory that is empty; any pre-existing database will be left untouched" (same docs). Dristi's `postgres-init.sh`:
+
+```sh
+#!/bin/sh
+# Runs once, on the first start of an empty data volume.
+# The app must connect as a normal role: superusers skip the row level security that keeps rooms apart.
+set -eu
+psql -v ON_ERROR_STOP=1 -U postgres -d postgres <<SQL
+CREATE ROLE dristi LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD '${DRISTI_DB_PASSWORD}';
+CREATE DATABASE dristi OWNER dristi;
+SQL
+```
+
+Two users, on purpose. `postgres` is the superuser (admin). Dristi connects as `dristi`, a plain role, because Dristi uses Postgres's row level security to keep one room's data away from another, and a superuser would simply skip those rules. That's least privilege, inside the database.
+
+**Health.** A container being *up* isn't the same as Postgres being *ready*. `healthcheck` runs a command (`pg_isready`, `redis-cli ping`) every 5 seconds to decide whether the service is "healthy" ([Compose: workload spec](https://docs.docker.com/reference/compose-file/workload-spec/)). Dristi's own service says `depends_on: postgres: { condition: service_healthy }`, so Compose "waits for healthchecks to pass" before starting Dristi.
+
+**Redis on disk.** Redis keeps data in memory. `--appendonly yes` turns on the AOF, which "logs every write operation received by the server" and replays it at startup; by default it syncs to disk every second, so "you may lose 1 second of data if there is a disaster" ([Redis: persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)). `--requirepass` makes every client give the password.
+
+I ran exactly these two services on my laptop:
+
+```console
+$ docker compose up -d
+ Volume server_redis Created
+ Volume server_postgres Created
+ …
+ Container server-postgres-1 Started
+ Container server-redis-1 Started
+$ docker compose ps
+NAME                IMAGE                COMMAND                  SERVICE    CREATED          STATUS                    PORTS
+server-postgres-1   postgres:18-alpine   "docker-entrypoint.s…"   postgres   13 seconds ago   Up 12 seconds (healthy)   5432/tcp
+server-redis-1      redis:8.0-alpine     "docker-entrypoint.s…"   redis      13 seconds ago   Up 12 seconds (healthy)   6379/tcp
+$ docker compose logs postgres | grep -E "10-dristi|CREATE"
+postgres-1  | /usr/local/bin/docker-entrypoint.sh: sourcing /docker-entrypoint-initdb.d/10-dristi.sh
+postgres-1  | CREATE ROLE
+postgres-1  | CREATE DATABASE
+```
+
+Then into the database as `dristi`. `psql` inside the container needs no password: the image "sets up `trust` authentication locally", while connections from other containers need one (same postgres docs).
+
+```console
+$ docker compose exec postgres psql -U dristi -d dristi
+dristi=> \du
+                             List of roles
+ Role name |                         Attributes
+-----------+------------------------------------------------------------
+ dristi    |
+ postgres  | Superuser, Create role, Create DB, Replication, Bypass RLS
+
+dristi=> CREATE TABLE notes (id serial PRIMARY KEY, body text NOT NULL);
+CREATE TABLE
+dristi=> INSERT INTO notes (body) VALUES ('first member joined');
+INSERT 0 1
+```
+
+`dristi` has no special attributes; `postgres` has all of them, including `Bypass RLS`. Then replace both containers:
+
+```console
+$ docker compose down
+$ docker compose up -d
+$ docker compose logs postgres | grep -E "Skipping"
+postgres-1  | PostgreSQL Database directory appears to contain a database; Skipping initialization
+$ docker compose exec postgres psql -U dristi -d dristi -c "SELECT * FROM notes;"
+ id |        body
+----+---------------------
+  1 | first member joined
+(1 row)
+$ docker volume inspect server_postgres --format '{{.Mountpoint}}'
+/var/lib/docker/volumes/server_postgres/_data
+```
+
+New containers, same data, and the first-start script didn't run again. Redis says no without the password:
+
+```console
+$ docker compose exec redis redis-cli ping
+NOAUTH Authentication required.
+```
+
+## Brick 4 · S3: storage that isn't on the server
+
+Amazon S3 stores **objects** in **buckets**: "A bucket is a container for objects", and "An object is a file and any metadata that describes the file" ([AWS: what is S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html)). You don't mount it like a disk; programs put and get objects over HTTPS. Dristi does that with the AWS library for photos, and lesson 10's backups will too.
+
+**Names are global.** "Each bucket name must be unique across all AWS accounts in all the AWS Regions" ([AWS: naming rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html)). I tried three short names from my laptop:
+
+```console
+$ curl -s https://dristi.s3.ap-south-1.amazonaws.com/test.txt
+<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message>…
+$ curl -s https://library.s3.ap-south-1.amazonaws.com/test.txt
+<Error><Code>PermanentRedirect</Code><Message>The bucket you are attempting to access must be addressed using the specified endpoint. …</Message><Bucket>library</Bucket><Endpoint>library.s3-ap-southeast-1.amazonaws.com</Endpoint>…
+$ curl -s -i https://photos.s3.amazonaws.com/test.txt
+HTTP/1.1 403 Forbidden
+<Error><Code>AccessDenied</Code><Message>Access Denied</Message>…
+```
+
+`dristi` is free (today). `library` belongs to someone else, in Singapore. `photos` exists too, and its owner keeps it private: **403 AccessDenied**. So pick something like `dristi-files-<something-yours>`.
+
+**Private by default.** "By default, new buckets, access points, and objects don't allow public access", and "Block Public Access settings are turned on at the bucket level" ([AWS: Block Public Access](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html)). Leave them on. Students' photos must never be public; Dristi hands out short-lived signed links instead (`signedUrl(…, 5 minutes)` in its code).
+
+To *write* to the bucket, Dristi needs AWS credentials that allow exactly that bucket and nothing else. Making those is lesson 12 (IAM). Today you create the bucket and prove it's closed.
+
+> 📖 **Primary source:** the "Initialization scripts" and "Where to Store Data" sections of the [postgres image docs](https://github.com/docker-library/docs/blob/master/postgres/content.md) (about 10 min), then the stop-vs-terminate table in [AWS: instance lifecycle](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-lifecycle.html).
+
+## Hands-on
+
+On the server over SSH, in `~/server` from lesson 7, except the S3 part.
+
+<Steps>
+
+1. **Make the passwords file.**
+
+   ```console
+   $ cd ~/server
+   $ cat > .env <<EOF
+   POSTGRES_ADMIN_PASSWORD=$(openssl rand -hex 24)
+   DRISTI_DB_PASSWORD=$(openssl rand -hex 24)
+   DRISTI_REDIS_PASSWORD=$(openssl rand -hex 24)
+   EOF
+   $ chmod 600 .env
+   $ ls -l .env
+   ```
+
+   `openssl rand -hex 24` prints 48 random hex characters; the shell puts one in each line as it writes the file (that's what `<<EOF` … `EOF` does). `chmod 600`: only you can read it, `ls -l` should start with `-rw-------`. Don't `cat` it where anyone can see, and never paste it anywhere. (If `openssl` is missing: `sudo dnf install -y openssl`.)
+
+2. **Add the first-start script.** `nano postgres-init.sh`, paste Dristi's script from brick 3, save, exit.
+
+3. **Add the two services.** `nano compose.yaml`. Paste the `postgres:` and `redis:` services from brick 3 under `services:` (next to `web:` and `caddy:`, same two-space indent), and add `postgres:` and `redis:` under the `volumes:` at the bottom, next to `caddy_data:` and `caddy_config:`. Then let Compose check your YAML:
+
+   ```console
+   $ docker compose config --quiet && echo OK
+   ```
+
+   `OK` means it parsed, and every `${…:?}` found its value in `.env`.
+
+4. **Start them.**
+
+   ```console
+   $ docker compose up -d
+   $ docker compose ps
+   $ docker compose logs postgres | grep -E "10-dristi|CREATE"
+   ```
+
+   Wait until `ps` shows `(healthy)` for both (run it again after 10 seconds). Caddy and `web` keep running untouched: Compose only creates what's new.
+
+   <Think id="pe-l9-init" prompt="Which lines did the grep print? Now: if you ran docker compose down and up again, would they appear a second time? Why?" revealLabel="Compare">
+   `sourcing /docker-entrypoint-initdb.d/10-dristi.sh`, `CREATE ROLE`, `CREATE DATABASE`. They won't appear again: init scripts run only when the data directory is empty, and the `postgres` volume now holds a database, so the log says `Skipping initialization`. Consequence: changing `DRISTI_DB_PASSWORD` in `.env` later does **not** change the password in the database.
+   </Think>
+
+5. **Write a row, then try to lose it.** Do the `psql` session from brick 3 (`\du`, `CREATE TABLE`, `INSERT`; `\q` quits). Then:
+
+   ```console
+   $ docker compose down
+   $ docker compose up -d
+   $ docker compose exec postgres psql -U dristi -d dristi -c "SELECT * FROM notes;"
+   $ sudo reboot
+   ```
+
+   SSH back in after a minute, `cd ~/server`, and run the `SELECT` again.
+
+   <Think id="pe-l9-survive" prompt="Did the row survive both? Name the one command that would have lost it while the server stays up, and the one AWS action that would lose it along with the server." revealLabel="Compare">
+   Yes, both times: it's in the `postgres` volume, which lives on the server's disk. `docker compose down -v` would delete the volume. **Terminating** the instance deletes the root disk, and the volume with it (Delete on termination: Yes). Stopping and starting would not.
+   </Think>
+
+6. **Redis.**
+
+   ```console
+   $ docker compose exec redis redis-cli ping
+   $ docker compose exec redis sh -c 'redis-cli -a "$DRISTI_REDIS_PASSWORD" --no-auth-warning'
+   127.0.0.1:6379> SET rl:test 1 EX 600
+   127.0.0.1:6379> TTL rl:test
+   127.0.0.1:6379> exit
+   ```
+
+   The single quotes matter: they keep *your* shell from expanding `$DRISTI_REDIS_PASSWORD`, so the shell inside the container fills it in from its own environment.
+
+   <Think id="pe-l9-redis" prompt="What did the first ping say, and what did TTL print? If this Redis lost all its data tonight, what would Dristi's users notice?" revealLabel="Compare">
+   `NOAUTH Authentication required.`, then a number just under `600`: seconds until the key deletes itself, the same way Dristi's rate-limit counters (`rl:…`) work. Losing Redis resets those counters, so someone blocked for too many tries could try again sooner. Members, payments and sessions are in Postgres, so nobody would be signed out.
+   </Think>
+
+7. **Find the data on the disk, and the disk's fate.**
+
+   ```console
+   $ docker volume inspect server_postgres --format '{{.Mountpoint}}'
+   $ df -h /
+   $ free -m
+   $ docker stats --no-stream
+   ```
+
+   Then in the EC2 console: `dristi` → **Storage** → **Block devices**: read the **Delete on termination** column. Note `free -m` and the memory column of `docker stats` in the box below; lesson 13 decides whether 2 GiB is enough once Java joins.
+
+8. **Create the bucket.** Console → **S3** → region **Asia Pacific (Mumbai) ap-south-1** → **Create bucket** → type **General purpose** → a name like `dristi-files-<something-yours>` (lowercase, no spaces) → leave **Block all public access** ticked → everything else default → **Create**. Upload a small `test.txt` (**Upload** → **Add files**). Click the object and copy its **Object URL**. On your laptop:
+
+   ```console
+   $ curl -s -i <object URL>
+   ```
+
+   <Think id="pe-l9-s3-403" prompt="What status and Code came back, though you own the bucket? Also paste your free -m 'Mem:' line and docker stats memory column from step 7 (no bucket name, no IP)." revealLabel="Compare">
+   `HTTP/1.1 403 Forbidden` with `<Code>AccessDenied</Code>`: curl sent no AWS credentials, so S3 treats it as a stranger, and Block Public Access keeps strangers out, owner or not. The console can open it because you're signed in. On my laptop, idle Postgres used about 24 MiB and Redis about 3 MiB; your server will be in the same range, and Java will be far bigger.
+   </Think>
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the message into the chat (without passwords, bucket name or IP) and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="Which of these keeps Postgres's data?"
+  options={[
+    'Terminating the instance, then launching it again',
+    'docker compose down -v, then up',
+    'Stopping the instance, then starting it',
+  ]}
+  answer={2}
+>
+Stopping preserves the root EBS volume, and the Docker volume is files on it. Terminating deletes the root volume by default; `down -v` deletes the Docker volume itself.
+</Quiz>
+
+<Quiz
+  question="You change DRISTI_DB_PASSWORD in .env and restart. What happens?"
+  options={[
+    'The database keeps the old one; the init script won\'t rerun',
+    'Postgres reads .env and updates the role\'s password',
+    'Compose refuses to start because the password changed',
+  ]}
+  answer={0}
+>
+`postgres-init.sh` runs only on an empty data directory. Once the database exists, changing the password means running `ALTER ROLE` yourself.
+</Quiz>
+
+<Quiz
+  question="Why does Dristi connect as dristi and not as postgres?"
+  options={[
+    'postgres can only connect from inside its container',
+    'A superuser skips the row level security between rooms',
+    'The dristi role is faster for ordinary queries',
+  ]}
+  answer={1}
+>
+Superusers bypass row level security (`\du` shows `Bypass RLS`), so one room could see another's data. A plain role gets only what it needs.
+</Quiz>
+
+<Quiz
+  question="Your server's disk fails. Which of Dristi's state is still safe?"
+  options={[
+    'Postgres, because it lives in a Docker volume',
+    'Redis, because the AOF syncs every second',
+    'Photos in S3, stored across three or more zones',
+  ]}
+  answer={2}
+>
+Both Docker volumes are files on the server's EBS disk. S3 stores objects on multiple devices in at least three Availability Zones. Lesson 10 puts a copy of the database there too.
+</Quiz>
+
+## Your turn
+
+<Think id="pe-l9-teachback" prompt="In 3–4 sentences, explain to a friend: Dristi's three kinds of state and how bad losing each would be, and which events lose the Postgres data in today's setup." revealLabel="Compare with a model answer">
+*Model answer:* Postgres holds the truth (members, payments, staff, sessions), so losing it loses the library; Redis holds short-lived rate-limit counters, so losing it only resets them; S3 holds photos, off the server. Postgres's data sits in a Docker volume, which survives replacing containers and rebooting, but it's just files on the server's single EBS disk. `docker compose down -v`, terminating the instance (the root disk is deleted by default), or the disk failing would all lose it. That's why the next step is a backup copied off the server, into S3.
+</Think>
+
+The short version lives on the reference sheet: [State](../../reference/state/).
+
+**Next:** Lesson 10, backups and a real restore: dump the database, copy it to S3, then prove the backup works by restoring it into an empty database.

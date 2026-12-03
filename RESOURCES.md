@@ -134,6 +134,17 @@
 - [Docker: multi-platform in GitHub Actions](https://docs.docker.com/build/ci/github-actions/multi-platform/) and [docker login](https://docs.docker.com/reference/cli/docker/login/)
   platforms input, QEMU vs native runners; credentials base64 in ~/.docker/config.json without a helper, --password-stdin. Use for: lesson 8.
 
+- [postgres Docker image docs](https://github.com/docker-library/docs/blob/master/postgres/content.md)
+  POSTGRES_PASSWORD/USER, initdb.d runs only on empty data dir, PG 18+ volume at /var/lib/postgresql, local trust inside the container. Use for: lesson 9 primary source.
+- [Redis: persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
+  RDB vs AOF, appendfsync everysec (lose up to 1 s). Use for: lesson 9.
+- [AWS: instance lifecycle](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-lifecycle.html), [preserving volumes on termination](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/preserving-volumes-on-termination.html), [EBS features](https://aws.amazon.com/ebs/features/)
+  Stop keeps root volume, terminate deletes it by default; EBS single AZ, AFR 0.1-0.2%. Use for: lessons 9-10.
+- [AWS: S3 durability](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DataDurability.html), [bucket naming](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html), [Block Public Access](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html)
+  11 nines, >=3 AZs; global names; new buckets private by default. Use for: lessons 9-10.
+- [Compose: variable interpolation](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/), [interpolation spec](https://docs.docker.com/reference/compose-file/interpolation/), [workload spec (healthcheck, depends_on)](https://docs.docker.com/reference/compose-file/workload-spec/)
+  .env next to compose.yaml, ${VAR:?err}, $$ literal; service_healthy waits for healthchecks. Use for: lessons 9, 11.
+
 ## Wisdom (Communities)
 
 Hari wants communities listed (confirmed 2026-12-01).
@@ -145,6 +156,7 @@ Hari wants communities listed (confirmed 2026-12-01).
 
 ## Gaps
 
-- Postgres backup and restore (pg_dump / pg_restore docs) not yet verified. Needed for lesson 9.
+- Postgres backup and restore (pg_dump / pg_restore docs) not yet verified. Needed for lesson 10.
+- S3 Standard price for ap-south-1 not obtained (pricing page didn't render). Needed for lesson 13.
 - Whether a new cost budget counts credits by default: not in the docs; Hari to report from the console.
 - Data transfer out pricing not yet fetched.

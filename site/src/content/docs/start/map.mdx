@@ -46,8 +46,8 @@ flowchart TB
 | 6 | [Trust](../../lessons/0006-trust/) | what HTTPS protects · certificates (Domain Validation) · Let's Encrypt HTTP-01 and rate limits · Caddy as a reverse proxy | ✅ |
 | 7 | [Boxes](../../lessons/0007-boxes/) | image and Dockerfile · container and its writable layer · volume · Compose (ports, service names, restart) | ✅ |
 | 8 | [Where the box comes from](../../lessons/0008-where-the-box-comes-from/) | CI (GitHub Actions: workflow, runner, token) · registry (ghcr.io, tags vs digest, pull token) · building for Arm | ✅ |
-| 9 | State | Postgres · Redis · S3 · what dies with the server | 🔜 |
-| 10 | Backups and a real restore | dump · copy off the server · restore drill | |
+| 9 | [State](../../lessons/0009-state/) | Dristi's three stores · what dies with a container, a volume, the disk, the server · Postgres and Redis in Compose (init script, plain role, healthchecks, AOF) · S3 buckets, private by default | ✅ |
+| 10 | Backups and a real restore | dump · copy off the server · restore drill | 🔜 |
 | 11 | Config and secrets | config in the environment · where secrets live | |
 | 12 | IAM | users vs roles · least privilege | |
 | 13 | Going live with Dristi | the paid-plan decision · the full deploy · debugging · a runbook | |

@@ -1,0 +1,62 @@
+---
+title: State
+description: Dristi's three stores, what each event destroys, the Postgres and Redis Compose services, and S3 basics, from lesson 9.
+sidebar:
+  order: 9
+---
+
+From [lesson 9](../../lessons/0009-state/).
+
+## Dristi's state
+
+| Store | Holds | Losing it |
+|---|---|---|
+| Postgres | members, rooms, payments, staff, sessions | loses the library |
+| Redis | rate-limit counters (`rl:…`, expire on their own) | resets counters |
+| S3 | photos (files) | loses photos |
+
+## What dies with what
+
+| Event | Container files | Docker volume | Server disk (EBS) | S3 |
+|---|---|---|---|---|
+| `down` / `up` | gone | kept | kept | kept |
+| `down -v` | gone | **gone** | kept | kept |
+| reboot, stop/start | | kept | kept | kept |
+| terminate | gone | **gone** | **gone** (default) | kept |
+| disk fails (AFR 0.1–0.2%) | | **gone** | **gone** | kept |
+
+Volumes live in `/var/lib/docker/volumes/<project>_<name>/_data` on the root disk. Check **Storage → Delete on termination** in the EC2 console.
+
+## Postgres ([image docs](https://github.com/docker-library/docs/blob/master/postgres/content.md))
+
+- Volume at **`/var/lib/postgresql`** for 18+ (not `/var/lib/postgresql/data`).
+- `/docker-entrypoint-initdb.d/*` runs **only on an empty data directory**. Changing passwords in `.env` later does nothing; use `ALTER ROLE`.
+- `postgres` = superuser (Bypass RLS). Dristi uses `dristi`, a plain role.
+- `docker compose exec postgres psql -U dristi -d dristi`: no password inside the container (local trust); other containers need one.
+- `healthcheck: pg_isready` + Dristi's `depends_on: condition: service_healthy`.
+
+## Redis ([persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/))
+
+- `--appendonly yes`: every write logged, replayed at start; up to ~1 s lost in a crash.
+- `--requirepass`: without it, `NOAUTH Authentication required.`
+- `docker compose exec redis sh -c 'redis-cli -a "$DRISTI_REDIS_PASSWORD" --no-auth-warning'`
+
+## `.env` for Compose ([interpolation](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/))
+
+- Read automatically from next to `compose.yaml`.
+- `${VAR:?message}`: stop with an error if unset or empty. `$$` = a literal `$`, left for the container's shell.
+- `chmod 600 .env`. Never in git, never pasted.
+- Check: `docker compose config --quiet && echo OK`.
+
+## S3 ([AWS](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html))
+
+- Bucket = container of objects; object = file + metadata. Reached over HTTPS, not mounted.
+- Bucket names are global across all accounts.
+- New buckets: Block Public Access on. Keep it on.
+- Designed for 99.999999999% durability, at least three Availability Zones.
+
+| curl says | Means |
+|---|---|
+| `NoSuchBucket` | name is free |
+| `PermanentRedirect` | bucket exists, in another region |
+| `403 AccessDenied` | exists, private (also yours, without credentials) |
