@@ -1,0 +1,76 @@
+---
+title: Runbook
+description: "Dristi's known moves on its live server: check, deploy, roll back, restore, rotate, renew, and the outside-in debugging ladder, from lesson 13."
+sidebar:
+  order: 13
+---
+
+From [lesson 13](../../lessons/0013-going-live/). Copy this into your own private notes and fill in your real values. Everything runs in `~/dristi` on the server unless it says laptop.
+
+## Is it up?
+
+```console
+$ curl -s https://<you>.duckdns.org/actuator/health; echo      # laptop: "status":"UP"
+$ docker compose ps                                              # all Up, healthy
+```
+
+## Down? Outside in, stop at the first failure
+
+| # | Test | Bad → look at |
+|---|---|---|
+| 1 | `dig +short <you>.duckdns.org` (laptop) | not the EIP → DuckDNS |
+| 2 | `curl -sI http://<you>.duckdns.org/` (laptop) | `(28)` → security group, instance state, EC2 status checks |
+| 3 | `docker compose ps` | restarting/unhealthy → that service's logs |
+| 4 | `docker compose logs caddy --tail 50` | certificate or `app:8080` errors |
+| 5 | `docker compose logs app --tail 100` | the lines above `APPLICATION FAILED TO START` |
+| 6 | `df -h /`, `free -m`, `docker stats --no-stream` | disk full, swap full |
+
+Can't SSH in? Your IP changed: security group → SSH rule → **My IP** → Save.
+
+## Deploy a new version
+
+1. Push to `main`, wait for the green **image** run (Arm).
+2. `nano .env` → `DRISTI_IMAGE=ghcr.io/<gh-user>/dristi:<new sha>`; note the old SHA.
+3. `./deploy.sh`, then `docker compose logs -f app` until `Started`.
+
+## Roll back
+
+`nano .env` → previous SHA → `docker compose up -d app`. Data untouched.
+
+## Backups
+
+- Nightly 02:30 Nepal time: `systemctl list-timers dristi-backup.timer`, `journalctl -u dristi-backup.service --no-pager | tail`.
+- Now: `sudo systemctl start dristi-backup.service`.
+- S3 keeps 30 days (`backups/` lifecycle rule). Monthly: `scp` one to the laptop.
+
+## Restore
+
+1. Test first into `restore_test` ([Backups](../backups/)).
+2. `docker compose stop app`
+3. `./restore.sh dristi-YYYYMMDDTHHMMSSZ.dump` (downloads from S3, asks for `yes`).
+4. `docker compose start app`
+
+New server: lessons 4–7 setup, `.env` **from the password manager** (not `gen-env.sh`: the TOTP key must match), deploy, restore.
+
+## Rotate / renew
+
+| What | When | How |
+|---|---|---|
+| ghcr pull token | before its expiry (90 days) | new classic token `read:packages`, `docker login ghcr.io` again (lesson 8) |
+| S3 access key | leaked, or yearly | second key → `.env` → `docker compose up -d app` → old Inactive → delete (lesson 12) |
+| Redis password | leaked | `.env`, `docker compose up -d` |
+| DB password | leaked | `ALTER ROLE` + `.env` together |
+| TOTP key | never | it decrypts authenticator secrets |
+| certificate | never by hand | Caddy renews; never delete `dristi_caddy-data` |
+
+After any `.env` change: update the password manager copy.
+
+## Never
+
+- `docker compose down -v` in `~/dristi`.
+- Paste `.env`, `docker inspect`, `docker compose config` output anywhere.
+- `gen-env.sh` on a server whose database you want to keep.
+
+## Money
+
+About $13.65 a month + S3 cents. Budget alarm on. Free plan ends at month six: upgrade or accept the end.

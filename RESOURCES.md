@@ -145,6 +145,23 @@
 - [Compose: variable interpolation](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/), [interpolation spec](https://docs.docker.com/reference/compose-file/interpolation/), [workload spec (healthcheck, depends_on)](https://docs.docker.com/reference/compose-file/workload-spec/)
   .env next to compose.yaml, ${VAR:?err}, $$ literal; service_healthy waits for healthchecks. Use for: lessons 9, 11.
 
+- [PostgreSQL: pg_dump](https://www.postgresql.org/docs/current/app-pgdump.html), [pg_restore](https://www.postgresql.org/docs/current/app-pgrestore.html), [SQL dump](https://www.postgresql.org/docs/current/backup-dump.html)
+  Consistent, non-blocking; -Fc custom format; one database, no roles; --clean/--if-exists/--no-owner/--role. (Current docs are PG 19; server runs 18.) Use for: lesson 10 primary source.
+- [12factor: config](https://12factor.net/config) and [Spring Boot: externalized configuration](https://docs.spring.io/spring-boot/reference/features/external-config.html)
+  Config varies per deploy, env vars; OS env overrides application.properties; SPRING_CONFIG_NAME form. Use for: lesson 11 primary source.
+- [Docker: secrets in Compose](https://docs.docker.com/compose/how-tos/use-secrets/)
+  Env vars risk unintentional exposure, printed in logs. Use for: lesson 11.
+- [AWS: IAM best practices](https://docs.aws.amazon.com/IAM/latest/UserGuide/best-practices.html), [users](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_users.html), [roles](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles.html), [root user](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_root-user.html), [policy elements](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_effect.html), [access keys](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_access-keys.html), [rotating keys](https://docs.aws.amazon.com/IAM/latest/UserGuide/id-credentials-access-keys-update.html), [IAM FAQ](https://aws.amazon.com/iam/faqs/)
+  Default deny, least privilege, roles give temporary creds, secret shown once, rotation steps, IAM free. Use for: lesson 12 primary source.
+- [AWS: instance role credentials](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-metadata-security-credentials.html), [S3 lifecycle](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html), [AWS CLI s3 cp](https://docs.aws.amazon.com/cli/latest/reference/s3/cp.html), [CLI env vars](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-envvars.html)
+  IMDS creds rotated automatically; expiration rules apply to existing objects. Use for: lesson 12.
+- [AWS: AL2023 cron](https://docs.aws.amazon.com/linux/al2023/ug/cron.html), [systemd.timer](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html), [systemd.time](https://www.freedesktop.org/software/systemd/man/latest/systemd.time.html)
+  cronie not installed on AL2023; timers; Persistent=; OnCalendar timezone suffix. Use for: lesson 13.
+- [swapon(8)](https://man7.org/linux/man-pages/man8/swapon.8.html), [mkswap(8)](https://man7.org/linux/man-pages/man8/mkswap.8.html)
+  dd from /dev/zero is the portable way; fallocate may make holes. Use for: lesson 13. (AWS re:Post swap article returns 403 to fetchers.)
+- [Caddy: reverse_proxy defaults](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+  Sets X-Forwarded-For/Proto/Host. Use for: lesson 13.
+
 ## Wisdom (Communities)
 
 Hari wants communities listed (confirmed 2026-12-01).
@@ -156,7 +173,8 @@ Hari wants communities listed (confirmed 2026-12-01).
 
 ## Gaps
 
-- Postgres backup and restore (pg_dump / pg_restore docs) not yet verified. Needed for lesson 10.
 - S3 Standard price for ap-south-1 not obtained (pricing page didn't render). Needed for lesson 13.
 - Whether a new cost budget counts credits by default: not in the docs; Hari to report from the console.
 - Data transfer out pricing not yet fetched.
+- Spring Boot's current proxy docs name `server.request.header.forwarded.strategy` (web-server/framework/none); Dristi (Boot 4.0.0) uses `server.forward-headers-strategy=native`. Not taught by name; verify if Hari asks.
+- Actuator health output text on Dristi not observed; lesson 13 hedges.

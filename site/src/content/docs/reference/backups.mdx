@@ -1,0 +1,67 @@
+---
+title: Backups
+description: pg_dump, pg_restore, the scratch-database test, the disaster drill and copying a dump off the server, from lesson 10.
+sidebar:
+  order: 10
+---
+
+From [lesson 10](../../lessons/0010-backups/).
+
+A backup = **consistent** + **stored elsewhere** + **proven by a restore**.
+
+## Dump ([pg_dump](https://www.postgresql.org/docs/current/app-pgdump.html))
+
+```console
+$ file="dristi-$(date -u +%Y%m%dT%H%M%SZ).dump"
+$ docker compose exec -T postgres pg_dump -U postgres -Fc dristi > ~/backups/$file
+$ head -c 5 ~/backups/$file          # PGDMP
+$ docker compose exec -T postgres pg_restore -l < ~/backups/$file    # table of contents
+```
+
+- Consistent snapshot; doesn't block Dristi.
+- `-Fc` custom format: compressed, for pg_restore. `-T`: no terminal, so binary output survives `>`.
+- One database only; **roles not included** (postgres-init.sh recreates `dristi` on an empty volume).
+
+## Restore ([pg_restore](https://www.postgresql.org/docs/current/app-pgrestore.html))
+
+Test into a scratch database first:
+
+```console
+$ docker compose exec postgres createdb -U postgres -O dristi restore_test
+$ docker compose exec -T postgres pg_restore -U postgres -d restore_test --no-owner --role=dristi < FILE
+$ docker compose exec postgres psql -U dristi -d restore_test -c "SELECT count(*) FROM notes;"
+$ docker compose exec postgres dropdb -U postgres restore_test
+```
+
+Into the live database (stop the app first):
+
+```console
+$ docker compose exec -T postgres pg_restore -U postgres -d dristi --clean --if-exists --no-owner --role=dristi < FILE
+```
+
+| Flag | Does |
+|---|---|
+| `--clean` / `--if-exists` | drop what's restored first; no errors for what's missing |
+| `--no-owner` | restoring user owns everything |
+| `--role=dristi` | that user is `dristi` (RLS still applies) |
+| `-l` | list contents, restore nothing |
+
+Silence and exit 0 = success. `could not read from input file: end of file` = truncated dump.
+
+## Drill: lose only the database
+
+```console
+$ docker compose stop postgres && docker compose rm -f postgres
+$ docker volume rm server_postgres
+$ docker compose up -d postgres        # init script recreates role + empty db
+```
+
+Never `down -v` on the server: it takes Caddy's certificate too.
+
+## Off the server
+
+```console
+$ scp -i ~/.ssh/dristi.pem 'ec2-user@<EIP>:backups/*.dump' ~/dristi-backups/
+```
+
+Dumps are members' data: never in git. Keep `.env` (lesson 11) with them. Nightly to S3: lessons 12–13.

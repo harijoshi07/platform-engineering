@@ -1,0 +1,250 @@
+---
+title: '12 · IAM'
+description: Who may do what in your AWS account, a policy that lets Dristi touch only its own bucket, access keys versus roles, and your first database backup in S3 with automatic expiry.
+sidebar:
+  label: '12 · IAM'
+  order: 12
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈50 min">
+**identities: root, users, roles** → **a policy, least privilege** → **access keys vs roles** → **backups in S3**. Win: an AWS identity `dristi-app` that can read and write Dristi's bucket and **nothing else**, its key in your server's `.env`, and lesson 10's backup sitting in S3, set to delete itself after 30 days.
+</Aside>
+
+<Aside type="caution" title="Needs lessons 9 and 11">
+The hands-on part uses your S3 bucket (lesson 9), `~/dristi/.env` (lesson 11) and a dump in `~/backups` (lesson 10). If you're reading ahead, read it all now and do the hands-on after lesson 11's.
+</Aside>
+
+## First, from memory
+
+<Think id="pe-l12-recall-403" prompt="In lesson 9, you curled a file in your own bucket and got 403 AccessDenied. Why, if you own the bucket?" revealLabel="Check">
+curl sent no AWS credentials, so S3 treated the request as a stranger's, and Block Public Access keeps strangers out. The console could open the file because you were signed in. ([Lesson 9](../0009-state/#brick-4--s3-storage-that-isnt-on-the-server))
+</Think>
+
+<Think id="pe-l12-recall-totp" prompt="Which line of .env can never be regenerated, and why?" revealLabel="Check">
+`DRISTI_AUTH_TOTP_KEY`. It encrypts every staff member's authenticator secret before it's stored in Postgres; a new key can't open the old ones, so a restored database would be useless for sign-in. ([Lesson 11](../0011-config-and-secrets/#brick-4--the-key-you-cant-lose))
+</Think>
+
+## The problem
+
+Dristi has to put photos into your bucket, and `backup.sh` has to put dumps there. Both need to prove to AWS who they are, and AWS has to know what they're allowed to do. You could give the server your own login: then anyone who breaks into Dristi could delete your server, run up your bill, or close your account. The job is to give Dristi a key that opens exactly one door.
+
+## Brick 1 · Who's asking: root, users, roles
+
+AWS calls this **IAM** (Identity and Access Management). It's "offered at no additional charge" ([AWS: IAM FAQ](https://aws.amazon.com/iam/faqs/)). Three kinds of identity:
+
+| Identity | Is | Credentials |
+|---|---|---|
+| **root user** | the email you signed up with; can do everything, including closing the account | password + MFA |
+| **IAM user** | "an entity that you create in your AWS account", representing "the human user or workload" ([AWS: users](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_users.html)) | password (people) or **access keys** (programs): long-term |
+| **IAM role** | an identity with permissions that is "assumable by anyone who needs it", with no "long-term credentials such as a password or access keys" ([AWS: roles](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles.html)) | **temporary** credentials, handed out when used |
+
+The root user is the master key. AWS: "We strongly recommend that you don't use the root user for your everyday tasks" ([AWS: root user](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_root-user.html)). At the very least, it must have MFA.
+
+A new identity can do **nothing**: "Access is denied by default and is allowed only when a policy explicitly grants access" (IAM FAQ). Lesson 5's security groups worked the same way.
+
+## Brick 2 · A policy: exactly what, on exactly what
+
+A **policy** is a JSON document that grants permissions. This is the one from your Dristi repository's `ops/aws/README.md`, with `BUCKET` as your bucket's name:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket"],
+      "Resource": "arn:aws:s3:::BUCKET"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::BUCKET/*"
+    }
+  ]
+}
+```
+
+| Element | AWS's definition | Here |
+|---|---|---|
+| `Effect` | "specifies whether the statement results in an allow or an explicit deny" | `Allow` |
+| `Action` | "the specific action or actions that will be allowed or denied" | list the bucket; read, write, delete files |
+| `Resource` | "defines the object or objects that the statement applies to" | this bucket; the files in it |
+
+(From [AWS: policy elements](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_effect.html).) A resource is named by an **ARN**, Amazon's address for anything. Note the two forms: `arn:aws:s3:::BUCKET` is the bucket itself (listing is something you do *to the bucket*), and `arn:aws:s3:::BUCKET/*` is every object in it. AWS's own S3 examples split them the same way ([AWS: S3 policy examples](https://docs.aws.amazon.com/AmazonS3/latest/userguide/example-policies-s3.html)).
+
+Everything not listed stays denied: other buckets, listing all your buckets, EC2, billing, IAM itself. That's **least privilege**: "grant only the permissions required to perform a task" ([AWS: IAM best practices](https://docs.aws.amazon.com/IAM/latest/UserGuide/best-practices.html)). The tempting shortcut, AWS's ready-made `AmazonS3FullAccess`, would let a stolen key read or delete every bucket you'll ever make.
+
+## Brick 3 · Access keys, and why AWS prefers roles
+
+A program proves who it is with an **access key**: an ID (`AKIA…`, like a username) and a secret ("essentially the "password" for the access key", [AWS CLI: environment variables](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-envvars.html)). Keys are "long-term credentials", and "IAM users with access keys are an account security risk" ([AWS: access keys](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_access-keys.html)). They work until you delete them, from anywhere in the world. And "The secret access key can be retrieved only at the time you create it."
+
+For programs running *on* EC2, AWS has a better way: attach a **role** to the instance. An app "retrieves the security credentials provided by the role from the instance metadata", and "These security credentials are temporary and we rotate them automatically" ([AWS: instance role credentials](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-metadata-security-credentials.html)). Nothing to copy, nothing to leak for long. AWS's best practices put it plainly: on EC2, "AWS delivers the temporary credentials of an IAM role", so "there is no need to distribute long lived credentials for an IAM user to your workloads running on AWS".
+
+So why does Dristi use a key? Its S3 code builds the connection from two fixed settings:
+
+```kotlin
+StaticCredentialsProvider.create(AwsBasicCredentials.create(p.accessKey, p.secretKey))
+```
+
+That only accepts a key. AWS's libraries can find role credentials on their own ("the AWS SDKs … automatically get the credentials from the EC2 instance metadata service"), so switching Dristi to a role is a code change in Dristi, not a server setting. It's a good improvement for later. Today you follow the code you have, and make the key as harmless as possible:
+
+- It belongs to a user that can only touch one bucket (brick 2).
+- It never gets a console password.
+- It lives only in `~/dristi/.env` (`chmod 600`) and your password manager.
+- If it leaks: AWS's rotation is to create a second key, switch the app to it, set the old one to **Inactive**, and "After you wait some period of time … delete the first access key" ([AWS: update access keys](https://docs.aws.amazon.com/IAM/latest/UserGuide/id-credentials-access-keys-update.html)).
+
+## Brick 4 · Backups in S3, deleted on schedule
+
+Dristi's `backup.sh` sends each dump to S3 with the AWS command line tool, run as a throwaway container (`amazon/aws-cli`, which has an Arm version), passing the key as environment variables:
+
+```bash
+docker run --rm -v "/tmp/$file:/data/$file:ro" \
+  -e AWS_ACCESS_KEY_ID="$DRISTI_S3_ACCESS_KEY" -e AWS_SECRET_ACCESS_KEY="$DRISTI_S3_SECRET_KEY" -e AWS_DEFAULT_REGION="$DRISTI_S3_REGION" \
+  amazon/aws-cli s3 cp "/data/$file" "s3://$DRISTI_S3_BUCKET/backups/$file" --only-show-errors
+```
+
+`aws s3 cp` "Copies a local file or S3 object to another location locally or in S3" ([AWS CLI: s3 cp](https://docs.aws.amazon.com/cli/latest/reference/s3/cp.html)). The dump goes into the bucket under the **prefix** `backups/`, a folder-like start of the object's name.
+
+Nightly dumps pile up. An S3 **lifecycle rule** is "a set of rules that define actions that Amazon S3 applies to a group of objects", and with an expiration action "Amazon S3 deletes expired objects on your behalf" ([AWS: lifecycle](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html)). One rule on `backups/` with 30 days keeps a rolling month.
+
+What the command line tool says when credentials are wrong, from my laptop (no key, then a made-up key):
+
+```console
+$ docker run --rm amazon/aws-cli s3 ls
+aws: [ERROR]: An error occurred (NoCredentials): Unable to locate credentials. …
+$ docker run --rm -e AWS_ACCESS_KEY_ID=<made-up> -e AWS_SECRET_ACCESS_KEY=<made-up> amazon/aws-cli s3 ls
+aws: [ERROR]: An error occurred (InvalidAccessKeyId) when calling the ListBuckets operation: The AWS Access Key Id you provided does not exist in our records.
+```
+
+<Aside type="note" title="An honest gap">
+The same key that writes backups can also delete them (`s3:DeleteObject` on `BUCKET/*` covers `backups/`). Someone who steals it could wipe photos *and* backups. Your laptop copies (lesson 10) are the answer for now; a separate backup-only identity is a good later step.
+</Aside>
+
+> 📖 **Primary source:** [AWS: Security best practices in IAM](https://docs.aws.amazon.com/IAM/latest/UserGuide/best-practices.html) (about 15 min; read the first five sections).
+
+## Hands-on
+
+AWS console in your browser for steps 1–4 and 7; the server for 5, 6 and 8. `BUCKET` is your bucket's name from lesson 9. Keep the bucket name, account ID and keys out of Think boxes.
+
+<Steps>
+
+1. **Lock the master key.** Console, top right: your account name → **Security credentials**. Under **Multi-factor authentication (MFA)**, is a device listed? If not, **Assign MFA device** → **Authenticator app**, and scan it with the same authenticator app you'll use for Dristi.
+
+2. **Write the policy.** **IAM** → **Policies** → **Create policy** → **JSON**. Paste brick 2's policy, replace both `BUCKET`s with your bucket name. **Next** → name `dristi-files` → **Create policy**.
+
+3. **Make the user.** **IAM** → **Users** → **Create user** → name `dristi-app`. Leave **Provide user access to the AWS Management Console** unticked. **Next** → **Attach policies directly** → search `dristi-files`, tick it → **Next** → **Create user**.
+
+4. **Make its key, straight into `.env`.** Open `dristi-app` → **Security credentials** → **Create access key** → use case **Application running outside AWS** (the console will suggest alternatives such as roles: brick 3 is why we can't yet) → **Next** → description `dristi server` → **Create access key**. Leave this page open. On the server:
+
+   ```console
+   $ nano ~/dristi/.env
+   ```
+
+   Fill `DRISTI_S3_BUCKET=` with your bucket name, then copy the **Access key** into `DRISTI_S3_ACCESS_KEY=` and the **Secret access key** (click **Show**) into `DRISTI_S3_SECRET_KEY=`. Save. Only then click **Done** on the AWS page: the secret is never shown again. Update your password manager's copy of `.env` (lesson 11, step 5).
+
+5. **Test the key: what it can do, and what it can't.** On the server, make a short helper that runs the AWS tool with the key from `.env` and your `~/backups` folder mounted:
+
+   ```console
+   $ s3() { ( set -a; . ~/dristi/.env; set +a; docker run --rm -v ~/backups:/backups -e AWS_ACCESS_KEY_ID="$DRISTI_S3_ACCESS_KEY" -e AWS_SECRET_ACCESS_KEY="$DRISTI_S3_SECRET_KEY" -e AWS_DEFAULT_REGION="$DRISTI_S3_REGION" amazon/aws-cli s3 "$@" ); }
+   $ s3 ls s3://BUCKET/
+   $ s3 ls
+   ```
+
+   The parentheses run it in a subshell, so the secrets loaded from `.env` disappear when it ends. The helper lasts until you log out.
+
+   <Think id="pe-l12-limits" prompt="What did the first ls show, and what happened with plain s3 ls? Which line of the policy explains each?" revealLabel="Compare">
+   The first listed `test.txt` from lesson 9: allowed by `s3:ListBucket` on `arn:aws:s3:::BUCKET`. Plain `s3 ls` asks to list *all* your buckets (the ListBuckets operation), which no statement allows, so AWS answered with an AccessDenied error. Denied by default, allowed only where a policy says so.
+   </Think>
+
+6. **Put lesson 10's backup in S3, and get it back.**
+
+   ```console
+   $ ls ~/backups
+   $ s3 cp /backups/<file> s3://BUCKET/backups/<file>
+   $ s3 ls s3://BUCKET/backups/
+   $ s3 cp s3://BUCKET/backups/<file> /backups/check.dump
+   $ cmp ~/backups/<file> ~/backups/check.dump && echo identical
+   $ rm ~/backups/check.dump
+   ```
+
+   `<file>` is the `dristi-….dump` name from `ls`. Inside the container, your `~/backups` is `/backups`.
+
+7. **Expire old backups.** **S3** → your bucket → **Management** → **Create lifecycle rule**. Name `expire-backups`. **Limit the scope … using one or more filters**, prefix `backups/`. Under actions, tick **Expire current versions of objects**, **30** days. Create.
+
+   <Think id="pe-l12-lifecycle" prompt="Your bucket holds photos under other prefixes and dumps under backups/. What would happen if you'd chosen 'Apply to all objects in the bucket' instead?" revealLabel="Compare">
+   Every object would expire after 30 days, students' photos included. The `backups/` prefix limits the rule to dumps. The rule also applies to objects already there: anything older than 30 days is queued for deletion as soon as the rule exists.
+   </Think>
+
+8. **Check what the key can't reach.** Try copying to a bucket that isn't yours (`s3 cp /backups/<file> s3://photos/x`, lesson 9's private stranger) and look at the error. Then:
+
+   <Think id="pe-l12-blast" prompt="Someone steals dristi-app's key tonight. List what they can and cannot do with it." revealLabel="Compare">
+   They **can** list, read, overwrite and delete objects in your one bucket: photos and backups. They **cannot** touch other buckets, list your buckets, start or delete servers, see billing, or change IAM, so they can't give themselves more. Your move: deactivate the key in IAM (Dristi stops uploading, nothing else breaks), make a new one, put it in `.env`, delete the old one. Your laptop's dumps survive even if they wipe the bucket.
+   </Think>
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the error line into the chat (no keys, bucket name or account ID) and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="Why can't Dristi simply use your root user's credentials?"
+  options={[
+    'Root keys only work in the console, not in programs',
+    'A leak would expose the whole account, not one bucket',
+    'AWS charges extra for root API calls',
+  ]}
+  answer={1}
+>
+The root user can do anything, including deleting servers and closing the account. A key should open one door: `dristi-app` can only touch one bucket.
+</Quiz>
+
+<Quiz
+  question="Why is s3:ListBucket on arn:aws:s3:::BUCKET and not BUCKET/*?"
+  options={[
+    'Listing is done to the bucket, not to an object',
+    'ListBucket is only allowed on public buckets',
+    'Both forms mean the same thing in a policy',
+  ]}
+  answer={0}
+>
+`arn:aws:s3:::BUCKET` names the bucket; `BUCKET/*` names every object in it. Listing acts on the bucket, while get, put and delete act on objects.
+</Quiz>
+
+<Quiz
+  question="What does AWS prefer for programs running on EC2, and why doesn't Dristi use it yet?"
+  options={[
+    'Access keys; Dristi does use them',
+    'Root credentials; they\'re faster to set up',
+    'Instance roles; Dristi\'s code only accepts a fixed key',
+  ]}
+  answer={2}
+>
+A role gives temporary credentials, rotated automatically, through instance metadata. Dristi's S3 code builds a static key provider, so changing that is a code change.
+</Quiz>
+
+<Quiz
+  question="You add a 30-day expiry rule with prefix backups/. What happens to a 45-day-old dump?"
+  options={[
+    'It stays: rules only affect new uploads',
+    'It moves to cheaper storage instead',
+    'It\'s queued for deletion right away',
+  ]}
+  answer={2}
+>
+AWS: a new expiration rule queues for removal existing objects older than its age. Only objects under `backups/` are affected.
+</Quiz>
+
+## Your turn
+
+<Think id="pe-l12-teachback" prompt="In 3–4 sentences, explain to a friend how Dristi is allowed to use your S3 bucket, why it's set up that narrowly, and what you'd change if the code allowed it." revealLabel="Compare with a model answer">
+*Model answer:* Dristi uses the access key of an IAM user, `dristi-app`, which has no console password and one policy: list the Dristi bucket, and read, write and delete objects in it. Everything else is denied by default, so a stolen key can only touch that bucket, never servers, billing or IAM. The key lives only in the server's `.env` and my password manager, and is rotated by making a second key, switching, then deactivating and deleting the first. If Dristi's code used the AWS SDK's default credentials, I'd attach an IAM role to the instance instead: temporary credentials, rotated automatically, nothing to leak for long.
+</Think>
+
+The short version lives on the reference sheet: [IAM](../../reference/iam/).
+
+**Next:** [Lesson 13](../0013-going-live/), going live with Dristi: the paid-plan decision, the real deploy, nightly backups, how to debug it when it's down, and your runbook.

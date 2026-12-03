@@ -1,0 +1,351 @@
+---
+title: '13 · Going live with Dristi'
+description: The paid-plan decision, memory on a 2 GiB server, deploying Dristi's real stack, nightly backups with a systemd timer, how to debug it from the outside in, and your runbook.
+sidebar:
+  label: '13 · Going live with Dristi'
+  order: 13
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈90 min, take a break halfway">
+**the money decision** → **the real stack (memory, proxy headers, rollback)** → **backups every night** → **debugging from the outside in**. Win: `https://<you>.duckdns.org` is **Dristi**, you sign in as its owner, a backup lands in S3 every night without you, and you have a runbook for the day something breaks.
+</Aside>
+
+<Aside type="caution" title="Needs everything before">
+The hands-on part uses all of lessons 4–12: the server, SSH, DuckDNS, Docker, the Arm image (8), `~/dristi` and its `.env` (11), the S3 key (12). Do their hands-on first, in order.
+</Aside>
+
+## First, from memory
+
+<Think id="pe-l13-recall-sha" prompt="Which image tag will the server run, and why that one?" revealLabel="Check">
+The commit SHA tag of an Arm build, `ghcr.io/<gh-user>/dristi:<sha>`. It never moves, so you know exactly what's running and can go back to an older one by name. ([Lesson 8](../0008-where-the-box-comes-from/))
+</Think>
+
+<Think id="pe-l13-recall-down" prompt="When is docker compose down -v the right command, and when is it a disaster?" revealLabel="Check">
+It deletes the project's volumes: the certificate, the database, Redis's data. A disaster on the live project; fine on a practice project you're throwing away on purpose, which you'll do today with `~/server`. ([Lesson 7](../0007-boxes/))
+</Think>
+
+## The problem
+
+Every piece exists: a server, doors, a name, a certificate, boxes, an Arm image, state, backups, secrets, a narrow key. Going live means putting them together **as Dristi**, deciding who pays after the credit, making it run without you (restarts, backups), and knowing what to do when it doesn't.
+
+## Brick 1 · The money decision
+
+From lesson 3: the server costs about **$13.65 a month** ($8.18 instance, $3.65 public IPv4, $1.82 disk), plus a few cents for S3. $100 lasts about 7 months. But the **free plan** "ends after six months or when your credits are fully used - whichever occurs first", and then the account closes ([lesson 3](../0003-money-first/#brick-1--what-the-100-credit-really-is)). On the **paid plan** the account doesn't close; "Any remaining credits from your free account plan are automatically applied to future AWS bills", and your card pays after that.
+
+For a library that relies on Dristi, that's the choice:
+
+- **Upgrade** before real members' data goes in. Nothing changes until the credit is used; then about $14 a month. Your budget alarm (lesson 3) keeps watching.
+- **Stay free**, as a demo, knowing the account and everything in it ends at month six. Then don't promise anyone it'll be there.
+
+## Brick 2 · The real stack
+
+`~/dristi/compose.yaml` (your repository's `ops/aws/compose.yaml`) is lesson 7's and lesson 9's work, plus the app:
+
+```yaml
+  app:
+    image: ${DRISTI_IMAGE:-ghcr.io/<gh-user>/dristi:latest}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      SERVER_PORT: "8080"
+      SERVER_SERVLET_SESSION_COOKIE_SECURE: "true"
+    expose: ["8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+```
+
+and a Caddyfile that reads the name from `.env`:
+
+```
+{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy app:8080
+}
+```
+
+Four things to understand before you start it.
+
+**1 · The image.** `${DRISTI_IMAGE:-…}` means: use `DRISTI_IMAGE` from `.env` if set, else `:latest`. You'll set it to your Arm commit tag. **Rolling back** is the same move: put the previous SHA in `.env`, run `docker compose up -d app`. Compose replaces only the app container; the database stays.
+
+**2 · Memory.** The image starts Java with `-XX:MaxRAMPercentage=60`: the heap may grow to 60% of the memory Java sees. No container limit is set, so Java sees the whole server, 2 GiB, and may take about 1.2 GiB, next to Postgres, Redis, Caddy and Linux itself. Tight. Two safety measures:
+
+- **Swap**: disk space Linux can use as overflow memory, slow but better than the kernel killing a process. Your repository's `bootstrap.sh` adds swap for exactly this reason. The portable way to make a swap file, per its manual, is `dd` from `/dev/zero` ("The most portable solution to create a swap file is to use dd(1) and /dev/zero", [swapon(8)](https://man7.org/linux/man-pages/man8/swapon.8.html)), then `mkswap`, which "sets up a Linux swap area on a device or in a file" ([mkswap(8)](https://man7.org/linux/man-pages/man8/mkswap.8.html)).
+- **Measure**, after a day of real use: `free -m` and `docker stats`. If swap is in steady use, the fix is `t4g.medium` (4 GiB, $0.0224 an hour, lesson 3), changed while the instance is stopped.
+
+**3 · Who's really asking.** Since lesson 6, Dristi sees every request coming from Caddy, not from the person. Caddy, by default, "sets or augments the `X-Forwarded-For` header field" and "sets the `X-Forwarded-Proto` header field" ([Caddy: reverse_proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)): who the client was, and that they used HTTPS. Dristi only believes those headers from a trusted proxy. Its production settings list the private address ranges as trusted, including `172.16.0.0`–`172.31.255.255`, where Docker's networks live:
+
+```properties
+server.tomcat.remoteip.internal-proxies=${DRISTI_TRUSTED_PROXIES:127[.][0-9.]+|10[.][0-9.]+|172[.](1[6-9]|2[0-9]|3[01])[.][0-9.]+|192[.]168[.][0-9.]+|0:0:0:0:0:0:0:1|::1}
+```
+
+Why it matters: Dristi's rate limits (lesson 9's `rl:` keys) count per person. Without this, everyone would share Caddy's address and one person's typos would lock out the whole library. And `SERVER_SERVLET_SESSION_COOKIE_SECURE: "true"` marks the sign-in cookie HTTPS-only, which works because Dristi knows (from `X-Forwarded-Proto`) the visitor used HTTPS.
+
+**4 · The certificate.** `~/dristi` is a new Compose project, `dristi`, so its Caddy gets a new, empty volume, `dristi_caddy-data`, and asks Let's Encrypt for a new certificate. Count yours: lesson 6, lesson 7, today. Let's Encrypt allows 5 for the same name in 7 days (lesson 6). If lessons 6, 7 and today all fall within one week, that's 3: fine. Just don't retry in a loop if it fails.
+
+## Brick 3 · Backups every night, without you
+
+Lesson 12 ran a backup by hand. It has to happen every night, including the nights you forget. Dristi's `backup.sh` was written with `cron` in mind, but "In AL2023, `cronie` is not included by default", and AWS recommends "`systemd` timers" ([AWS: AL2023 cron](https://docs.aws.amazon.com/linux/al2023/ug/cron.html)). I checked: on the `amazonlinux:2023` image, `rpm -q cronie` says `package cronie is not installed`.
+
+A **systemd timer** is two small files ([systemd.timer](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)): a `.service` saying *what* to run, and a `.timer` saying *when*. "a timer file `foo.timer` activates a matching service `foo.service`."
+
+`/etc/systemd/system/dristi-backup.service`:
+
+```ini
+[Unit]
+Description=Dristi database backup to S3
+
+[Service]
+Type=oneshot
+User=ec2-user
+ExecStart=/home/ec2-user/dristi/backup.sh
+```
+
+`/etc/systemd/system/dristi-backup.timer`:
+
+```ini
+[Unit]
+Description=Nightly Dristi backup
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 Asia/Kathmandu
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+- `Type=oneshot`: run once and finish, not a program that keeps running. `User=ec2-user`: run as you, a member of the `docker` group, not as root.
+- `OnCalendar`: every day at 02:30 Nepal time. A timezone written at the end is used; without one, the server's own (usually UTC) applies ([systemd.time](https://www.freedesktop.org/software/systemd/man/latest/systemd.time.html)). I checked the expression with `systemd-analyze` in an Amazon Linux 2023 container, which runs in UTC:
+
+  ```console
+  $ systemd-analyze calendar --iterations=2 "*-*-* 02:30:00 Asia/Kathmandu"
+  Normalized form: *-*-* 02:30:00 Asia/Kathmandu
+      Next elapse: Thu 2026-12-03 20:45:00 UTC
+         Iter. #2: Fri 2026-12-04 20:45:00 UTC
+  ```
+
+  02:30 in Kathmandu is 20:45 UTC the evening before.
+- `Persistent=true`: "the service unit is triggered immediately if it would have been triggered at least once during the time when the timer was inactive". If the server was off at 02:30, the backup runs when it comes back.
+
+`backup.sh` itself is lessons 10 and 12 in one file: `pg_dump` to `/tmp`, `aws s3 cp` to `backups/`, delete the local file, print one line. The lifecycle rule from lesson 12 deletes dumps older than 30 days.
+
+## Brick 4 · Debugging from the outside in
+
+When "Dristi is down", the cause is at one of six layers, and each earlier lesson gave you the test for it. Start from the outside and stop at the first that fails:
+
+| # | Layer | Test (from your laptop unless noted) | Bad sign | Lesson |
+|---|---|---|---|---|
+| 1 | name | `dig +short <you>.duckdns.org` | not your Elastic IP | 2, 6 |
+| 2 | door | `curl -sI http://<you>.duckdns.org/` | `(28)` timeout: security group, or instance stopped | 4, 5 |
+| 3 | box | server: `docker compose ps` | `Restarting`, `unhealthy`, missing | 7 |
+| 4 | proxy | server: `docker compose logs caddy --tail 50` | certificate errors, `dial tcp … app:8080` refused | 6 |
+| 5 | app | server: `docker compose logs app --tail 100` | stack traces, `APPLICATION FAILED TO START` | 11 |
+| 6 | state | server: `docker compose ps` (postgres/redis), `df -h /`, `free -m` | unhealthy, disk 100%, swap full | 9, 13 |
+
+Two shortcuts:
+
+- `curl -s https://<you>.duckdns.org/actuator/health` from anywhere. Dristi's settings (`show-components=always`, `show-details=when-authorized`) show everyone the overall status and each part's status (the database, Redis, …), and the details only to its owner. `"status":"UP"` means the app is running and can reach what it depends on.
+- In the AWS console, the instance's **Status checks**: if those fail, the problem is under Linux (AWS's side, or the instance itself), not your stack.
+
+The **runbook** is the list of known moves, written down while you're calm: deploy, roll back, restore, rotate, renew. It's on the [Runbook](../../reference/runbook/) reference page. Copy it into your own notes and fill in your real names and places (not into this public site).
+
+> 📖 **Primary source:** the `OnCalendar=` and `Persistent=` entries of [systemd.timer](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html), then your own repository's `ops/aws/README.md`, all of it, now that you understand every line.
+
+## Hands-on
+
+On the server over SSH, except where it says laptop or browser. Take a break after step 6.
+
+<Steps>
+
+1. **Decide the plan.** Console → **Billing and Cost Management**. Read your plan and remaining credit.
+
+   <Think id="pe-l13-plan" prompt="Which plan did you choose, and why? What's the remaining credit, and roughly in which month will it run out at $14 a month?" revealLabel="Compare">
+   Either answer can be right; what matters is that it's a decision. Upgrading keeps Dristi alive past month six, with leftover credit applied first. Staying free means the account closes at month six or when the credit is gone, and its data is deleted after that: fine for a demo, not for a library people rely on. The budget alarm keeps running either way.
+   </Think>
+
+2. **Add 2 GiB of swap.**
+
+   ```console
+   $ sudo dd if=/dev/zero of=/swapfile bs=1M count=2048
+   $ sudo chmod 600 /swapfile
+   $ sudo mkswap /swapfile
+   $ sudo swapon /swapfile
+   $ echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+   $ free -m
+   ```
+
+   `chmod 600`: memory pages written to swap can contain secrets. The `/etc/fstab` line turns it on again after every reboot. `free -m` should now show `Swap:` with about 2047.
+
+3. **Finish `.env`.** You need your Arm image's SHA (lesson 8) and the Google Web client ID you already use for Dristi.
+
+   ```console
+   $ cd ~/dristi
+   $ echo 'DRISTI_IMAGE=ghcr.io/<gh-user>/dristi:<sha>' >> .env
+   $ nano .env
+   ```
+
+   Fill `DRISTI_GOOGLE_WEB_CLIENT_ID=`. Then `grep -n FILL_ME .env`: only the comment on line 1 may remain. In the **browser**, Google Cloud → **Auth Platform** → **Clients** → your Web client → **Authorized JavaScript origins**: add `https://<you>.duckdns.org` (your repository's README, section 6). Update the password manager's `.env` copy.
+
+4. **Hand over ports 80 and 443.** The practice stack still holds them:
+
+   ```console
+   $ cd ~/server && docker compose down
+   ```
+
+   No `-v`: keep its volumes until Dristi works, in case you need to go back.
+
+5. **Deploy.**
+
+   ```console
+   $ cd ~/dristi
+   $ ./deploy.sh
+   $ docker compose logs -f caddy
+   ```
+
+   `deploy.sh` checks `.env` has no `FILL_ME`, skips `git pull` because `~/dristi` isn't a git checkout (a `git: command not found` line there is harmless), pulls your image (using lesson 8's `docker login`), starts everything and prints `docker compose ps`. Wait in the Caddy log for `certificate obtained successfully`, then `Ctrl+C`. Then watch the app start:
+
+   ```console
+   $ docker compose logs -f app
+   ```
+
+   Spring prints a line with `Started` when it's ready (Java on a t4g.small can take a minute). `Ctrl+C`. If it says `APPLICATION FAILED TO START`, the lines just above say why; paste those (not `.env`) into the chat.
+
+6. **Knock.** On your **laptop**:
+
+   ```console
+   $ curl -sI https://<you>.duckdns.org/
+   $ curl -s https://<you>.duckdns.org/actuator/health; echo
+   ```
+
+   <Think id="pe-l13-knock" prompt="What status and Server/Via headers did the first command show, and what did health say? Compare with lesson 7's knock: what changed behind Caddy?" revealLabel="Compare">
+   A `200` (or a redirect into the admin app) with `Via: 1.0 Caddy`, and `{"status":"UP"…}` from health. In lesson 7, `Server: SimpleHTTP Python` answered behind Caddy; now it's Dristi's Spring Boot app, which reached Postgres and Redis before reporting UP. Same door, same proxy, new box.
+   </Think>
+
+   **Take a break here.**
+
+7. **Create the owner.** From your repository's README, section 7, with the real owner's details:
+
+   ```console
+   $ docker compose run --rm --no-deps app create-owner dristi 98XXXXXXXX "Full Name" owner@gmail.com
+   ```
+
+   `run --rm --no-deps` starts a one-off copy of the app container to run one command, then removes it; `--no-deps` because Postgres and Redis are already running. Keep the phone number and email out of Think boxes.
+
+8. **Sign in.** In the **browser**: `https://<you>.duckdns.org` → **Continue with Google** with the owner's Gmail → set up the authenticator app. This is the moment the TOTP key from lesson 11 starts mattering.
+
+9. **Nightly backups.** Write the two unit files from brick 3:
+
+   ```console
+   $ sudo nano /etc/systemd/system/dristi-backup.service
+   $ sudo nano /etc/systemd/system/dristi-backup.timer
+   $ sudo systemctl daemon-reload
+   $ sudo systemctl enable --now dristi-backup.timer
+   $ systemctl list-timers dristi-backup.timer
+   ```
+
+   Don't wait for tonight. Run the service once now and read its log:
+
+   ```console
+   $ sudo systemctl start dristi-backup.service
+   $ journalctl -u dristi-backup.service --no-pager | tail -5
+   $ s3 ls s3://BUCKET/backups/
+   ```
+
+   (`s3` is lesson 12's helper; define it again if you've logged out since.) Tomorrow, check `journalctl` again for last night's line.
+
+   <Think id="pe-l13-timer" prompt="What did list-timers show under NEXT and LEFT, and what was the last journal line? If the server was stopped from midnight to 8 a.m., when would that night's backup run?" revealLabel="Compare">
+   NEXT should be tonight's 02:30 Nepal time, shown in the server's timezone (20:45 UTC); LEFT the hours until then. The journal should end with `… backed up dristi-….dump`, and the file should be in S3. With `Persistent=true`, the missed run happens right after the server starts at 8 a.m.
+   </Think>
+
+10. **Reboot.** `sudo reboot`. A minute later, from the laptop, `curl -s https://<you>.duckdns.org/actuator/health` until `UP`. SSH back in: `free -m` (swap still on?), `systemctl list-timers dristi-backup.timer` (still scheduled?).
+
+11. **Measure memory.**
+
+    ```console
+    $ free -m
+    $ docker stats --no-stream
+    ```
+
+    Compare with lesson 9's numbers. Write them in your runbook notes, and look again after a week of real use.
+
+    <Think id="pe-l13-memory" prompt="Paste the Mem: and Swap: lines and the MEM USAGE column (no IPs). Which container uses the most, and is swap in use?" revealLabel="Compare">
+    `app` (Java) should be far above the others: hundreds of MiB against tens for Postgres and single digits for Redis. A little swap in use is normal; swap growing day after day, or `free` showing almost no available memory, means it's time for `t4g.medium`.
+    </Think>
+
+12. **Throw away the practice stack.** Only now, with Dristi working and backed up:
+
+    ```console
+    $ cd ~/server && docker compose down -v
+    $ cd ~ && rm -rf ~/server
+    $ docker image prune -f
+    ```
+
+    This time `-v` is deliberate: those volumes hold practice data and an unused certificate. Lessons 10 and 12's practice dumps in S3 will expire on their own.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the error lines into the chat (no `.env`, keys, names or IP) and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A new build breaks Dristi. What's the fastest safe way back?"
+  options={[
+    'Restore last night\'s database dump',
+    'Set DRISTI_IMAGE to the previous SHA, up -d app',
+    'Rebuild the image on the server from source',
+  ]}
+  answer={1}
+>
+The image changed, not the data. Pointing `DRISTI_IMAGE` at the last good commit tag and recreating only the app container undoes it in seconds. A restore would lose a day of data for no reason.
+</Quiz>
+
+<Quiz
+  question="Without trusted proxy settings, what would Dristi's rate limits do?"
+  options={[
+    'Count every visitor as Caddy, one shared limit',
+    'Stop working because Redis can\'t be reached',
+    'Count each visitor correctly anyway',
+  ]}
+  answer={0}
+>
+Every request arrives from Caddy's container address. Dristi only uses `X-Forwarded-For` from a trusted proxy, so without that setting one person's failed attempts would block everyone.
+</Quiz>
+
+<Quiz
+  question="The server was off at 02:30. What does Persistent=true do?"
+  options={[
+    'Skips that night and waits for tomorrow',
+    'Runs the backup twice the next night',
+    'Runs the missed backup soon after boot',
+  ]}
+  answer={2}
+>
+systemd records when the service last ran; if a scheduled time passed while the timer was inactive, it triggers the service right away when it comes back.
+</Quiz>
+
+<Quiz
+  question="Your laptop's curl to the site times out (28). Where do you look first?"
+  options={[
+    'The app\'s logs for stack traces',
+    'Postgres health and disk space',
+    'Security group rules and whether the instance runs',
+  ]}
+  answer={2}
+>
+A timeout means nothing answered at the door: the packets were dropped. That's layer 2: the security group, or an instance that's stopped. The app's logs can't explain a request that never reached the server.
+</Quiz>
+
+## Your turn
+
+<Think id="pe-l13-teachback" prompt="Final teach-back. In 5–6 sentences, walk a friend through a request to https://<you>.duckdns.org, from their browser to Postgres, naming what each of this course's pieces does on the way, and what keeps it all alive when you're not looking." revealLabel="Compare with a model answer">
+*Model answer:* The browser asks DNS for the name and gets the Elastic IP, a fixed address that belongs to my account. The packets reach the EC2 instance only because its security group allows 443 (and 80, for redirects and certificate checks); SSH is allowed from my address only. Caddy, in a container, ends the TLS connection with a Let's Encrypt certificate kept in a volume, and passes the request to `app:8080` with headers saying who the visitor was. Dristi, in an Arm image GitHub built from a known commit, reads its settings and secrets from `.env` and talks to Postgres and Redis on the Compose network, and to S3 with a key that can only touch one bucket. Docker restarts everything after a crash or reboot, swap gives memory room, a systemd timer copies a database dump to S3 every night, and the `.env` copy in my password manager makes those dumps usable on a new server.
+</Think>
+
+That's the course. The short version of the last lesson is the reference sheet you'll keep using: [Runbook](../../reference/runbook/).

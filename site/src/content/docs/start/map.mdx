@@ -47,7 +47,7 @@ flowchart TB
 | 7 | [Boxes](../../lessons/0007-boxes/) | image and Dockerfile · container and its writable layer · volume · Compose (ports, service names, restart) | ✅ |
 | 8 | [Where the box comes from](../../lessons/0008-where-the-box-comes-from/) | CI (GitHub Actions: workflow, runner, token) · registry (ghcr.io, tags vs digest, pull token) · building for Arm | ✅ |
 | 9 | [State](../../lessons/0009-state/) | Dristi's three stores · what dies with a container, a volume, the disk, the server · Postgres and Redis in Compose (init script, plain role, healthchecks, AOF) · S3 buckets, private by default | ✅ |
-| 10 | Backups and a real restore | dump · copy off the server · restore drill | 🔜 |
-| 11 | Config and secrets | config in the environment · where secrets live | |
-| 12 | IAM | users vs roles · least privilege | |
-| 13 | Going live with Dristi | the paid-plan decision · the full deploy · debugging · a runbook | |
+| 10 | [Backups and a real restore](../../lessons/0010-backups/) | pg_dump (consistent, one database, no roles) · restore into a scratch database · the disaster drill · a copy off the server | ✅ |
+| 11 | [Config and secrets](../../lessons/0011-config-and-secrets/) | config vs code · how Dristi reads the environment · `.env` and gen-env.sh · where secrets leak · rotation · the TOTP key you can't lose | ✅ |
+| 12 | [IAM](../../lessons/0012-iam/) | root, users, roles · default deny · a bucket-only policy · access keys vs instance roles · backups in S3 with a lifecycle rule | ✅ |
+| 13 | [Going live with Dristi](../../lessons/0013-going-live/) | the paid-plan decision · memory and swap · proxy headers · rollback by SHA · systemd timer backups · outside-in debugging · a [runbook](../../reference/runbook/) | ✅ |

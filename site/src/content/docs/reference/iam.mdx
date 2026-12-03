@@ -1,0 +1,55 @@
+---
+title: IAM
+description: Root, users and roles, Dristi's bucket-only policy, access key handling and rotation, and S3 backups with a lifecycle rule, from lesson 12.
+sidebar:
+  order: 12
+---
+
+From [lesson 12](../../lessons/0012-iam/).
+
+## Identities ([AWS](https://docs.aws.amazon.com/IAM/latest/UserGuide/best-practices.html))
+
+| | Credentials | Use for |
+|---|---|---|
+| root user | password + MFA | account settings only |
+| IAM user | password or **long-term** access keys | `dristi-app` (because Dristi's code needs a fixed key) |
+| IAM role | **temporary**, rotated automatically | programs on EC2, when the code supports it |
+
+Everything is denied until a policy allows it. IAM is free.
+
+## `dristi-files` policy
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": "arn:aws:s3:::BUCKET" },
+    { "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], "Resource": "arn:aws:s3:::BUCKET/*" }
+  ]
+}
+```
+
+`arn:aws:s3:::BUCKET` = the bucket; `BUCKET/*` = its objects. Never `AmazonS3FullAccess`.
+
+## Access key
+
+- Secret shown **once**: paste straight into `~/dristi/.env` (`DRISTI_S3_ACCESS_KEY`, `DRISTI_S3_SECRET_KEY`), then into the password manager.
+- Leaked or rotating: create second key → update `.env` → `docker compose up -d` → old key **Inactive** → wait → delete.
+
+## AWS CLI on the server
+
+```console
+$ s3() { ( set -a; . ~/dristi/.env; set +a; docker run --rm -v ~/backups:/backups -e AWS_ACCESS_KEY_ID="$DRISTI_S3_ACCESS_KEY" -e AWS_SECRET_ACCESS_KEY="$DRISTI_S3_SECRET_KEY" -e AWS_DEFAULT_REGION="$DRISTI_S3_REGION" amazon/aws-cli s3 "$@" ); }
+$ s3 ls s3://BUCKET/backups/
+$ s3 cp /backups/FILE s3://BUCKET/backups/FILE
+```
+
+| Error | Means |
+|---|---|
+| `NoCredentials` | no key reached the tool |
+| `InvalidAccessKeyId` | key ID wrong or deleted |
+| `AccessDenied` | key works, policy doesn't allow this |
+
+## Lifecycle
+
+Bucket → Management → rule `expire-backups`, prefix `backups/`, expire after 30 days. Applies to existing objects too. Never "all objects": photos live there.

@@ -1,0 +1,273 @@
+---
+title: '10 · Backups and a real restore'
+description: What a database dump is, how to restore one without touching the live data, a full disaster drill that deletes the database and brings it back, and a copy kept off the server.
+sidebar:
+  label: '10 · Backups and a real restore'
+  order: 10
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 3 bricks · ≈45 min">
+**a dump** → **a restore you've actually done** → **a copy that isn't on the server**. Win: you delete your server's database on purpose, bring every row back from a backup file, and keep a copy of that file on your laptop.
+</Aside>
+
+<Aside type="caution" title="Needs lesson 9's server">
+The hands-on part uses the Postgres container and the `notes` table from lesson 9. If you're reading ahead, read it all now and do the hands-on after lesson 9's.
+</Aside>
+
+## First, from memory
+
+<Think id="pe-l10-recall-dies" prompt="Name three things that would lose Dristi's Postgres data in lesson 9's setup, and the one place in that setup that would survive all three." revealLabel="Check">
+`docker compose down -v` (deletes the volume), terminating the instance (deletes the root disk by default), and the disk failing. S3 survives all three: it's off the server, in at least three Availability Zones. ([Lesson 9](../0009-state/#brick-2--what-dies-with-what))
+</Think>
+
+<Think id="pe-l10-recall-init" prompt="When does postgres-init.sh run, and what does it create?" revealLabel="Check">
+Only when the Postgres data directory is empty, on the first start of a new volume. It creates the plain role `dristi` and the database `dristi` owned by it. ([Lesson 9](../0009-state/#brick-3--postgres-and-redis-in-compose))
+</Think>
+
+## The problem
+
+Today, every member and payment lives in one volume on one disk. Lesson 9's table showed what kills it. Volumes and disks don't protect against the other common disaster either: **you** (or a bug) deleting the wrong thing, which a copy on the same disk would faithfully keep.
+
+A **backup** is a copy of the data, stored somewhere that doesn't share the original's fate, that you've **proved you can restore**. Each of those three parts gets one brick.
+
+## Brick 1 · A dump: the database as one file
+
+You could copy the volume's files, but Postgres is writing them while it runs, so a copy taken mid-write can be broken. Postgres has its own tool instead, **pg_dump** ([PostgreSQL: pg_dump](https://www.postgresql.org/docs/current/app-pgdump.html)):
+
+- "It makes consistent exports even if the database is being used concurrently. pg_dump does not block other users accessing the database (readers or writers)." The dump "represents a snapshot of the database at the time pg_dump began running" ([PostgreSQL: SQL dump](https://www.postgresql.org/docs/current/backup-dump.html)). Dristi keeps running while you back up.
+- `-Fc` picks the **custom format**: "suitable for input into pg_restore", and "compressed by default".
+- "pg_dump only dumps a single database." Roles such as `dristi` are cluster-wide, so they're **not** in the dump. That's fine for you: on a fresh volume, `postgres-init.sh` recreates the role before you restore.
+
+Dristi's own `ops/aws/backup.sh` makes it like this:
+
+```sh
+file="dristi-$(date -u +%Y%m%dT%H%M%SZ).dump"
+docker compose exec -T postgres pg_dump -U postgres -Fc dristi > "/tmp/$file"
+```
+
+- `-U postgres`: dump as the admin, who can read everything.
+- `-T` stops `exec` from attaching a terminal, so the binary file comes out untouched through `>`.
+- The file name carries the time in UTC, like `dristi-20261203T093440Z.dump`, so backups sort by date.
+
+I ran it on my laptop against lesson 9's setup with 1,000 rows in `notes`:
+
+```console
+$ docker compose exec -T postgres pg_dump -U postgres -Fc dristi > dristi.dump
+$ ls -lh dristi.dump
+-rw-r--r--  6.3K  dristi.dump
+$ head -c 5 dristi.dump; echo
+PGDMP
+$ docker compose exec -T postgres pg_restore -l < dristi.dump
+;
+; Archive created at 2026-12-03 09:34:40 UTC
+;     dbname: dristi
+;     TOC Entries: 11
+;     Compression: gzip
+;     Format: CUSTOM
+;     Dumped from database version: 18.7
+…
+220; 1259 16387 TABLE public notes dristi
+…
+3474; 0 16387 TABLE DATA public notes dristi
+…
+```
+
+`PGDMP` is how every custom-format dump starts. `pg_restore -l` ("List the table of contents of the archive", [PostgreSQL: pg_restore](https://www.postgresql.org/docs/current/app-pgrestore.html)) reads the file without restoring anything: a quick check that it's a real, complete dump, and what's inside.
+
+## Brick 2 · A restore you've actually done
+
+A backup you've never restored is a guess. Restoring has its own risks, so practise it where a mistake costs nothing: a **scratch database** next to the real one.
+
+```console
+$ docker compose exec postgres createdb -U postgres -O dristi restore_test
+$ docker compose exec -T postgres pg_restore -U postgres -d restore_test --no-owner --role=dristi < dristi.dump
+$ docker compose exec postgres psql -U dristi -d restore_test -c "SELECT count(*), max(body) FROM notes;"
+ count |    max
+-------+------------
+  1000 | member 999
+(1 row)
+$ docker compose exec postgres dropdb -U postgres restore_test
+```
+
+The flags, from the pg_restore page:
+
+| Flag | Does |
+|---|---|
+| `-d restore_test` | "Connect to database *dbname* and restore directly into the database" |
+| `--no-owner` | don't copy the original owners; the restoring user owns what's created |
+| `--role=dristi` | "issue a `SET ROLE` *rolename* command after connecting", so that user is `dristi`: the app can use the tables, and row level security still applies |
+| `--clean` | "issue commands to `DROP` all the objects that will be restored": for overwriting a database that has data |
+| `--if-exists` | use `DROP … IF EXISTS`, so `--clean` doesn't complain about what isn't there |
+
+Dristi's `ops/aws/restore.sh` uses all of the last four, into the real `dristi` database, after asking you to type `yes`. And it says to stop the app first (`docker compose stop app`), so nobody writes while the tables are replaced.
+
+**The full drill.** Then I did it for real: deleted the volume, as if the disk had died, and restored from the file.
+
+```console
+$ docker compose down -v
+ Volume server_postgres Removed
+$ docker compose up -d
+$ docker compose exec postgres psql -U dristi -d dristi -c "SELECT count(*) FROM notes;"
+ERROR:  relation "notes" does not exist
+$ docker compose exec -T postgres pg_restore -U postgres -d dristi --clean --if-exists --no-owner --role=dristi < dristi.dump
+$ docker compose exec postgres psql -U dristi -d dristi -c "SELECT count(*) FROM notes;"
+ count
+-------
+  1000
+(1 row)
+```
+
+The new, empty volume ran `postgres-init.sh` again, so the role and an empty `dristi` database existed. The dump filled in the rest. `pg_restore` printing nothing (exit code 0) means it worked.
+
+And what a damaged backup looks like. I cut the same file short and restored it:
+
+```console
+$ head -c 3000 dristi.dump > broken.dump
+$ docker compose exec -T postgres pg_restore -U postgres -d restore_test --no-owner --role=dristi < broken.dump
+pg_restore: error: could not read from input file: end of file
+```
+
+That's why the drill matters: you find a bad backup on a quiet afternoon, not on the day you need it.
+
+## Brick 3 · A copy that isn't on the server
+
+A dump in `/tmp` on the server dies with the server. It has to leave.
+
+- **Today: your laptop.** `scp` copies files over the same SSH connection you already use, with the same key. Your laptop is a different machine in a different place: if the server is terminated, the copy survives.
+- **Lesson 12: S3.** Dristi's `backup.sh` sends each dump to the bucket under `backups/` with the AWS command line tool. That needs an AWS key that may write to your bucket, and making one safely is lesson 12. Lesson 13 then runs it every night on its own.
+
+One more rule: a backup can't be used without the secrets that go with it. Lesson 11 shows the file you must keep next to your dumps.
+
+> 📖 **Primary source:** [PostgreSQL: SQL Dump](https://www.postgresql.org/docs/current/backup-dump.html) (about 10 min), then the options table of [pg_restore](https://www.postgresql.org/docs/current/app-pgrestore.html).
+
+## Hands-on
+
+On the server over SSH, in `~/server`, except step 5 (laptop). `server_postgres` is the volume name from lesson 9 (`docker volume ls` shows it).
+
+<Steps>
+
+1. **Make some data worth saving.**
+
+   ```console
+   $ docker compose exec -T postgres psql -U dristi -d dristi -c "INSERT INTO notes (body) SELECT 'member ' || g FROM generate_series(1, 1000) g;"
+   $ docker compose exec postgres psql -U dristi -d dristi -c "SELECT count(*) FROM notes;"
+   ```
+
+   Write the count down: it's your proof later.
+
+2. **Dump it.** `file=…` saves the name in a shell variable that steps 3 and 4 reuse; if you log out in between, set it again with the name `ls ~/backups` shows.
+
+   ```console
+   $ mkdir -p ~/backups
+   $ file="dristi-$(date -u +%Y%m%dT%H%M%SZ).dump"
+   $ docker compose exec -T postgres pg_dump -U postgres -Fc dristi > ~/backups/$file
+   $ ls -lh ~/backups
+   $ head -c 5 ~/backups/$file; echo
+   $ docker compose exec -T postgres pg_restore -l < ~/backups/$file | grep -E "dbname|TABLE DATA"
+   ```
+
+3. **Restore into a scratch database.** Run the four commands from brick 2 (`createdb`, `pg_restore` with `< ~/backups/$file`, the `SELECT`, `dropdb`).
+
+   <Think id="pe-l10-scratch" prompt="Did the scratch database's count match step 1's? Why restore into restore_test and not straight into dristi?" revealLabel="Compare">
+   It should match exactly. A restore into `dristi` with `--clean` drops the live tables first; if the file or the command were wrong, you'd have destroyed the data you were trying to protect. A scratch database proves the file is good without risking anything.
+   </Think>
+
+4. **The disaster drill.** Delete **only** the Postgres volume (not Caddy's: that's why this isn't `down -v`), then restore:
+
+   ```console
+   $ docker compose stop postgres
+   $ docker compose rm -f postgres
+   $ docker volume rm server_postgres
+   $ docker compose up -d postgres
+   $ docker compose exec postgres psql -U dristi -d dristi -c "SELECT count(*) FROM notes;"
+   $ docker compose exec -T postgres pg_restore -U postgres -d dristi --clean --if-exists --no-owner --role=dristi < ~/backups/$file
+   $ docker compose exec postgres psql -U dristi -d dristi -c "SELECT count(*) FROM notes;"
+   ```
+
+   Wait a few seconds after `up` for Postgres to become healthy (`docker compose ps`). A volume can't be removed while a container uses it; that's why you `stop` and `rm` the container first.
+
+   <Think id="pe-l10-drill" prompt="What did the first SELECT say, and the second? Which part of lesson 9's setup made the role dristi exist again before you restored?" revealLabel="Compare">
+   First: `relation "notes" does not exist`, a fresh, empty database. Second: your count from step 1, every row back. The new volume was empty, so `postgres-init.sh` ran again and created the role `dristi` and the empty database; the dump doesn't contain roles.
+   </Think>
+
+5. **Copy it off the server.** On your **laptop**:
+
+   ```console
+   $ mkdir -p ~/dristi-backups
+   $ scp -i ~/.ssh/dristi.pem 'ec2-user@<EIP>:backups/*.dump' ~/dristi-backups/
+   $ ls -lh ~/dristi-backups
+   ```
+
+   The quotes keep your laptop's shell from expanding `*`; the server expands it. A relative path like `backups/` starts in `ec2-user`'s home folder. Keep this folder out of any git repository: it's your members' data.
+
+   <Think id="pe-l10-offsite" prompt="Your server is terminated tonight. Which of today's copies survive, and what would you still be missing to run Dristi again?" revealLabel="Compare">
+   Only the copy on your laptop: `~/backups` on the server dies with the disk. To run Dristi again you'd also need the server setup (lessons 4–9, written down in your compose files) and the secrets in `.env`, which lesson 11 shows can't be recreated by guessing. And the laptop is only one copy, as old as the last time you ran `scp`: lessons 12–13 make it automatic, nightly, into S3.
+   </Think>
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the message into the chat (without passwords or IP) and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="Why use pg_dump instead of copying the volume's files?"
+  options={[
+    'Copying files is slower than pg_dump',
+    'Live files can be mid-write; a dump is consistent',
+    'Docker forbids reading a volume\'s files',
+  ]}
+  answer={1}
+>
+Postgres changes its files while it runs, so a raw copy can be inconsistent. pg_dump exports a snapshot of the moment it started, without blocking readers or writers.
+</Quiz>
+
+<Quiz
+  question="You restore a dump into a brand-new Postgres volume. Why does the role dristi exist?"
+  options={[
+    'postgres-init.sh created it on the empty volume',
+    'pg_dump saved it inside the dump file',
+    'pg_restore --role=dristi created it',
+  ]}
+  answer={0}
+>
+pg_dump saves one database, not cluster-wide roles. The init script runs on an empty data directory and creates the role; `--role` only switches to an existing one.
+</Quiz>
+
+<Quiz
+  question="Which is the safest first test of a new backup file?"
+  options={[
+    'pg_restore --clean straight into dristi',
+    'Check its size is bigger than zero',
+    'Restore it into a scratch database',
+  ]}
+  answer={2}
+>
+A scratch database proves the whole file restores, without touching live data. Size proves little: the truncated file in brick 2 wasn't empty.
+</Quiz>
+
+<Quiz
+  question="Where does today's backup survive a terminated server?"
+  options={[
+    'In ~/backups on the server',
+    'On your laptop, after scp',
+    'In the server_postgres volume',
+  ]}
+  answer={1}
+>
+Everything on the server's disk goes with it. Only the copy that left the machine survives.
+</Quiz>
+
+## Your turn
+
+<Think id="pe-l10-teachback" prompt="In 3–4 sentences, explain to a friend what makes something a backup (not just a copy), using today's commands as examples." revealLabel="Compare with a model answer">
+*Model answer:* A backup has to be consistent, stored apart from the original, and proven restorable. pg_dump gives a consistent snapshot of the database as one file, even while Dristi runs, and `pg_restore -l` and a scratch-database restore prove the file is complete and usable. It only counts once it's off the server, because a copy on the same disk dies with it; today that's `scp` to my laptop, later S3 every night. I also practised the real disaster: deleted the database volume and got every row back with `pg_restore --clean`.
+</Think>
+
+The short version lives on the reference sheet: [Backups](../../reference/backups/).
+
+**Next:** [Lesson 11](../0011-config-and-secrets/), config and secrets: what goes in `.env`, how Dristi reads it, where secrets leak, and the one file you must keep next to your backups.
