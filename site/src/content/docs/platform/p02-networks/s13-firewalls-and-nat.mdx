@@ -1,0 +1,404 @@
+---
+title: 'S13 · Firewalls and NAT'
+description: Where Linux looks at packets, nftables tables, chains and rules, a stateful server firewall, drop vs reject, a router that forwards and masquerades a private network, and a port forward, all on a three-namespace lab with conntrack showing every translation.
+sidebar:
+  label: 'S13 · Firewalls and NAT'
+  order: 13
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**where the kernel looks** → **a stateful server firewall** → **forwarding and NAT** → **a port forward**. Win: you write the firewall for a server and for the router in front of it, explain why replies get through without a rule of their own, and read in `conntrack` exactly how NAT rewrote each connection.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s13-recall-silence" prompt="S10: a firewall drops SYNs to port 5432. What does the client see, and after how long with Linux defaults? What would it see if the firewall rejected them instead?" revealLabel="Check">
+Dropped: nothing comes back, the client retransmits the SYN (1 s, 1 s, … growing) and gives up after about 2 minutes unless the program has its own connect timeout. Rejected with a TCP reset: "connection refused" at once. Today you'll write both rules. ([S10](../s10-tcp-you-can-see/))
+</Think>
+
+<Think id="pf-s13-recall-sg" prompt="Dristi lesson 5: your security group allows inbound 22 (your IP), 80 and 443, and nothing else. When the server runs dnf upgrade, the replies from the mirror come in on some random high port. Why aren't they blocked?" revealLabel="Check">
+Security groups are stateful: they remember connections the server started, and let the replies back in without an inbound rule. Today you build the same thing yourself, with one line of nftables. ([Dristi lesson 5](../../../lessons/0005-doors/))
+</Think>
+
+## The problem
+
+"Is it the firewall?" comes up in almost every connection problem, and there are usually several: the security group, maybe a network ACL, the host's own firewall, Docker's rules, Kubernetes' rules. They all end up as rules in the same few places in the Linux kernel, or follow the same ideas. Today you write them by hand, so the others stop being magic.
+
+## Brick 1 · Where the kernel looks
+
+The kernel's packet filter (**netfilter**) has five **hooks**, fixed points a packet passes through. Which ones depends on whether the packet is for this machine, from it, or just passing through:
+
+```
+                       ┌────────── for me ──→ input ──→ local program
+in ──→ prerouting ──→ routing                                │
+                       └── not for me ──→ forward ──┐        │
+                                                    ↓        ↓
+local program ──→ output ──→ routing ──────→ postrouting ──→ out
+```
+
+([nftables wiki: Netfilter hooks](https://wiki.nftables.org/wiki-nftables/index.php/Netfilter_hooks) has the full picture.) A server cares about **input** (what may reach my programs). A router cares about **forward** (what may pass through me). NAT happens at the edges: **prerouting** changes where a packet is going before the routing decision, **postrouting** changes where it seems to come from just before it leaves.
+
+**nftables** is the tool that writes rules into those hooks. Its pieces:
+
+- a **table** is a named container, for a **family**: `ip` (IPv4), `ip6`, or `inet` (both);
+- a **base chain** attaches to one hook, with a **type** (`filter` or `nat`), a **priority** (order among chains on the same hook) and a **policy** for packets no rule decided on;
+- a **rule** is a match plus a statement: `tcp dport 80 accept`. Rules run top to bottom, and the first **verdict** (`accept`, `drop`, `reject`) ends the chain. `counter` is not a verdict; it counts and moves on.
+
+The nft man page on the policy: it says "what happens to packets not explicitly accepted or refused in contained rules. Supported policy values are accept (which is the default) or drop" ([nft(8)](https://www.netfilter.org/projects/nftables/manpage.html)). Your practice machine has no firewall at all right now:
+
+```console
+$ systemctl is-active firewalld nftables
+inactive
+inactive
+$ sudo nft list ruleset
+$
+```
+
+Empty. (Fedora's firewalld and Ubuntu's ufw are front-ends that write nftables rules for you; Docker and Kubernetes write their own too.)
+
+**The lab.** Three network namespaces (S09) and two cables:
+
+```
+  app  10.0.1.10 ──── 10.0.1.1  gw  203.0.113.1 ──── 203.0.113.50  web
+ (private server)    (lan0)  router  (wan0)          ("the internet")
+```
+
+`app` is a private server with a web server on 80 and a pretend database on 5432. `gw` is the router and firewall in front of it. `web` plays the internet: a host on a public address with **no route** to `10.0.1.0/24`, just as the real internet has no route to private addresses. (`203.0.113.0/24` is reserved for documentation, so it's safe to use.) The hands-on script builds it.
+
+## Brick 2 · A stateful server firewall
+
+The firewall for `app`, as a file:
+
+```
+flush ruleset
+
+table inet filter {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        ct state established,related accept
+        iif lo accept
+        icmp type echo-request accept
+        tcp dport 80 accept
+        counter
+    }
+}
+```
+
+Line by line: start from nothing (`flush ruleset`, so loading the file replaces whatever was there); one chain on the **input** hook, and anything no rule accepts is **dropped**. Then: packets that belong to a connection already allowed (**`ct state established,related`**); anything on loopback (programs talking to themselves); ping; new connections to port 80. The `counter` at the end counts what's about to be dropped.
+
+```console
+$ sudo ip netns exec app nft -f app.nft
+$ sudo ip netns exec gw curl -sS -m 3 http://10.0.1.10/
+hello from server
+$ sudo ip netns exec gw curl -sS -m 3 http://10.0.1.10:5432/
+curl: (28) Connection timed out after 3002 milliseconds
+$ sudo ip netns exec gw ping -c1 -W1 10.0.1.10
+64 bytes from 10.0.1.10: icmp_seq=1 ttl=64 time=0.153 ms
+$ sudo ip netns exec app nft list chain inet filter input | grep counter
+		counter packets 3 bytes 180
+```
+
+Port 80 works, 5432 times out, and the counter caught 3 packets of 60 bytes: the first SYN to 5432 and two retries within curl's 3 seconds (S10's retransmission timing).
+
+**Why is the first rule there?** `ct` is **conntrack**, the kernel's connection tracker: it remembers every connection it has seen, so a packet can be judged by the connection it belongs to, not just its ports. That is what "stateful" means. See what breaks without it. Put `#` before the `ct state` line in `app.nft`, load it again, and try both directions:
+
+```console
+$ sudo ip netns exec app curl -sS -m 3 http://10.0.1.1/
+curl: (28) Connection timed out after 3003 milliseconds
+$ sudo ip netns exec gw curl -sS -m 3 http://10.0.1.10/ -o /dev/null -w "%{http_code}\n"
+200
+```
+
+Inbound to 80 still works (every packet of it has destination port 80). But `app` can't talk **out**: its SYN leaves fine (no output rules), and the SYN-ACK coming back from `gw:80` arrives at some random port on `app`, which no rule allows. Without state, you'd have to open every high port to let replies in. With it, one line covers every reply. This is exactly how AWS describes security groups:
+
+> "Security groups are stateful. For example, if you send a request from an instance, the response traffic for that request is allowed to reach the instance regardless of the inbound security group rules."
+>
+> AWS, [Control traffic to your AWS resources using security groups](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-security-groups.html)
+
+(Network ACLs, the other AWS layer, are **stateless**: information about previous traffic "is not saved" ([AWS: network ACLs](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-network-acls.html)), so there you must allow the reply ports yourself.) Remove the `#` and load the file again.
+
+**Drop or reject?** Add a rule that rejects 5432 with a TCP reset:
+
+```console
+$ sudo ip netns exec app nft add rule inet filter input tcp dport 5432 reject with tcp reset
+$ sudo ip netns exec gw curl -sS -m 3 http://10.0.1.10:5432/
+curl: (7) Failed to connect to 10.0.1.10:5432 after 0 ms: Could not connect to server
+```
+
+Refused at once, as if nothing listened. `nft add` appends to the end, after `counter`; that's fine here because `counter` isn't a verdict. Drop hides that the host exists and makes clients wait; reject makes failures fast and clear. On the edge facing the internet, drop is common; inside your own network, reject saves everyone time when debugging.
+
+<Think id="pf-s13-think-order" prompt="Someone adds 'tcp dport 5432 accept' to the end of app's input chain, after a rule 'tcp dport 5432 reject with tcp reset'. Will 5432 work? What does 'nft -a list chain inet filter input' show that helps?" revealLabel="Check">
+No. Rules run top to bottom and the reject is a verdict, so the accept after it is never reached. `-a` shows each rule's **handle**, so you can `nft delete rule inet filter input handle N` the reject, or use `nft insert` (which adds at the top) instead of `nft add`.
+</Think>
+
+## Brick 3 · Forwarding and NAT
+
+Now `gw`. First, can `app` reach `web` at all?
+
+```console
+$ sudo ip netns exec app curl -sS -m 3 http://203.0.113.50/
+curl: (28) Connection timed out after 3002 milliseconds
+```
+
+Two reasons, one after the other. First: Linux doesn't forward packets between interfaces unless told to. Turn it on (in `gw` only):
+
+```console
+$ sudo ip netns exec gw sysctl -w net.ipv4.ip_forward=1
+net.ipv4.ip_forward = 1
+```
+
+Still a timeout. Watch on `web` while `app` tries (options stripped):
+
+```console
+$ sudo ip netns exec web tcpdump -n -i eth0 'tcp port 80'
+IP 10.0.1.10.33818 > 203.0.113.50.http: Flags [S], seq 470790137, win 64240, length 0
+IP 10.0.1.10.33818 > 203.0.113.50.http: Flags [S], seq 470790137, win 64240, length 0
+IP 10.0.1.10.33818 > 203.0.113.50.http: Flags [S], seq 470790137, win 64240, length 0
+$ sudo ip netns exec web ip route
+203.0.113.0/24 dev eth0 proto kernel scope link src 203.0.113.50
+```
+
+The SYNs arrive, from `10.0.1.10`, and `web` never answers: it has no route to `10.0.1.0/24`. On the real internet that's every server; private addresses can't be routed there. The fix is to make the packets look like they come from `gw`'s public address: **source NAT**, and its form for routers, **masquerade**:
+
+```
+flush ruleset
+
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "wan0" masquerade
+    }
+}
+```
+
+"On the way out of `wan0`, replace the source with `wan0`'s own address." The man page: "The masquerade statement is a special form of snat which always uses the outgoing interface's IP address to translate to. It is particularly useful on gateways with dynamic (public) IP addresses" ([nft(8)](https://www.netfilter.org/projects/nftables/manpage.html)).
+
+```console
+$ sudo ip netns exec gw nft -f gw-nat.nft
+$ sudo ip netns exec app curl -sS -m 3 http://203.0.113.50/
+hello from server
+```
+
+On `web`, the same connection now looks like this:
+
+```
+IP 203.0.113.1.49174 > 203.0.113.50.http: Flags [S], seq 822854512, win 64240, length 0
+IP 203.0.113.50.http > 203.0.113.1.49174: Flags [S.], seq 2073438341, ack 822854513, win 65160, length 0
+```
+
+`web` sees `gw`, answers `gw`, and has no idea `app` exists; its access log says `203.0.113.1 - - [07/Dec/2026 17:43:28] "GET / HTTP/1.1" 200 -`. How does `gw` know to send the reply on to `app`? Conntrack again. Each entry holds the connection as it left and as the reply will come back (I cut `mark=` and `secctx=` from the end):
+
+```console
+$ sudo ip netns exec gw conntrack -L -p tcp --dport 80
+tcp      6 118 TIME_WAIT src=10.0.1.10 dst=203.0.113.50 sport=49174 dport=80 src=203.0.113.50 dst=203.0.113.1 sport=80 dport=49174 [ASSURED]
+```
+
+Read it as two halves. Original: `10.0.1.10:49174 → 203.0.113.50:80`. Expected reply: `203.0.113.50:80 → 203.0.113.1:49174`. The reply's destination isn't `app` but `gw`: that's the translation. When the reply arrives, `gw` finds this entry and rewrites the destination back to `10.0.1.10`. NAT rules only decide this for the **first** packet; in the man page's words, the `nat` chain type works "based on conntrack entries. Only the first packet of a connection actually traverses this chain". (`TIME_WAIT` and `118` seconds left: S10's goodbye, tracked here too.)
+
+That's how your home router, an AWS **NAT gateway**, and Docker's default network let private machines reach the internet while sharing one public address.
+
+## Brick 4 · A port forward, and a firewall for the router
+
+Masquerade only lets connections **out**. To let the internet reach `app`'s web server, `gw` must rewrite the **destination** of incoming connections: **destination NAT**, a port forward. Here's `gw`'s full ruleset, with a forward filter as well:
+
+```
+flush ruleset
+
+table inet filter {
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        ct state established,related accept
+        iifname "lan0" oifname "wan0" accept
+        ct status dnat accept
+        counter
+    }
+}
+
+table ip nat {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname "wan0" tcp dport 8080 dnat to 10.0.1.10:80
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "wan0" masquerade
+    }
+}
+```
+
+The forward chain is a router's version of brick 2: drop by default, allow replies, allow anything from the inside going out, and allow connections that a DNAT rule chose to send in (`ct status dnat`). The prerouting rule: a connection arriving on `wan0` for port 8080 goes to `10.0.1.10:80` instead.
+
+```console
+$ sudo ip netns exec gw nft -f gw.nft
+$ sudo ip netns exec app curl -sS -m 3 http://203.0.113.50/
+hello from server
+```
+
+Outbound still works. Now be an attacker on the same wire as `gw`, who adds a route to the private network and tries to reach `app` directly:
+
+```console
+$ sudo ip netns exec web ip route add 10.0.1.0/24 via 203.0.113.1
+$ sudo ip netns exec web curl -sS -m 3 http://10.0.1.10/
+curl: (28) Connection timed out after 3003 milliseconds
+$ sudo ip netns exec gw nft list chain inet filter forward | grep counter
+		counter packets 3 bytes 180
+```
+
+The forward chain dropped all three SYNs: without it, forwarding plus that route would have let them straight in. Now the front door:
+
+```console
+$ sudo ip netns exec web curl -sS -m 3 http://203.0.113.1:8080/
+hello from server
+$ sudo ip netns exec gw conntrack -L -p tcp --dport 8080
+tcp      6 119 TIME_WAIT src=203.0.113.50 dst=203.0.113.1 sport=40630 dport=8080 src=10.0.1.10 dst=203.0.113.50 sport=80 dport=40630 [ASSURED]
+$ sudo journalctl -u fw-app-80 -o cat -n 1
+203.0.113.50 - - [07/Dec/2026 17:43:34] "GET / HTTP/1.1" 200 -
+```
+
+`web` asked for `203.0.113.1:8080`; the reply is expected from `10.0.1.10:80`. And `app`'s log shows the real client, `203.0.113.50`: DNAT changes only the destination, so the server still sees who connected. (A reverse proxy like Caddy is different: it opens a **new** connection, so the app sees the proxy's address. That's the forwarded-headers problem from Dristi lesson 13.)
+
+You've used this before without seeing it. Docker's docs on `-p`: "it uses firewall rules to perform Network Address Translation (NAT), Port Address Translation (PAT), and masquerading" ([Docker: port publishing](https://docs.docker.com/engine/network/port-publishing/)).
+
+**Keeping the rules.** Everything here lives in memory and disappears with the namespaces. On a real Fedora server, `nftables.service` loads `/etc/sysconfig/nftables.conf` at boot (`ExecStart=/sbin/nft -f /etc/sysconfig/nftables.conf`); put the file there, test it with `sudo nft -c -f FILE` (check only), and `sudo systemctl enable --now nftables`. On a server you reach over SSH, allow port 22 **before** you set `policy drop`, or you've locked yourself out.
+
+## 📖 Primary source
+
+[nft(8)](https://www.netfilter.org/projects/nftables/manpage.html), the sections on CHAINS (types, hooks, priority, policy), the conntrack expressions (`ct state`, `ct status`) and STATEMENTS → NAT. It's long; read those three, with today's files open. On the lab machine it's `man nft`.
+
+## Hands-on
+
+<Steps>
+
+1. Install conntrack's command-line tool: `sudo dnf install -y conntrack-tools`.
+
+2. Save the lab script as `~/s13/fw-lab.sh`, `chmod +x` it, `shellcheck` it, and run `sudo ~/s13/fw-lab.sh up` twice. It serves `/srv/www` (from S10) on `app:80`, `app:5432`, `gw:80` and `web:80`. A new namespace only lets root bind ports below 1024, even though your practice machine allows it (that setting is per namespace), hence the capability from S04.
+
+   ```bash
+   #!/bin/bash
+   # fw-lab.sh up|down : app (private) -- gw (firewall, NAT) -- web ("the internet")
+   set -euo pipefail
+   [[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 2; }
+
+   up() {
+     for ns in app gw web; do
+       ip netns list | grep -qw "$ns" || ip netns add "$ns"
+       ip -n "$ns" link set lo up
+     done
+     if ! ip -n app link show eth0 &>/dev/null; then
+       ip link add app-gw type veth peer name gw-app
+       ip link set app-gw netns app name eth0
+       ip link set gw-app netns gw name lan0
+       ip link add web-gw type veth peer name gw-web
+       ip link set web-gw netns web name eth0
+       ip link set gw-web netns gw name wan0
+       ip -n app addr add 10.0.1.10/24 dev eth0
+       ip -n gw  addr add 10.0.1.1/24 dev lan0
+       ip -n gw  addr add 203.0.113.1/24 dev wan0
+       ip -n web addr add 203.0.113.50/24 dev eth0
+       for l in app:eth0 gw:lan0 gw:wan0 web:eth0; do ip -n "${l%%:*}" link set "${l#*:}" up; done
+       ip -n app route add default via 10.0.1.1
+     fi
+     # web servers: app on 80 and 5432, web on 80, gw on 80 (each serves /srv/www)
+     for s in app:80 app:5432 web:80 gw:80; do
+       ns=${s%%:*} port=${s#*:} unit="fw-$ns-$port"
+       systemctl is-active -q "$unit" && continue
+       systemctl reset-failed "$unit" 2>/dev/null || true
+       systemd-run -q --unit="$unit" -p NetworkNamespacePath="/run/netns/$ns" -p DynamicUser=yes \
+         -p AmbientCapabilities=CAP_NET_BIND_SERVICE \
+         python3 -m http.server "$port" --directory /srv/www
+     done
+     sleep 1
+     systemctl is-active fw-app-80 fw-app-5432 fw-web-80 fw-gw-80 | paste -sd' '
+   }
+
+   down() {
+     systemctl stop fw-app-80 fw-app-5432 fw-web-80 fw-gw-80 2>/dev/null || true
+     systemctl reset-failed fw-app-80 fw-app-5432 fw-web-80 fw-gw-80 2>/dev/null || true
+     for ns in app gw web; do ip netns del "$ns" 2>/dev/null || true; done
+     echo "removed"
+   }
+
+   case "${1:-}" in
+     up) up ;;
+     down) down ;;
+     *) echo "usage: $0 up|down" >&2; exit 2 ;;
+   esac
+   ```
+
+3. Before any rules: from `gw`, curl `app` on 80 and 5432; from `app`, curl `10.0.1.1`. All should answer `hello from server`.
+
+4. Brick 2: save `app.nft`, load it, and reproduce the four results. Then comment out the `ct state` line, reload, and show that `app` can't reach out. Put it back. Add the reject rule and compare.
+
+5. Brick 3: from `app`, try `web` with forwarding off, then on, with a tcpdump running in `web`. Save `gw-nat.nft` (masquerade only), load it in `gw`, and read the conntrack entry and `web`'s log (`sudo journalctl -u fw-web-80 -o cat -n 2`).
+
+6. Brick 4: save `gw.nft`, load it, and show: `app` still reaches out; `web` can't reach `10.0.1.10` directly even with a route; `web` reaches `app` through `203.0.113.1:8080`; `app`'s log shows `203.0.113.50`. Remove the route afterwards: `sudo ip netns exec web ip route del 10.0.1.0/24 via 203.0.113.1`.
+
+7. Stretch: in `app.nft`, allow 5432 only from `10.0.1.1` (`ip saddr 10.0.1.1 tcp dport 5432 accept`). That's a security group rule that names a source. Test it from `gw` (allowed) and through the port forward to a new DNAT rule for 5432 (not allowed: why?).
+
+8. Clean up: `sudo ~/s13/fw-lab.sh down`. Your practice machine's own ruleset stays empty; check with `sudo nft list ruleset`.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A server's input chain has policy drop and allows only tcp dport 22 and 443. Its outgoing apt or dnf downloads all hang. What is missing?"
+  options={[
+    'An output chain rule that allows port 80 and 443 out',
+    'A rule accepting ct state established,related',
+    'A masquerade rule in the nat postrouting chain',
+  ]}
+  answer={1}
+>
+The replies to the server's own connections arrive on random high ports, and nothing accepts them. One conntrack rule lets in every reply to a connection the server started.
+</Quiz>
+
+<Quiz
+  question="A private server's SYNs reach a public host, but no SYN-ACK ever comes back. The router forwards. What's the usual fix?"
+  options={[
+    'Enable ip_forward on the public host as well',
+    'Add a DNAT rule for port 80 on the router',
+    'Masquerade (source NAT) on the router\'s public side',
+  ]}
+  answer={2}
+>
+The public host has no route to private addresses, so it can't answer them. Masquerading makes the packets come from the router's public address, and conntrack translates the replies back.
+</Quiz>
+
+<Quiz
+  question="Through a DNAT port forward, which client address does the app server see in its logs?"
+  options={[
+    "The real client's address",
+    "The router's public address",
+    "The router's private address",
+  ]}
+  answer={0}
+>
+DNAT rewrites only the destination; the source stays the client's. (A reverse proxy is different: it opens a new connection, so the app sees the proxy.)
+</Quiz>
+
+<Quiz
+  question="Why does a nat chain see only the first packet of each connection?"
+  options={[
+    'Later packets skip netfilter for speed',
+    'Conntrack applies the same translation to the rest',
+    'Only SYN packets carry addresses that can change',
+  ]}
+  answer={1}
+>
+The decision is stored in the conntrack entry when the first packet passes; every later packet of that connection, in both directions, gets the same rewrite.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s13-teachback" prompt="Explain to a friend, in 4–5 sentences, how a home router lets every device in the house browse the web with one public address, and why a stranger on the internet can't simply connect to the laptop inside." revealLabel="Compare with a model answer">
+*Model answer:* Devices inside have private addresses that the internet has no route to. When the laptop opens a connection, the router replaces its source address (and if needed the port) with the router's public address, and remembers the pair in its connection table. Replies come back to the router, which looks up the table and rewrites them back to the laptop. A stranger's new connection matches nothing in that table, and the router's forward rules drop anything that isn't a reply or an explicit port forward, so it never reaches the laptop. The same idea, statefulness plus NAT, is what AWS security groups and NAT gateways do for servers.
+</Think>
+
+**Next:** S14, load balancing: one address in front of several servers. HAProxy in front of two backends in the lab, health checks that take a dead server out, layer 4 vs layer 7, and what the backends see.
