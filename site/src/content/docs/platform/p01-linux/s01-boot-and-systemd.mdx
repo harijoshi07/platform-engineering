@@ -1,0 +1,359 @@
+---
+title: 'S01 · Boot and systemd'
+description: Your own practice Linux machine, what happens from power-on to a login prompt, what a unit is, and a service you write that restarts itself, starts at boot and can't eat all the memory.
+sidebar:
+  label: 'S01 · Boot and systemd'
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**a machine of your own to break** → **from power to PID 1** → **units** → **a service that looks after itself**. Win: a free Linux machine on your Mac, a boot you can read step by step, and your own service that starts at boot, comes back when it's killed, and is stopped by the kernel when it takes too much memory.
+</Aside>
+
+<Aside type="note" title="New course, same format">
+This is session 1 of [Platform engineering, junior to senior](../../../road/plan/). Same as the Dristi lessons: read it all, then do the hands-on. Sessions assume you've read the Dristi course, and say so when they lean on it.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s01-recall-timer" prompt="In Dristi lesson 13, the nightly backup was two files in /etc/systemd/system. What were they, and what did each one say?" revealLabel="Check">
+`dristi-backup.service` said *what* to run (`Type=oneshot`, `User=ec2-user`, `ExecStart=…/backup.sh`). `dristi-backup.timer` said *when* (`OnCalendar=*-*-* 02:30:00 Asia/Kathmandu`, `Persistent=true`). A timer starts the service with the same name. ([Dristi lesson 13](../../../lessons/0013-going-live/#brick-3--backups-every-night-without-you))
+</Think>
+
+<Think id="pf-s01-recall-restart" prompt="In Dristi lesson 7, which two settings brought the site back by itself after sudo reboot?" revealLabel="Check">
+`sudo systemctl enable --now docker` made Docker start at boot, and `restart: unless-stopped` in `compose.yaml` made Docker start the containers again. The first one is systemd: today you'll see how it works. ([Dristi lesson 7](../../../lessons/0007-boxes/))
+</Think>
+
+## The problem
+
+In the Dristi course you typed `systemctl` a handful of times and trusted it. A platform engineer can't trust what they can't read. On every Linux server you'll meet (AWS, a Kubernetes node, a CI runner), one program decides what runs, in which order, as which user, with how much memory, and what happens when it dies. That program is **systemd**. Today you read it, and then you write for it.
+
+You also need a machine you're allowed to break. The Dristi server is live; it's not for experiments.
+
+## Brick 1 · A machine of your own to break
+
+**Lima** runs Linux virtual machines on a Mac, using the virtualisation built into macOS. A virtual machine is a whole computer simulated in software: its own kernel, disk and network, isolated from your Mac. If you ruin it, delete it and make another in two minutes. It's free, and it's already on your Mac: Colima, which runs your Docker, is built on it.
+
+This course's practice machine runs **Fedora**. Amazon Linux 2023 is built from the same family (it uses `dnf`, systemd and SELinux like Fedora does), so what you learn here works on the Dristi server too.
+
+## Brick 2 · From power to PID 1
+
+Booting is a relay race. systemd's own documentation lists the runners: "the system firmware will do minimal hardware initialization, and hand control over to a boot loader", the boot loader loads the **kernel**, the kernel unpacks a small temporary root filesystem called the **initrd**, and "After the root file system is found and mounted, the initrd hands over control to the host's system manager" ([systemd: bootup](https://www.freedesktop.org/software/systemd/man/latest/bootup.html)).
+
+That system manager is systemd, and it's the first process: "When run as first process on boot (as PID 1), it acts as init system that brings up and maintains userspace services" ([systemd](https://www.freedesktop.org/software/systemd/man/latest/systemd.html)). Every other process on the machine is its child or descendant.
+
+I booted the practice machine and asked it about all of this:
+
+```console
+$ ps -p 1 -o pid,comm
+    PID COMMAND
+      1 systemd
+$ cat /proc/cmdline
+BOOT_IMAGE=(hd0,gpt2)/boot/vmlinuz-7.2.11-300.fc45.aarch64 no_timer_check console=tty1 console=ttyAMA0,115200n8 systemd.firstboot=off root=UUID=d751d330-… rootflags=subvol=root
+$ systemd-analyze
+Startup finished in 218ms (kernel) + 1.683s (initrd) + 1min 13.598s (userspace) = 1min 15.500s
+multi-user.target reached after 5.238s in userspace.
+```
+
+- `/proc/cmdline` is what the boot loader handed the kernel: which kernel file (`vmlinuz-7.2.11…aarch64`, an Arm kernel), and `root=UUID=…`, which disk holds the real root filesystem.
+- `systemd-analyze` times each leg: kernel, initrd, then userspace (systemd's part). The userspace leg was slow because this was the machine's **first** boot: a setup tool, cloud-init, configured it. `multi-user.target reached after 5.238s` is the number that matters: the machine was usable after 5 seconds.
+
+The journal has the whole story, kernel first:
+
+```console
+$ sudo journalctl -b --no-pager | head -2
+Dec 07 16:07:17 localhost kernel: Booting Linux on physical CPU 0x0000000000 [0x610f0000]
+Dec 07 16:07:17 localhost kernel: Linux version 7.2.11-300.fc45.aarch64 (mockbuild@…) …
+$ sudo journalctl -b --no-pager | grep -m2 'systemd\[1\]'
+Dec 07 16:07:17 localhost systemd[1]: Successfully made /usr/ read-only.
+Dec 07 16:07:17 localhost systemd[1]: systemd 262-3.fc45 running in system mode (+PAM +AUDIT +SELINUX …)
+```
+
+`systemd[1]`: the program name, then its process ID in brackets. PID 1.
+
+## Brick 3 · Units: everything systemd manages
+
+systemd manages "entities called "units" of 11 different types" (same page): service, socket, target, device, mount, automount, timer, swap, path, slice, scope. You've met two: `.service` (a program to run) and `.timer` (when to run one). Two more matter today:
+
+- **target**: a named group of units, a point the boot aims for. `multi-user.target` means "everything for a working server without a screen". The boot goal is `default.target`, which is "Usually … simply an alias of `graphical.target` or `multi-user.target`" (bootup page). On this machine: `systemctl get-default` prints `multi-user.target`.
+- **slice**: a group for resource limits. Every service runs in one (you'll see `/system.slice/` below).
+
+A unit is a text file. Here is the SSH server's, the one you log in through:
+
+```console
+$ systemctl cat sshd
+# /usr/lib/systemd/system/sshd.service
+[Unit]
+Description=OpenSSH server daemon
+Documentation=man:sshd(8) man:sshd_config(5)
+After=network.target sshd-keygen.target
+Wants=sshd-keygen.target
+…
+[Service]
+Type=notify
+EnvironmentFile=-/etc/sysconfig/sshd
+ExecStart=/usr/sbin/sshd -D $OPTIONS
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=process
+Restart=on-failure
+RestartSec=42s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Three sections, three jobs:
+
+| Section | Says | Lines here |
+|---|---|---|
+| `[Unit]` | what it is, how it relates to other units | `Wants=` pulls `sshd-keygen.target` in; `After=` starts it after the network |
+| `[Service]` | how to run it | the command, how to reload it, restart if it fails, wait 42 s first |
+| `[Install]` | what `systemctl enable` does | hook it into `multi-user.target`, so it starts at boot |
+
+**Wants and After are different questions.** `Wants=` "Configures (weak) requirement dependencies": start that too. `Requires=` is "Similar to `Wants=`, but declares a stronger requirement dependency": if that one fails, so do I. But "requirement dependencies do not influence the order in which services are started", and the ordering settings `After=`/`Before=` "are independent of and orthogonal to the requirement dependencies" ([systemd.unit](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)). Want something *and* need it first? Write both lines, as `sshd` does.
+
+**Where unit files live.** Two places, and one wins: `/usr/lib/systemd/system` holds "System units installed by the distribution package manager"; `/etc/systemd/system` holds "System units created by the administrator", and "Unit files found in directories listed earlier override files with the same name in directories lower in the list" (same page): `/etc` beats `/usr/lib`. Never edit the package's file; an update would overwrite it. Add a **drop-in** instead: a directory `foo.service.d/` whose `.conf` files "will be merged" on top. `systemctl edit foo` makes one for you.
+
+## Brick 4 · A service that looks after itself
+
+Here's a tiny service of mine, `/etc/systemd/system/tick.service`:
+
+```ini
+[Unit]
+Description=Tick: prints the time every 5 seconds
+
+[Service]
+ExecStart=/usr/bin/bash -c "while true; do echo tick $(date +%%T); sleep 5; done"
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`%%T` is not a typo: in unit files `%` starts a systemd placeholder (like `%n` for the unit's name), so a real `%` is written `%%`. Then:
+
+```console
+$ sudo systemctl daemon-reload
+$ sudo systemctl enable --now tick
+Created symlink '/etc/systemd/system/multi-user.target.wants/tick.service' → '/etc/systemd/system/tick.service'.
+$ systemctl status tick
+● tick.service - Tick: prints the time every 5 seconds
+     Loaded: loaded (/etc/systemd/system/tick.service; enabled; preset: disabled)
+     Active: active (running) since Mon 2026-12-07 16:08:54 +0545; 11s ago
+   Main PID: 3507 (bash)
+      Tasks: 2 (limit: 2327)
+     Memory: 800K (peak: 1.2M)
+     CGroup: /system.slice/tick.service
+             ├─3507 /usr/bin/bash -c "while true; do echo tick \$(date +%T); sleep 5; done"
+             └─3514 sleep 5
+$ journalctl -u tick -n 3
+Dec 07 16:08:54 lima-lab bash[3507]: tick 16:08:54
+Dec 07 16:08:59 lima-lab bash[3507]: tick 16:08:59
+Dec 07 16:09:04 lima-lab bash[3507]: tick 16:09:04
+```
+
+- `daemon-reload` makes systemd re-read unit files. Forget it and your edits are ignored.
+- `enable` is the `[Install]` section at work: one symlink in `multi-user.target.wants/`. That symlink *is* "start at boot".
+- `CGroup:` lists every process of the service, both `bash` and its child `sleep`. systemd tracks them as a group, so stopping the service stops all of them. (Phase 4 builds cgroups by hand.)
+- Whatever the program prints goes to the **journal**: `journalctl -u` shows "messages for the specified systemd unit" ([journalctl](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html)). No log files to set up.
+
+**Restart.** I killed it hard, then gently:
+
+```console
+$ sudo kill -9 3507
+$ journalctl -u tick -n 5
+Dec 07 16:09:09 lima-lab systemd[1]: tick.service: Main process exited, code=killed, status=9/KILL
+Dec 07 16:09:09 lima-lab systemd[1]: tick.service: Failed with result 'signal'.
+Dec 07 16:09:11 lima-lab systemd[1]: tick.service: Scheduled restart job, restart counter is at 1.
+Dec 07 16:09:11 lima-lab systemd[1]: Started tick.service - Tick: prints the time every 5 seconds.
+Dec 07 16:09:11 lima-lab bash[3570]: tick 16:09:11
+$ sudo kill -TERM 3570
+$ systemctl is-active tick
+inactive
+$ journalctl -u tick -n 1
+Dec 07 16:09:13 lima-lab systemd[1]: tick.service: Deactivated successfully.
+```
+
+`kill -9` (SIGKILL) counts as a failure, so `Restart=on-failure` brought it back after `RestartSec=2`: 16:09:09 → 16:09:11, with a new PID. `kill -TERM` is the polite "please stop" signal, the one `systemctl stop` sends, so systemd treated it as a clean exit and left it stopped. The docs say so: a clean exit means "exit code of 0" or "one of the signals SIGHUP, SIGINT, SIGTERM, or SIGPIPE", and a service is never restarted when "stopped with systemctl stop" ([systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)). That's the difference between "it crashed" and "someone stopped it", the same idea as Compose's `unless-stopped`. (Session 2 is all about signals.)
+
+**A memory limit, and a user that doesn't exist.** A second service, built to misbehave: `tail /dev/zero` keeps reading zeros, waiting for a line ending that never comes, and holds them all in memory.
+
+```ini
+[Service]
+ExecStart=/usr/bin/tail /dev/zero
+MemoryMax=50M
+MemorySwapMax=0
+DynamicUser=yes
+```
+
+```console
+$ sudo systemctl start hog
+$ systemctl status hog
+× hog.service - Hog: eats memory until stopped
+     Active: failed (Result: oom-kill) since Mon 2026-12-07 16:09:21 +0545; 5s ago
+   Duration: 42ms
+   Main PID: 3702 (code=killed, signal=KILL)
+   Mem peak: 50M
+$ journalctl -u hog
+… hog.service: The kernel OOM killer killed some processes in this unit.
+… hog.service: Failed with result 'oom-kill'.
+```
+
+`MemoryMax=` is "the absolute limit on memory usage", and "If memory usage cannot be contained under the limit, out-of-memory killer is invoked inside the unit" ([systemd.resource-control](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html)). It lasted 42 ms and peaked at exactly 50M. The rest of the machine never noticed. (`MemorySwapMax=0` stops it hiding in swap.) This is the same mechanism as a container's memory limit, and the reason it exists: one bad program shouldn't take the server down.
+
+`DynamicUser=yes`: "a UNIX user and group pair is allocated dynamically when the unit is started, and released as soon as it is stopped" ([systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)). The service runs as a throwaway user named after it, not as root:
+
+```console
+$ sudo systemd-run --unit=whoami-demo -p DynamicUser=yes sleep 60
+$ ps -o user,pid,comm -C sleep
+USER         PID COMMAND
+root        3718 sleep
+whoami-+    3767 sleep
+```
+
+(`ps` shortens long user names with `+`; the full name is `whoami-demo`.) Look at the other line: that `sleep` belongs to `tick`, which runs as **root**, because nothing said otherwise. Every service you write should say who it runs as: `User=` for a named user, `DynamicUser=` when it needs no files of its own.
+
+Finally, a drop-in and a reboot:
+
+```console
+$ printf "[Service]\nRestartSec=10\n" | sudo systemctl edit --stdin tick
+Successfully installed edited file '/etc/systemd/system/tick.service.d/override.conf'.
+$ systemctl show tick -p RestartUSec
+RestartUSec=10s
+$ sudo reboot
+… (after the reboot)
+$ systemctl is-active tick
+active
+$ journalctl --list-boots
+IDX BOOT ID   FIRST ENTRY                   LAST ENTRY
+ -1 6d716220… Mon 2026-12-07 16:07:17 +0545 Mon 2026-12-07 16:09:36 +0545
+  0 ac480f04… Mon 2026-12-07 16:09:40 +0545 Mon 2026-12-07 16:09:49 +0545
+```
+
+`systemctl edit --stdin` wrote the drop-in and reloaded for me. After the reboot, `tick` was running again with nobody logged in: the `enable` symlink. The journal keeps each boot separately: `-b` means this boot, `-b -1` the one before.
+
+> 📖 **Primary source:** [systemd: bootup](https://www.freedesktop.org/software/systemd/man/latest/bootup.html) (10 min, skim the diagrams), then the "Description" and the `Wants=`, `Requires=` and `After=` entries of [systemd.unit](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html).
+
+## Hands-on
+
+On your Mac first, then inside the practice machine.
+
+<Steps>
+
+1. **Make the practice machine.** On your Mac:
+
+   ```console
+   $ brew install lima
+   $ limactl create --name=lab --cpus=2 --memory=2 --disk=20 template:fedora
+   $ limactl start lab
+   $ limactl shell lab
+   ```
+
+   `brew` will say it's already installed if Colima brought it. `create` downloads Fedora (a few hundred MB, once). `shell` drops you inside, as a user with your Mac's name who can `sudo` without a password. `exit` leaves; `limactl stop lab` turns it off; `limactl delete lab` throws it away.
+
+2. **Read the boot.** Inside `lab`:
+
+   ```console
+   $ ps -p 1 -o pid,comm
+   $ cat /proc/cmdline
+   $ systemd-analyze
+   $ systemd-analyze critical-chain
+   $ systemctl get-default
+   ```
+
+   `critical-chain` prints "a tree of the time-critical chain of units": the slowest path to the boot goal, with `@` when each unit became active and `+` how long it took ([systemd-analyze](https://www.freedesktop.org/software/systemd/man/latest/systemd-analyze.html)).
+
+   <Think id="pf-s01-boot" prompt="Paste your systemd-analyze line. Which leg took longest, and why might a first boot be slower than the second? Then: which unit in critical-chain took the most time (the biggest +)?" revealLabel="Compare">
+   On a first boot userspace is slow because cloud-init sets the machine up (users, SSH keys, packages); mine took 1 min 13 s, and `multi-user.target` was still reached after ~5 s. Run `systemd-analyze` again after a `sudo reboot` and userspace should drop to a few seconds. The biggest `+` is usually a network or setup unit; `systemd-analyze blame` lists every unit by start time if you want the full ranking.
+   </Think>
+
+3. **Read a unit file.** `systemctl cat sshd`, then `systemctl show sshd -p FragmentPath`, then `ls /etc/systemd/system`.
+
+   <Think id="pf-s01-sshd" prompt="Where does sshd.service live, and why there and not in /etc/systemd/system? If you wanted RestartSec=5 for sshd, how would you change it without touching that file?" revealLabel="Compare">
+   `/usr/lib/systemd/system/sshd.service`: the package put it there. The package manager owns that directory and an update would overwrite your edit. `sudo systemctl edit sshd` creates `/etc/systemd/system/sshd.service.d/override.conf` with `[Service]` and `RestartSec=5`; `/etc` overrides `/usr/lib`, and drop-ins merge on top.
+   </Think>
+
+4. **Write `tick`.** `sudo nano /etc/systemd/system/tick.service`, paste brick 4's file, then `daemon-reload`, `enable --now`, `status`, `journalctl -u tick -f` (watch a few ticks, `Ctrl+C`).
+
+5. **Kill it two ways.** Get its main PID with `systemctl show -p MainPID --value tick`, then `sudo kill -9 <pid>`, wait 3 seconds, `systemctl status tick`. Then `sudo kill -TERM <new pid>` and `systemctl is-active tick`. Start it again with `sudo systemctl start tick`.
+
+   <Think id="pf-s01-kill" prompt="Which kill brought tick back and which didn't? Explain using the words 'failure' and 'clean exit'. What would Restart=always have done differently?" revealLabel="Compare">
+   `kill -9` (SIGKILL) is a failure (`Failed with result 'signal'`), so `Restart=on-failure` restarted it after 2 s with a new PID. `kill -TERM` is the normal stop signal; the process ended cleanly (`Deactivated successfully`), so `on-failure` left it stopped. `Restart=always` would restart it after both. `systemctl stop` is still respected either way: systemd doesn't restart what it stopped itself.
+   </Think>
+
+6. **The hog.** Write `/etc/systemd/system/hog.service` with a `[Unit] Description=` line and brick 4's `[Service]` section (no `[Install]`: it should never start at boot). `daemon-reload`, `sudo systemctl start hog`, `systemctl status hog`, `journalctl -u hog`. Check the rest of the machine is fine: `free -m`.
+
+   <Think id="pf-s01-oom" prompt="What Result did status show, and what was the Mem peak? Without MemoryMax, what would tail /dev/zero have done to this 2 GiB machine?" revealLabel="Compare">
+   `Result: oom-kill`, `Mem peak: 50M`: the kernel's OOM killer stopped it inside its own group the moment it hit the limit. Without the limit it would grow until the whole machine ran out of memory, and the kernel would kill *something* to survive, possibly `sshd` or your database. Limits turn "the server fell over" into "one service failed, and the log says why".
+   </Think>
+
+7. **Override and reboot.** Make the `RestartSec=10` drop-in with `sudo systemctl edit tick` (type the two lines, save), check with `systemctl cat tick`, then `sudo reboot`. `limactl shell lab` again after ~20 seconds, and run `systemctl is-active tick` and `journalctl --list-boots`.
+
+8. **Leave it tidy.** `sudo systemctl disable --now tick`, `sudo rm /etc/systemd/system/hog.service`, `sudo systemctl daemon-reload`. Keep `tick.service` itself; session 2 uses it.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="You add Wants=db.service to app.service. What does that guarantee?"
+  options={[
+    'db starts before app, and app waits for it',
+    'db is started too, in no particular order',
+    'app fails if db fails to start',
+  ]}
+  answer={1}
+>
+`Wants=` is a weak requirement: start db as well. Order needs `After=db.service`, and "fail with it" needs `Requires=`. They're independent settings.
+</Quiz>
+
+<Quiz
+  question="You edit a file in /etc/systemd/system and restart the service. Nothing changed. Why?"
+  options={[
+    'Units in /etc are only read at boot',
+    'The service needs to be disabled first',
+    'You didn\'t run systemctl daemon-reload',
+  ]}
+  answer={2}
+>
+systemd keeps unit files in memory. `daemon-reload` makes it read them again; `systemctl edit` does that for you.
+</Quiz>
+
+<Quiz
+  question="With Restart=on-failure, which of these brings the service back?"
+  options={[
+    'The process is killed with kill -9',
+    'Someone runs systemctl stop on it',
+    'The process gets SIGTERM and exits',
+  ]}
+  answer={0}
+>
+SIGKILL counts as a failure. `systemctl stop` and a SIGTERM exit are clean stops, so `on-failure` leaves them alone.
+</Quiz>
+
+<Quiz
+  question="What does systemctl enable actually do?"
+  options={[
+    'Starts the service right now',
+    'Creates a symlink in a target\'s .wants/ directory',
+    'Copies the unit file into /usr/lib/systemd/system',
+  ]}
+  answer={1}
+>
+It follows the `[Install]` section: `WantedBy=multi-user.target` becomes a symlink in `multi-user.target.wants/`, so the boot pulls the service in. `--now` also starts it.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s01-teachback" prompt="In 4–5 sentences, explain to a friend what happens from pressing power to tick.service running, and what three settings make tick safe to leave running on a server." revealLabel="Compare with a model answer">
+*Model answer:* The firmware starts the boot loader, which loads the kernel with a command line saying where the root disk is; the kernel unpacks the initrd, which finds and mounts the real root filesystem and hands over to systemd, PID 1. systemd works towards `default.target` (here `multi-user.target`), starting every unit it wants, in the order the `After=` lines say. `tick` is in that set because `systemctl enable` put a symlink in `multi-user.target.wants/`. To be safe on a server it needs `Restart=on-failure` (comes back after a crash but not after a deliberate stop), `MemoryMax=` (the kernel stops it before it starves the machine) and `User=` or `DynamicUser=` (it doesn't run as root).
+</Think>
+
+**Next:** S02, processes from the inside: what a process is made of in `/proc`, signals and exit codes, file descriptors, and why PID 1 is special.

@@ -8,8 +8,8 @@ sidebar:
 
 import { Aside } from '@astrojs/starlight/components';
 
-<Aside type="note" title="Draft v0.1, 2026-12-07">
-96 sessions in 4 parts and 14 phases, about 8 months at three sessions a week. Nothing here is locked until the [open questions](#open-questions) are answered.
+<Aside type="note" title="v1.0, locked 2026-12-07">
+96 sessions in 4 parts and 14 phases, about 8 months at three sessions a week. The [decisions](#decisions) below are defaults; say so in chat to change one.
 </Aside>
 
 ## The idea in three lines
@@ -233,13 +233,16 @@ Goal: Kubernetes is a set of control loops you understand, not a black box you c
 
 Same as the Dristi lessons, which you've followed end to end: read the lesson, then do the hands-on, then Think boxes, quiz and teach-back, with real commands and real output, cited sources, one primary source per lesson, and a reference sheet. From the backend course: spaced recall at the start of each session, a review every 7th, and a gate at the end of each phase.
 
-## Open questions
+## Decisions
 
-These decide the final plan. Answer them in chat and the plan gets locked as v1.0.
+You said "prep the whole course", so these defaults are locked. Any of them can change later.
 
-1. **Time:** three ~2-hour sessions a week (about 8 months), or fewer and longer?
-2. **Money:** how much a month for cloud labs after the credit? "Local first" costs only the server you already run.
-3. **Go:** include Phase 3, or write platform tools in Kotlin instead? (Go is what the ecosystem is written in; Kotlin is what you know.)
-4. **Certifications:** take any (LFCS, Terraform Associate, CKA, CNPA) as milestones, or skip them?
-5. **Order with the backend course:** finish backend first, interleave, or start this now?
-6. **Format:** keep "read ahead, then do", or switch to the backend course's live Socratic sessions?
+| Question | Default |
+|---|---|
+| Time | three sessions a week, ~2 hours each, starting week of 2026-12-14 |
+| Money | local first: practice machines are free virtual machines on your Mac (Lima). AWS only in short labs that end in `tofu destroy`, plus the one Dristi server |
+| Language | Go for platform tools (Phase 3) |
+| Certifications | optional; each is mentioned where it fits, never required |
+| Order | independent of the backend course; where they overlap, the session says so |
+| Format | the Dristi format you followed: read the session, then do the hands-on; Think boxes, quizzes, teach-back; a reference sheet at each phase's review |
+| Lab machines | Fedora VMs for Parts I and II (same family as Amazon Linux 2023: `dnf`, systemd, SELinux); Debian where a source assumes it (Kubernetes the Hard Way) |

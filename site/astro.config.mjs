@@ -77,7 +77,21 @@ export default defineConfig({
         },
         { label: 'Lessons', items: [{ autogenerate: { directory: 'lessons' } }] },
         { label: 'Reference', items: [{ autogenerate: { directory: 'reference' } }] },
-        { label: 'Junior to senior (draft)', items: [{ autogenerate: { directory: 'road' } }] },
+        { label: 'Junior to senior', items: [{ autogenerate: { directory: 'road' } }] },
+        { label: 'Phase 1 · Linux, properly', collapsed: true, items: [{ autogenerate: { directory: 'platform/p01-linux' } }] },
+        // { label: 'Phase 2 · Networks for operators', collapsed: true, items: [{ autogenerate: { directory: 'platform/p02-networks' } }] },  // uncomment when its first session lands
+        // { label: 'Phase 3 · Go for platform work', collapsed: true, items: [{ autogenerate: { directory: 'platform/p03-go' } }] },  // uncomment when its first session lands
+        // { label: 'Phase 4 · Containers from scratch', collapsed: true, items: [{ autogenerate: { directory: 'platform/p04-containers' } }] },  // uncomment when its first session lands
+        // { label: 'Phase 5 · Delivery pipelines', collapsed: true, items: [{ autogenerate: { directory: 'platform/p05-delivery' } }] },  // uncomment when its first session lands
+        // { label: 'Phase 6 · Infrastructure as code', collapsed: true, items: [{ autogenerate: { directory: 'platform/p06-iac' } }] },  // uncomment when its first session lands
+        // { label: 'Phase 7 · Kubernetes', collapsed: true, items: [{ autogenerate: { directory: 'platform/p07-kubernetes' } }] },  // uncomment when its first session lands
+        // { label: 'Phase 8 · GitOps', collapsed: true, items: [{ autogenerate: { directory: 'platform/p08-gitops' } }] },  // uncomment when its first session lands
+        // { label: 'Phase 9 · Observability', collapsed: true, items: [{ autogenerate: { directory: 'platform/p09-observability' } }] },  // uncomment when its first session lands
+        // { label: 'Phase 10 · Reliability', collapsed: true, items: [{ autogenerate: { directory: 'platform/p10-reliability' } }] },  // uncomment when its first session lands
+        // { label: 'Phase 11 · Security', collapsed: true, items: [{ autogenerate: { directory: 'platform/p11-security' } }] },  // uncomment when its first session lands
+        // { label: 'Phase 12 · Platform as a product', collapsed: true, items: [{ autogenerate: { directory: 'platform/p12-product' } }] },  // uncomment when its first session lands
+        // { label: 'Phase 13 · Cost and scale', collapsed: true, items: [{ autogenerate: { directory: 'platform/p13-cost' } }] },  // uncomment when its first session lands
+        // { label: 'Phase 14 · Senior craft', collapsed: true, items: [{ autogenerate: { directory: 'platform/p14-craft' } }] },  // uncomment when its first session lands
       ],
     }),
   ],
