@@ -1,0 +1,588 @@
+---
+title: 'S18 · A real CLI'
+description: Turn netpeek into a tool other programs can rely on. Subcommands and flags with Go's flag package, exit codes with fixed meanings, data on stdout and messages on stderr, JSON output for jq, and a config file with the same precedence rules kubectl and the AWS CLI follow.
+sidebar:
+  label: 'S18 · A real CLI'
+  order: 18
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**flags and subcommands** → **exit codes and the two streams** → **JSON for machines** → **a config file, and who wins**. Win: a script can ask `netpeek listen -port 5432` whether Postgres is up and get an answer from the exit code alone, and `netpeek -json listen | jq` works the way `kubectl -o json` does.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s18-recall-exit" prompt="S17: netpeek's main reads the environment, calls run, and handles the error. Why is os.Exit only ever called in main?" revealLabel="Check">
+`os.Exit` ends the process at once: deferred calls don't run, and in a test it would kill the test run. Everything else returns errors (or, from today, an exit code) so it can be called and checked. ([S17](../s17-go-for-a-kotlin-developer/))
+</Think>
+
+<Think id="pf-s18-recall-streams" prompt="S02/S05: what are fd 1 and fd 2, and what does 2>/dev/null do to a command in the middle of a pipe?" revealLabel="Check">
+fd 1 is stdout, fd 2 is stderr; both start out pointing at your terminal. A pipe connects only stdout to the next command; `2>/dev/null` throws away stderr. So messages written to stderr still reach your screen while the data flows on through the pipe, unless you discard them. ([S02](../../p01-linux/s02-processes-from-the-inside/))
+</Think>
+
+## The problem
+
+S17's netpeek prints everything, in one format, every time. A script that wants to know "is anything listening on 5432?" has to `grep` that text, and breaks the day someone changes the format. A teammate who wants the data in another tool has to parse it. And there's no way to point it somewhere else without knowing an environment variable exists.
+
+Every tool you'll use in this course (`kubectl`, `tofu`, `aws`, `helm`, `gh`) solves this the same way: **subcommands** for the verbs, **flags** for the options, **exit codes** a script can trust, **JSON** for other programs, and a **config file** for the settings you'd otherwise type every time. Today netpeek gets all five, from the standard library alone.
+
+## Brick 1 · Flags and subcommands
+
+The shape: `netpeek [global flags] <command> [command flags]`, like `kubectl -n prod get pods -o wide`. Go's `flag` package does the parsing. One rule makes subcommands possible, from `go doc flag`: "Flag parsing stops just before the first non-flag argument". So the program parses its global flags, finds the first plain word (the command), and hands the rest to that command's own `FlagSet`, a separate set of flags. (`go doc flag`: "The FlagSet type allows one to define independent sets of flags, such as to implement subcommands in a command-line interface.")
+
+```go
+flags := flag.NewFlagSet("netpeek", flag.ContinueOnError)
+flags.StringVar(&cfg.Proc, "proc", cfg.Proc, "read `dir` instead of /proc (env NETPEEK_PROC)")
+flags.BoolVar(&cfg.JSON, "json", cfg.JSON, "print JSON instead of text")
+if err := flags.Parse(args); err != nil { … }
+cmd, rest := flags.Arg(0), flags.Args()[1:]   // "listen", ["-port", "22"]
+```
+
+`StringVar` gets a **pointer** to the field (`&cfg.Proc`): parsing writes straight into your struct. The word in back quotes, `` `dir` ``, becomes the argument's name in the help. `ContinueOnError` means "return the error to me" instead of exiting from inside the library, so the program decides the exit code. Here's the result with no arguments, and with a typo:
+
+```console
+$ ./netpeek; echo "[exit $?]"
+Usage: netpeek [flags] <command> [command flags]
+
+Commands:
+  routes    the IPv4 routing table, like ip route
+  listen    listening IPv4 TCP sockets, like ss -tln4
+
+Exit codes: 0 ok, 1 error, 2 bad usage or config, 3 listen -port found nothing.
+
+Flags:
+  -json
+    	print JSON instead of text
+  -proc dir
+    	read dir instead of /proc (env NETPEEK_PROC) (default "/proc")
+[exit 2]
+$ ./netpeek listen -prot 22; echo "[exit $?]"
+flag provided but not defined: -prot
+Usage of netpeek listen:
+  -port port
+    	show only port; exit 3 if nothing listens on it
+[exit 2]
+```
+
+The help and the typo message came from the `flag` package; netpeek only wrote the text above "Flags:". One thing that will catch you out:
+
+```console
+$ ./netpeek listen -json
+flag provided but not defined: -json
+…
+[exit 2]
+```
+
+`-json` belongs to the global set, so it goes **before** the command: `netpeek -json listen`. (`kubectl` is built on a third-party library, Cobra, that accepts global flags anywhere; the standard library keeps the rule simple.)
+
+## Brick 2 · Exit codes and the two streams
+
+From today's primary source: "Exit codes are how scripts determine whether a program succeeded or failed, so you should report this correctly. Map the non-zero exit codes to the most important failure modes." ([clig.dev](https://clig.dev/#the-basics)). netpeek has four, written down once, as constants:
+
+```go
+// Exit codes. Scripts depend on them, so their meaning never changes.
+const (
+	exitOK       = 0
+	exitError    = 1 // the work failed: /proc unreadable, bad data
+	exitUsage    = 2 // the input is wrong: flags, arguments, config file
+	exitNotFound = 3 // listen -port N: nothing listens on N
+)
+```
+
+`2` for usage is the convention you met in S05; `3` is netpeek's own answer to a question, like `grep` exiting `1` for "no match". The same page on streams: "The primary output for your command should go to stdout. Anything that is machine readable should also go to stdout—this is where piping sends things by default." and "Log messages, errors, and so on should all be sent to stderr."
+
+```console
+$ ./netpeek listen -port 22; echo "[exit $?]"
+0.0.0.0:22
+[exit 0]
+$ ./netpeek listen -port 8080; echo "[exit $?]"
+netpeek: nothing listening on port 8080
+[exit 3]
+$ ./netpeek listen -port 99999; echo "[exit $?]"
+netpeek listen: -port 99999: must be 1-65535
+[exit 2]
+$ ./netpeek bogus; echo "[exit $?]"
+netpeek: unknown command "bogus" (want routes or listen)
+[exit 2]
+$ ./netpeek -h; echo "[exit $?]"
+Usage: netpeek [flags] <command> [command flags]
+…
+[exit 0]
+```
+
+`-h` exits 0: asking for help isn't a failure. (`Parse` returns `flag.ErrHelp` for it, and netpeek checks for that.) Now a script can tell three situations apart without reading a word of text:
+
+```bash
+./netpeek listen -port 5432 >/dev/null
+case $? in
+  0) echo "postgres is up" ;;
+  3) echo "postgres is not listening" ;;
+  *) echo "netpeek itself failed" ;;
+esac
+```
+
+```console
+$ bash pg.sh
+netpeek: nothing listening on port 5432
+postgres is not listening
+$ NETPEEK_PROC=/nope bash pg.sh
+netpeek: reading sockets: open /nope/net/tcp: no such file or directory
+netpeek: no such file; is this Linux, and is -proc right?
+netpeek itself failed
+```
+
+`>/dev/null` hid the data; the messages still reached the screen because they're on stderr. That's the split working.
+
+**How the code makes this testable.** `main` is now one line, and `run` takes its streams as parameters:
+
+```go
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+```
+
+`io.Writer` is an interface with one method, `Write(p []byte) (n int, err error)`. `os.Stdout` has that method, and so does a `bytes.Buffer` in memory. In S21 a test will call `run([]string{"listen", "-port", "22"}, &out, &errs)` and check both buffers and the exit code, with no process started. That's S17's implicit interfaces paying off.
+
+## Brick 3 · JSON for machines
+
+Text is for people; other programs want structure. clig.dev: "Display output as formatted JSON if --json is passed." Go turns structs into JSON with `encoding/json`, and **struct tags** choose the key names:
+
+```go
+type Route struct {
+	Iface   string       `json:"iface"`
+	Dest    netip.Prefix `json:"dest"`
+	Gateway netip.Addr   `json:"gateway"`
+}
+```
+
+The text in back quotes after a field is a tag: data about the field that a library can read. `go doc encoding/json.Marshal`: "The encoding of each struct field can be customized by the format string stored under the "json" key in the struct field's tag." (Without tags you'd get `"Iface"`, Go's exported name.) Listening sockets get a struct of their own, `Socket{Addr, Port}`, so JSON users get a number for the port instead of one `"addr:port"` string.
+
+```console
+$ ./netpeek -json routes
+[
+  {
+    "iface": "eth0",
+    "dest": "0.0.0.0/0",
+    "gateway": "192.168.5.2"
+  },
+  {
+    "iface": "eth0",
+    "dest": "192.168.5.0/24",
+    "gateway": "0.0.0.0"
+  }
+]
+```
+
+`netip.Prefix` came out as `"0.0.0.0/0"`, not as its internals, because it has a `MarshalText` method, and the JSON package checks for one: "If the value type implements encoding.TextMarshaler, then the MarshalText method is called to encode the value and subsequently encode its result as a JSON string." Interfaces again. Now `jq`, the tool clig.dev names, can answer questions netpeek was never written for:
+
+```console
+$ ./netpeek -json listen | jq -r '.[] | select(.addr == "0.0.0.0") | .port'
+22
+5355
+```
+
+**One trap, straight from zero values.** When `-port` matches nothing, the list is empty. An early version declared it as `var match []procnet.Socket`, a nil slice, and printed this:
+
+```console
+$ ./netpeek -json listen -port 8080 2>/dev/null
+null
+```
+
+`go doc encoding/json.Marshal`: "a nil slice encodes as the null JSON value." A program doing `.[]` on `null` gets an error instead of zero results. The fix is one line, `match := []procnet.Socket{}`, an empty slice that isn't nil:
+
+```console
+$ ./netpeek -json listen -port 8080 2>/dev/null; echo "[exit $?]"
+[]
+[exit 3]
+```
+
+## Brick 4 · A config file, and who wins
+
+Typing `-proc` or `-json` every time gets old, so netpeek reads a config file. Two questions every tool must answer: **where** is the file, and **who wins** when the file, the environment and a flag disagree.
+
+Where: `os.UserConfigDir`, per `go doc os.UserConfigDir`: "On Unix systems, it returns $XDG_CONFIG_HOME as specified by https://specifications.freedesktop.org/basedir-spec/basedir-spec-latest.html if non-empty, else $HOME/.config." So `~/.config/netpeek/config.json`, the same place `gh` and many others keep theirs.
+
+Who wins, from clig.dev: "Here is the precedence for config parameters, from highest to lowest: Flags · The running shell's environment variables · Project-level configuration (e.g. .env) · User-level configuration · System wide configuration" ([clig.dev](https://clig.dev/#configuration)). netpeek has three of those levels plus built-in defaults. The code applies them **lowest first**, each overwriting the last, and uses one trick for the top level: the value so far becomes the flag's default, so a flag changes it only if you actually type it.
+
+`config.go`:
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+)
+
+// Config holds the settings that can come from a file, the environment or flags.
+type Config struct {
+	Proc string `json:"proc"`
+	JSON bool   `json:"json"`
+}
+
+// loadConfig applies, lowest priority first: defaults, the config file,
+// the environment. Flags come last, in run.
+func loadConfig() (Config, error) {
+	cfg := Config{Proc: "/proc"}
+
+	dir, err := os.UserConfigDir() // $XDG_CONFIG_HOME, else ~/.config
+	if err == nil {
+		path := filepath.Join(dir, "netpeek", "config.json")
+		if err := readConfigFile(path, &cfg); err != nil {
+			return cfg, err
+		}
+	}
+
+	if v := os.Getenv("NETPEEK_PROC"); v != "" {
+		cfg.Proc = v
+	}
+	return cfg, nil
+}
+
+// readConfigFile overlays the fields set in a JSON file onto cfg.
+// A missing file is fine; a broken one is an error.
+func readConfigFile(path string, cfg *Config) error {
+	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields() // a typo is an error, not silently ignored
+	if err := dec.Decode(cfg); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
+}
+```
+
+`DisallowUnknownFields`, per its doc, makes the decoder "return an error when the destination is a struct and the input contains object keys which do not match any non-ignored, exported fields in the destination." Without it, a typo in a config file is silently ignored, and you spend an hour wondering why the setting does nothing. Watch the levels:
+
+```console
+$ cat ~/.config/netpeek/config.json
+{"json": true}
+$ ./netpeek routes
+[
+  {
+    "iface": "eth0",
+…
+$ ./netpeek -json=false routes
+0.0.0.0/0 via 192.168.5.2 dev eth0
+192.168.5.0/24 dev eth0
+$ NETPEEK_PROC=/nope ./netpeek routes
+netpeek: reading routes: open /nope/net/route: no such file or directory
+netpeek: no such file; is this Linux, and is -proc right?
+$ NETPEEK_PROC=/nope ./netpeek -proc /proc -json=false routes
+0.0.0.0/0 via 192.168.5.2 dev eth0
+192.168.5.0/24 dev eth0
+```
+
+The file turned JSON on; a flag turned it off; the environment beat the default `/proc`; a flag beat the environment. (A bool flag is switched off with `-json=false`; `-json false` doesn't work, and `go doc flag` explains why: a shell wildcard expanding to a file called `false` would change the command's meaning.) And three broken config files, each exiting 2:
+
+```console
+$ ./netpeek routes        # {"jsn": true}
+netpeek: config: /home/lima.guest/.config/netpeek/config.json: json: unknown field "jsn"
+$ ./netpeek routes        # {"json": "yes"}
+netpeek: config: /home/lima.guest/.config/netpeek/config.json: json: cannot unmarshal string into Go struct field Config.json of type bool
+$ ./netpeek routes        # {"json": true,
+netpeek: config: /home/lima.guest/.config/netpeek/config.json: unexpected EOF
+```
+
+(Real tools usually use YAML or TOML for config, through a third-party module. JSON keeps today on the standard library; the precedence rules don't change.)
+
+### The whole of main.go
+
+```go
+// netpeek prints this machine's routes and listening TCP sockets, read from /proc.
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"netpeek/procnet"
+)
+
+// Exit codes. Scripts depend on them, so their meaning never changes.
+const (
+	exitOK       = 0
+	exitError    = 1 // the work failed: /proc unreadable, bad data
+	exitUsage    = 2 // the input is wrong: flags, arguments, config file
+	exitNotFound = 3 // listen -port N: nothing listens on N
+)
+
+const usage = `Usage: netpeek [flags] <command> [command flags]
+
+Commands:
+  routes    the IPv4 routing table, like ip route
+  listen    listening IPv4 TCP sockets, like ss -tln4
+
+Exit codes: 0 ok, 1 error, 2 bad usage or config, 3 listen -port found nothing.
+
+Flags:
+`
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// run is the whole program. It takes its arguments and output streams as
+// parameters and returns an exit code, so a test can call it like main.
+func run(args []string, stdout, stderr io.Writer) int {
+	cfg, err := loadConfig()
+	if err != nil {
+		fmt.Fprintln(stderr, "netpeek: config:", err)
+		return exitUsage
+	}
+
+	flags := flag.NewFlagSet("netpeek", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() {
+		fmt.Fprint(stderr, usage)
+		flags.PrintDefaults()
+	}
+	// The current value (from defaults, file, environment) is the flag's
+	// default, so a flag overrides it only when given.
+	flags.StringVar(&cfg.Proc, "proc", cfg.Proc, "read `dir` instead of /proc (env NETPEEK_PROC)")
+	flags.BoolVar(&cfg.JSON, "json", cfg.JSON, "print JSON instead of text")
+	if err := flags.Parse(args); err != nil {
+		return parseExit(err)
+	}
+
+	if flags.NArg() == 0 {
+		flags.Usage()
+		return exitUsage
+	}
+	cmd, rest := flags.Arg(0), flags.Args()[1:]
+	switch cmd {
+	case "routes":
+		return routesCmd(cfg, rest, stdout, stderr)
+	case "listen":
+		return listenCmd(cfg, rest, stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "netpeek: unknown command %q (want routes or listen)\n", cmd)
+		return exitUsage
+	}
+}
+
+func routesCmd(cfg Config, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("netpeek routes", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	if err := flags.Parse(args); err != nil {
+		return parseExit(err)
+	}
+	if flags.NArg() > 0 {
+		fmt.Fprintf(stderr, "netpeek routes: unexpected argument %q\n", flags.Arg(0))
+		return exitUsage
+	}
+
+	routes, err := procnet.Routes(filepath.Join(cfg.Proc, "net/route"))
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if cfg.JSON {
+		return printJSON(stdout, stderr, routes)
+	}
+	for _, r := range routes {
+		fmt.Fprintln(stdout, r)
+	}
+	return exitOK
+}
+
+func listenCmd(cfg Config, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("netpeek listen", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	port := flags.Uint("port", 0, "show only `port`; exit 3 if nothing listens on it")
+	if err := flags.Parse(args); err != nil {
+		return parseExit(err)
+	}
+	if flags.NArg() > 0 {
+		fmt.Fprintf(stderr, "netpeek listen: unexpected argument %q\n", flags.Arg(0))
+		return exitUsage
+	}
+	if *port > 65535 {
+		fmt.Fprintf(stderr, "netpeek listen: -port %d: must be 1-65535\n", *port)
+		return exitUsage
+	}
+
+	socks, err := procnet.Listening(filepath.Join(cfg.Proc, "net/tcp"))
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if *port != 0 {
+		match := []procnet.Socket{} // empty, not nil: JSON [] rather than null
+		for _, s := range socks {
+			if s.Port == uint16(*port) {
+				match = append(match, s)
+			}
+		}
+		socks = match
+	}
+
+	if cfg.JSON {
+		if code := printJSON(stdout, stderr, socks); code != exitOK {
+			return code
+		}
+	} else {
+		for _, s := range socks {
+			fmt.Fprintln(stdout, s)
+		}
+	}
+	if *port != 0 && len(socks) == 0 {
+		fmt.Fprintf(stderr, "netpeek: nothing listening on port %d\n", *port)
+		return exitNotFound
+	}
+	return exitOK
+}
+
+// parseExit turns a flag parsing error into an exit code. The flag package
+// has already printed the error and the usage.
+func parseExit(err error) int {
+	if errors.Is(err, flag.ErrHelp) {
+		return exitOK // -h asked for help: not a failure
+	}
+	return exitUsage
+}
+
+func printJSON(stdout, stderr io.Writer, v any) int {
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return fail(stderr, err)
+	}
+	return exitOK
+}
+
+func fail(stderr io.Writer, err error) int {
+	fmt.Fprintln(stderr, "netpeek:", err)
+	if errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintln(stderr, "netpeek: no such file; is this Linux, and is -proc right?")
+	}
+	return exitError
+}
+```
+
+`procnet` changed in two places: the struct tags on `Route`, and `Listening` now returns `[]Socket`:
+
+```go
+// Socket is a local TCP address and port.
+type Socket struct {
+	Addr netip.Addr `json:"addr"`
+	Port uint16     `json:"port"`
+}
+
+// String prints a Socket as addr:port, like ss does.
+func (s Socket) String() string {
+	return netip.AddrPortFrom(s.Addr, s.Port).String()
+}
+```
+
+Inside `Listening`, `var out []netip.AddrPort` becomes `var out []Socket`, and the append becomes `out = append(out, Socket{Addr: ip, Port: uint16(p)})`. The binary grew from 2.6 to 4.1 MB with `encoding/json` and `flag` inside; still one file.
+
+<Think id="pf-s18-think-default" prompt="netpeek passes cfg.Proc as the default value of the -proc flag. Why does that give 'flag beats environment beats file', and what would go wrong if the default were simply &quot;/proc&quot;?" revealLabel="Check">
+By the time flags are parsed, `cfg.Proc` already holds the winner among default, file and environment. Making that the flag's default means: no `-proc` typed, the value stays; `-proc` typed, it overwrites. With a plain `"/proc"` default, parsing would reset `cfg.Proc` to `/proc` every time, quietly throwing away what the file and `NETPEEK_PROC` said. (It also makes `-h` show the value actually in effect.)
+</Think>
+
+## 📖 Primary source
+
+[Command Line Interface Guidelines](https://clig.dev/) (clig.dev): read *The Basics*, *Help*, *Output*, *Errors*, *Arguments and flags*, *Configuration* and *Environment variables* (about 45 minutes). Two of its authors co-created Docker Compose; you'll recognise its advice in every good tool from now on, and its absence in the bad ones.
+
+## Hands-on
+
+<Steps>
+
+1. Start from S17: `cp -r ~/s17/netpeek ~/s18/netpeek && cd ~/s18/netpeek`. Change `procnet` (tags and `Socket`), add `config.go`, replace `main.go`. `gofmt -l .` and `go vet ./...` print nothing; `go build -o netpeek .`.
+
+2. Run every command in bricks 1 and 2 with `; echo "[exit $?]"` after it. Then write `pg.sh` and run it with Postgres's port, then with `22` in its place.
+
+3. JSON: `./netpeek -json listen | jq`. Write the `jq` that prints only the ports bound to loopback (hint: `select(.addr | startswith("127."))`; I get `53`, `53`, `37365`). Then reproduce the `null` trap by changing that one line back to `var match []procnet.Socket`, and fix it again.
+
+4. Config: create `~/.config/netpeek/config.json`, run the precedence sequence from brick 4, break the file three ways, and delete it when you're done (`rm -r ~/.config/netpeek`).
+
+5. Add `-q` to `listen`: print nothing, answer with the exit code only, like `grep -q`. Which stream does the "nothing listening" message go to now, or should it go at all? Decide, and say why in a comment.
+
+6. Add `-dev NAME` to `routes`, showing only routes out of that interface.
+
+7. Stretch: support `NETPEEK_JSON=1` in the environment. Parse it with `strconv.ParseBool`; a value like `NETPEEK_JSON=maybe` must exit 2 with a message that names the variable.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="netpeek listen -json fails with 'flag provided but not defined: -json'. Why?"
+  options={[
+    'Boolean flags must be written -json=true',
+    '-json is global, so it must come before listen',
+    'JSON output is only implemented for routes',
+  ]}
+  answer={1}
+>
+Global flags are parsed until the first non-flag word, the command; everything after goes to `listen`'s own FlagSet, which has no `-json`.
+</Quiz>
+
+<Quiz
+  question="config.json says {&quot;json&quot;: true}, NETPEEK_PROC=/nope is set, and you run: netpeek -proc /proc routes. What happens?"
+  options={[
+    'JSON from /proc: the flag beat the environment',
+    'Text from /proc: flags reset all other settings',
+    'An error: the environment beats a flag',
+  ]}
+  answer={0}
+>
+Each level overrides only what it sets. The flag set `proc`; nothing overrode the file's `json: true`.
+</Quiz>
+
+<Quiz
+  question="A Go function returns a nil []Item when there are no items, and the program prints it with encoding/json. What does a jq user get?"
+  options={[
+    'An empty array: []',
+    'Nothing at all: the output is empty',
+    'The JSON value null',
+  ]}
+  answer={2}
+>
+"a nil slice encodes as the null JSON value." Start from `[]Item{}` when the result is a list, even an empty one.
+</Quiz>
+
+<Quiz
+  question="Why does netpeek use exit 3, not 1, when nothing listens on the port?"
+  options={[
+    'Exit 1 is reserved by the Linux kernel',
+    'Exit 3 is a POSIX standard for missing data',
+    'So scripts can tell no from netpeek failing',
+  ]}
+  answer={2}
+>
+"Port closed" is an answer; "couldn't read /proc" is a failure. A script must be able to act differently on each, as `pg.sh` does. The number itself is netpeek's choice, documented in its help.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s18-teachback" prompt="A teammate's internal tool prints a nice table and always exits 0. In 4–5 sentences, convince them to change it: exit codes, stdout vs stderr, a JSON mode, and config precedence." revealLabel="Compare with a model answer">
+*Model answer:* Your tool will be called by scripts and CI far more than by people, and those can't read a table. Exit with 0 only on success, and give each important failure its own documented non-zero code, so a script can branch on "not found" vs "broken" without parsing text. Keep data on stdout and every message on stderr, so piping the data never mixes in a warning, and hiding the data never hides an error. Add `--json`, with stable key names, so others can use `jq` instead of scraping columns that you'll change one day. And read settings from flags, then environment, then a config file, in that order of priority, so CI can override anything without editing files.
+</Think>
+
+**Next:** S19, HTTP clients and servers: timeouts, contexts and graceful shutdown. You'll write a tiny service and a client, make the client hang forever on purpose, and then make sure nothing you ship ever can.
