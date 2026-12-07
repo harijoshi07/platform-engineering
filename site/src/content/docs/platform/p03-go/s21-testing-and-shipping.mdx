@@ -1,0 +1,528 @@
+---
+title: 'S21 · Testing and shipping'
+description: Table-driven tests for netpeek, from one function to the whole CLI through run() with buffers instead of a terminal. Then a binary fit to ship (static, stamped with its version, built for two architectures, with checksums) and a GitHub Actions workflow that tests every push and publishes a release when you push a tag.
+sidebar:
+  label: 'S21 · Testing and shipping'
+  order: 21
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2½ h">
+**a table of tests** → **testing files and the whole program** → **a binary fit to ship** → **a release from CI**. Win: `git tag v0.1.0 && git push origin v0.1.0` gets you a GitHub release with static amd64 and arm64 binaries and their checksums, built only after every test passed on that exact commit.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s21-recall-run" prompt="S18: netpeek's main is one line. What does run take as parameters and return, and why was it written that way?" revealLabel="Check">
+`run(args []string, stdout, stderr io.Writer) int`: the arguments, two writers and an exit code back. Nothing in it touches `os.Args`, `os.Stdout` or `os.Exit`, so a test can call it with its own arguments and two `bytes.Buffer`s, then check the code and both outputs. Today you write that test. ([S18](../s18-a-real-cli/))
+</Think>
+
+<Think id="pf-s21-recall-hex" prompt="S17: /proc/net/route shows the gateway 192.168.5.2 as 0205A8C0. Why backwards?" revealLabel="Check">
+The kernel prints the 32-bit address as one hex number in the machine's own byte order, and Arm and x86 are little-endian: least significant byte first. `C0 A8 05 02` is 192.168.5.2; stored little-endian and printed as a number it reads `0205A8C0`. Today a test pins that down so nobody can "fix" it. ([S17](../s17-go-for-a-kotlin-developer/))
+</Think>
+
+## The problem
+
+You've checked netpeek by running it and looking. That stops working the day someone else changes it, or you change it in six months: you won't re-run twenty commands by hand. And "it works on my machine" isn't a release: the person on an x86 server needs a binary built for it, they need to know which version they have, and they should be able to check it's the file you built. Go has testing in the toolchain (no JUnit, no plugin) and cross-compiling in one environment variable. Today you make netpeek's behaviour checked on every push, and its releases built by a machine instead of by hand.
+
+## Brick 1 · A table of tests
+
+A test is a function named `TestXxx(t *testing.T)` in a file ending `_test.go`, next to the code; `go test` finds and runs them. (`go doc testing`: "It is intended to be used in concert with the "go test" command, which automates execution of any function of the form func TestXxx(*testing.T)".) Test files in the same package can reach unexported names, so `procnet_test.go` can test `hexIPv4` directly.
+
+Go's habit is the **table-driven test**: one slice of cases, one loop. Adding a case is one line, and every case gets a name:
+
+```go
+func TestHexIPv4(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"gateway", "0205A8C0", "192.168.5.2", false},
+		{"loopback", "0100007F", "127.0.0.1", false},
+		{"any", "00000000", "0.0.0.0", false},
+		{"not hex", "0005A8ZZ", "", true},
+		{"too long", "1000000000", "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := hexIPv4(tt.in)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("hexIPv4(%q) = %v, want an error", tt.in, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("hexIPv4(%q): unexpected error: %v", tt.in, err)
+			}
+			if got.String() != tt.want {
+				t.Errorf("hexIPv4(%q) = %s, want %s", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+```
+
+`t.Run` makes each case a **subtest**. `t.Errorf` records a failure and carries on; `t.Fatalf` records it and stops this test. There's no assertion library: an `if` and a message saying *got* and *want*, the Go convention.
+
+```console
+$ go test -v ./procnet
+=== RUN   TestHexIPv4
+=== RUN   TestHexIPv4/gateway
+=== RUN   TestHexIPv4/loopback
+=== RUN   TestHexIPv4/any
+=== RUN   TestHexIPv4/not_hex
+=== RUN   TestHexIPv4/too_long
+--- PASS: TestHexIPv4 (0.00s)
+    --- PASS: TestHexIPv4/gateway (0.00s)
+…
+PASS
+ok  	netpeek/procnet	0.001s
+```
+
+**A test you haven't seen fail proves nothing.** So break the code: change `binary.LittleEndian` to `binary.BigEndian` in `hexIPv4`:
+
+```console
+$ go test ./procnet
+--- FAIL: TestHexIPv4 (0.00s)
+    --- FAIL: TestHexIPv4/gateway (0.00s)
+        procnet_test.go:40: hexIPv4("0205A8C0") = 2.5.168.192, want 192.168.5.2
+    --- FAIL: TestHexIPv4/loopback (0.00s)
+        procnet_test.go:40: hexIPv4("0100007F") = 1.0.0.127, want 127.0.0.1
+--- FAIL: TestRoutes (0.00s)
+    procnet_test.go:61: route 0 = "0.0.0.0/0 via 1.0.0.10 dev eth0", want "0.0.0.0/0 via 10.0.0.1 dev eth0"
+…
+FAIL	netpeek/procnet	0.002s
+```
+
+The message alone tells you what's wrong: every address reversed. And look at what *didn't* fail: `any`. `00000000` reads the same in either byte order, so that case can never catch this bug. Pick cases that can tell right from wrong, not just cases that are easy to write.
+
+## Brick 2 · Testing files, and the whole program
+
+`Routes` reads a file, so the test needs one. Two tools. **`testdata/`**: `go help test` says "The go tool will ignore a directory named "testdata", making it available to hold ancillary data needed by the tests." netpeek's holds a small fake `/proc`, written by hand so every value is known:
+
+```console
+$ cat procnet/testdata/proc/net/route
+Iface	Destination	Gateway 	Flags	RefCnt	Use	Metric	Mask		MTU	Window	IRTT
+eth0	00000000	0100000A	0003	0	0	100	00000000	0	0	0
+eth0	0000000A	00000000	0001	0	0	100	00FFFFFF	0	0	0
+docker0	000011AC	00000000	0001	0	0	0	0000FFFF	0	0	0
+$ cat procnet/testdata/proc/net/tcp
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1538 00000000:0000 0A 00000000:00000000 00:00000000 00000000    26        0 1001 1 …
+   1: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1002 1 …
+   2: 0F00000A:0016 0100000A:D431 01 00000000:00000000 02:00000000 00000000     0        0 1003 4 …
+```
+
+(A Postgres-like listener on 127.0.0.1:5432, SSH on 22, and one `ESTABLISHED` connection, state `01`, which `Listening` must skip.) And **`t.TempDir()`** for files a test makes up on the spot: it "returns a temporary directory for the test to use. The directory is automatically removed when the test and all its subtests complete."
+
+`procnet/procnet_test.go`, the rest of it:
+
+```go
+func TestRoutes(t *testing.T) {
+	got, err := Routes(filepath.Join("testdata", "proc", "net", "route"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"0.0.0.0/0 via 10.0.0.1 dev eth0",
+		"10.0.0.0/24 dev eth0",
+		"172.17.0.0/16 dev docker0",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d routes, want %d: %v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i].String() != want[i] {
+			t.Errorf("route %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestRoutesErrors(t *testing.T) {
+	_, err := Routes(filepath.Join("testdata", "no-such-file"))
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing file: got %v, want an error wrapping fs.ErrNotExist", err)
+	}
+
+	bad := filepath.Join(t.TempDir(), "route") // deleted when the test ends
+	data := "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n" +
+		"eth0\t0005A8ZZ\t00000000\t0001\t0\t0\t0\t00FFFFFF\n"
+	if err := os.WriteFile(bad, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Routes(bad)
+	if err == nil || !strings.Contains(err.Error(), "line 2: destination") {
+		t.Errorf("bad address: got %v, want an error naming line 2 and the destination", err)
+	}
+}
+
+func TestListening(t *testing.T) {
+	got, err := Listening(filepath.Join("testdata", "proc", "net", "tcp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Socket{ // the ESTABLISHED line (state 01) must be skipped
+		{Addr: netip.MustParseAddr("127.0.0.1"), Port: 5432},
+		{Addr: netip.MustParseAddr("0.0.0.0"), Port: 22},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+```
+
+**The whole program.** S18 made `run` testable; here's the payoff, `main_test.go`. Each case is the command line a user would type, the exit code a script would see, and what must appear on each stream:
+
+```go
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+var proc = filepath.Join("procnet", "testdata", "proc")
+
+// isolate stops a test from reading the real config file or environment.
+func isolate(t *testing.T) string {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir) // restored when the test ends
+	t.Setenv("NETPEEK_PROC", "")
+	return dir
+}
+
+func TestRun(t *testing.T) {
+	isolate(t)
+	tests := []struct {
+		name       string
+		args       []string
+		wantCode   int
+		wantStdout string // must appear in stdout ("" = anything)
+		wantStderr string // must appear in stderr ("" = anything)
+	}{
+		{"routes", []string{"-proc", proc, "routes"}, exitOK, "0.0.0.0/0 via 10.0.0.1 dev eth0\n", ""},
+		{"listen", []string{"-proc", proc, "listen"}, exitOK, "127.0.0.1:5432\n0.0.0.0:22\n", ""},
+		{"port found", []string{"-proc", proc, "listen", "-port", "22"}, exitOK, "0.0.0.0:22\n", ""},
+		{"port not found", []string{"-proc", proc, "listen", "-port", "8080"}, exitNotFound, "", "nothing listening on port 8080"},
+		{"json", []string{"-proc", proc, "-json", "listen", "-port", "5432"}, exitOK, `"port": 5432`, ""},
+		{"empty json is []", []string{"-proc", proc, "-json", "listen", "-port", "8080"}, exitNotFound, "[]\n", ""},
+		{"no command", nil, exitUsage, "", "Usage: netpeek"},
+		{"unknown command", []string{"bogus"}, exitUsage, "", `unknown command "bogus"`},
+		{"bad flag", []string{"listen", "-prot", "22"}, exitUsage, "", "flag provided but not defined: -prot"},
+		{"help", []string{"-h"}, exitOK, "", "Usage: netpeek"},
+		{"version", []string{"-version"}, exitOK, "netpeek dev\n", ""},
+		{"missing proc", []string{"-proc", "/nope", "routes"}, exitError, "", "no such file"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run(tt.args, &stdout, &stderr)
+			if code != tt.wantCode {
+				t.Errorf("exit code = %d, want %d (stderr: %q)", code, tt.wantCode, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), tt.wantStdout) {
+				t.Errorf("stdout = %q, want it to contain %q", stdout.String(), tt.wantStdout)
+			}
+			if !strings.Contains(stderr.String(), tt.wantStderr) {
+				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tt.wantStderr)
+			}
+		})
+	}
+}
+
+func TestConfigPrecedence(t *testing.T) {
+	dir := isolate(t)
+	cfg := filepath.Join(dir, "netpeek", "config.json")
+	if err := os.MkdirAll(filepath.Dir(cfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg, []byte(`{"json": true, "proc": "/nope"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NETPEEK_PROC", proc) // the environment beats the file's /nope
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"routes"}, &stdout, &stderr); code != exitOK {
+		t.Fatalf("exit code = %d, stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"iface": "eth0"`) {
+		t.Errorf("want JSON from the config file, got %q", stdout.String())
+	}
+
+	stdout.Reset()
+	run([]string{"-json=false", "routes"}, &stdout, &stderr) // a flag beats the file
+	if !strings.HasPrefix(stdout.String(), "0.0.0.0/0 via") {
+		t.Errorf("want text after -json=false, got %q", stdout.String())
+	}
+}
+```
+
+`isolate` matters. Without it, a test run on your machine would read *your* `~/.config/netpeek/config.json`, and pass or fail depending on what's in it. `t.Setenv` "calls os.Setenv(key, value) and uses Cleanup to restore the environment variable to its original value after the test." Tests must not depend on the machine they run on, because in brick 4 they'll run on GitHub's.
+
+Break S18's empty-slice fix (`var match []procnet.Socket` again) and this test catches it:
+
+```console
+    --- FAIL: TestRun/empty_json_is_[] (0.00s)
+        main_test.go:51: stdout = "null\n", want it to contain "[]\n"
+```
+
+Three flags you'll use every day:
+
+```console
+$ go test ./...
+ok  	netpeek	(cached)
+ok  	netpeek/procnet	(cached)
+$ go test -count=1 -race -cover ./...
+ok  	netpeek	1.016s	coverage: 84.5% of statements
+ok  	netpeek/procnet	1.019s	coverage: 84.3% of statements
+$ go test -run 'TestRun/port' -v .
+=== RUN   TestRun
+=== RUN   TestRun/port_found
+=== RUN   TestRun/port_not_found
+--- PASS: TestRun (0.00s)
+…
+```
+
+`(cached)`: nothing changed, so Go reused the last result; `go help test` calls `-count=1` "The idiomatic way to disable test caching explicitly". `-race` is S20's detector, on every test. `-cover` is the share of statements the tests ran; `go test -coverprofile=cover.out ./... && go tool cover -func=cover.out` lists it per function (`main` is 0%: it's one line that calls `run`). Coverage shows what's *untested*; a high number doesn't prove the tests check anything, as the `any` case showed. `-run` takes a pattern, so you can run one case while you fix it.
+
+## Brick 3 · A binary fit to ship
+
+S17 said a Go binary is one static file. True for netpeek, not for everything. Here's S20's `probe`, which imports `net/http`:
+
+```console
+$ file probe
+probe: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-linux-aarch64.s…
+$ ldd probe
+	linux-vdso.so.1 (0x0000ffff897df000)
+	libresolv.so.2 => /lib64/libresolv.so.2 (0x0000ffff89760000)
+	libc.so.6 => /lib64/libc.so.6 (0x0000ffff89590000)
+	/lib/ld-linux-aarch64.so.1 (0x0000ffff89790000)
+$ CGO_ENABLED=0 go build -o probe-static . && ldd probe-static
+	not a dynamic executable
+```
+
+It links against the C library. When a C compiler is installed (Fedora has gcc), Go's `net` package includes a second DNS resolver that calls C. `go doc net`, under *Name Resolution*: "It can use a pure Go resolver that sends DNS requests directly to the servers listed in /etc/resolv.conf, or it can use a cgo-based resolver that calls C library routines such as getaddrinfo and getnameinfo." That's S11's nsswitch path. A binary linked against this Fedora's glibc may not start on an older distribution or in a minimal container image. `CGO_ENABLED=0` turns C off, and the binary is static again, using Go's own resolver (which reads `/etc/hosts` and `/etc/resolv.conf` itself). For tools you ship, that's the usual choice.
+
+The release build adds three things:
+
+```console
+$ CGO_ENABLED=0 go build -trimpath -ldflags "-s -X main.version=v0.1.0" -o netpeek .
+$ ./netpeek -version
+netpeek v0.1.0
+```
+
+- **`-X main.version=v0.1.0`** sets a string variable at link time. `go doc cmd/link`: "Set the value of the string variable in importpath named name to value." netpeek has `var version = "dev"` and a `-version` flag; a build without `-X` says `dev`, so nobody mistakes a laptop build for a release.
+- **`-s`**: "Omit the symbol table and debug information." The binary went from 4,126,540 to 2,687,136 bytes. The doc adds that it "Implies the -w flag"; you'll often see `-s -w` written out of habit.
+- **`-trimpath`** removes your machine's directory paths from the binary, so it doesn't carry `/home/<you>/…` and two people building the same commit get the same file.
+
+What's inside is readable with `go version -m`:
+
+```console
+$ go version -m netpeek
+netpeek: go1.27.4-X:nodwarf5
+	path	netpeek
+	mod	netpeek	(devel)
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	CGO_ENABLED=0
+	build	GOARCH=arm64
+	…
+```
+
+Built inside a git repository, it also records the commit: `build vcs.revision=…`, `vcs.modified=false` (`go help build`, `-buildvcs`). Given a binary from a server, you can tell exactly which commit and settings made it. Finally, both architectures and a checksum file, as CI will do:
+
+```console
+$ for arch in amd64 arm64; do CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -X main.version=v0.1.0" -o dist/netpeek-linux-$arch .; done
+$ cd dist && sha256sum netpeek-* > SHA256SUMS && sha256sum -c SHA256SUMS
+netpeek-linux-amd64: OK
+netpeek-linux-arm64: OK
+```
+
+Whoever downloads a release runs `sha256sum -c` to check the file is the one CI built. (Checking *who* built it, with signatures, comes in the security phase.)
+
+## Brick 4 · A release from CI
+
+GitHub Actions runs a **workflow** (a YAML file in `.github/workflows/`) on GitHub's machines when something happens in the repository. netpeek's has two **jobs**: `test` on every push and pull request, and `release` only for tags starting with `v`, and only after `test` passed.
+
+`.github/workflows/ci.yml`:
+
+```yaml
+# Test every push and pull request. On a v* tag, also build and publish a release.
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read # every job may read the code, and nothing else, unless it says so
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test # no release unless the tests passed on this exact commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # needed to create the release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: build
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir dist
+          for arch in amd64 arm64; do
+            GOOS=linux GOARCH=$arch go build -trimpath \
+              -ldflags "-s -X main.version=$GITHUB_REF_NAME" \
+              -o "dist/netpeek-linux-$arch" .
+          done
+          cd dist && sha256sum netpeek-* > SHA256SUMS
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes
+```
+
+Read it top to bottom:
+
+- **`on`**: pushes to `main`, any tag `v*`, any pull request.
+- **`permissions`**: every job gets a short-lived `GITHUB_TOKEN`, and this sets what it may do. Reading the code is the default here; only `release` may write, because creating a release needs it. From GitHub's docs: "As a good security practice, you should grant the GITHUB_TOKEN the least required access." ([Use GITHUB_TOKEN](https://docs.github.com/en/actions/tutorials/authenticate-with-github_token)). It also "expires when the job finishes", so there's no secret for you to create or leak.
+- **`actions/checkout@v7`, `actions/setup-go@v7`**: published steps that fetch the code and install the Go version named in `go.mod`, so CI and your machine use the same one.
+- **`test`**: the same checks you run locally (gofmt, vet, `go test -race`). If any fails, the run is red and `release` never starts.
+- **`if:` and `needs:`**: `release` runs for `refs/tags/v…` only, after `test`. Brick 3's build, then `gh release create` with the tag's name and every file in `dist/`. `$GITHUB_REF_NAME` is the tag, `v0.1.0`, which ends up in `-version`.
+
+A typo in a workflow is only found when it runs, on GitHub, after a push. [actionlint](https://github.com/rhysd/actionlint) checks it first:
+
+```console
+$ go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+$ actionlint .github/workflows/ci.yml; echo "[exit $?]"
+[exit 0]
+$ actionlint .github/workflows/ci.yml     # with needs: tests by mistake
+.github/workflows/ci.yml:26:3: job "release" needs job "tests" which does not exist in this workflow [job-needs]
+```
+
+Shipping is then two commands, and everything else happens on GitHub:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+<Aside type="note" title="What I ran, and what you'll run first">
+Everything on this page ran in the practice machine: the tests, the failures, the builds, the checksums, actionlint, and the workflow's build step with `GITHUB_REF_NAME=v0.1.0`. The workflow itself hasn't run on GitHub, because that needs your account. Your first tag push is the real test; if a step fails, paste the log into the chat.
+</Aside>
+
+<Think id="pf-s21-think-tag" prompt="Someone pushes the tag v0.2.0 on a commit where one test fails. What happens, step by step, and why is that the right outcome?" revealLabel="Check">
+The push starts the workflow for that tag. `test` runs and fails on `go test`, so the run is red. `release` has `needs: test`, so it's skipped: no binaries, no release. The tag exists but has no release, which is visible and easy to fix (fix, then tag `v0.2.1`). The alternative, a release built by hand from someone's laptop, is how broken or unreproducible binaries reach users.
+</Think>
+
+## 📖 Primary source
+
+The [`testing` package overview](https://pkg.go.dev/testing) (Tests, Subtests, and the `T` methods: `Run`, `Errorf`, `Fatalf`, `TempDir`, `Setenv`, `Cleanup`; about 20 minutes), then the Go wiki's [TableDrivenTests](https://go.dev/wiki/TableDrivenTests). For the workflow: GitHub's [Use GITHUB_TOKEN](https://docs.github.com/en/actions/tutorials/authenticate-with-github_token), the section on modifying permissions.
+
+## Hands-on
+
+<Steps>
+
+1. `cp -r ~/s18/netpeek ~/s21/netpeek && cd ~/s21/netpeek`. Add the `version` variable and `-version` flag to `main.go`, the two `testdata` files, `procnet/procnet_test.go` and `main_test.go`. `go test ./...` passes.
+
+2. Break it twice, as in bricks 1 and 2 (byte order; the nil slice), read the failures, and undo. Then add one test case of your own to each table, including one that would catch a bug the current cases miss.
+
+3. `go test -count=1 -race -cover ./...`, then the per-function coverage report. Pick the least-covered function and write a test for one of its untested paths (a malformed line, a bad port).
+
+4. Build `probe` with and without `CGO_ENABLED=0` and compare `ldd`. Then the netpeek release build with `-version`, `go version -m`, both architectures and `SHA256SUMS`.
+
+5. Make netpeek a git repository: `git init`, a `.gitignore` with `/netpeek`, `/dist/` and `cover.out`, the workflow file, `actionlint`, and a first commit. Build again and find `vcs.revision` in `go version -m`.
+
+6. On GitHub: `gh repo create netpeek --private --source . --push` (your account, your choice of name). Watch the `test` job in the Actions tab or with `gh run watch`. Then `git tag v0.1.0 && git push origin v0.1.0`, wait for `release`, and download and verify it on the practice machine: `gh release download v0.1.0 -D /tmp/rel && cd /tmp/rel && sha256sum -c SHA256SUMS && chmod +x netpeek-linux-arm64 && ./netpeek-linux-arm64 -version`.
+
+7. Stretch: add tests for S20's `probe` with `net/http/httptest`: `httptest.NewServer` starts a real server on a random local port for the test's lifetime. Test a 200, a 404, and a handler slower than the timeout.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A table test for hexIPv4 has only the case 00000000 → 0.0.0.0. The code is changed to big-endian. What happens?"
+  options={[
+    'It fails: the byte order changed',
+    'It passes: that value reads the same either way',
+    'It does not compile: the types changed',
+  ]}
+  answer={1}
+>
+A test only catches the bugs its cases can tell apart. Break the code on purpose to see that a test can fail.
+</Quiz>
+
+<Quiz
+  question="TestRun passes on your laptop and fails in CI with a different exit code. What is the most likely cause, given netpeek's design?"
+  options={[
+    'The tests read something from the machine',
+    'GitHub runners do not support exit codes',
+    'go test runs tests in random order in CI',
+  ]}
+  answer={0}
+>
+A config file, an environment variable, the real `/proc`: anything outside `testdata` and `t.TempDir` differs between machines. That's what `isolate` and `-proc testdata/…` prevent.
+</Quiz>
+
+<Quiz
+  question="Why build release binaries with CGO_ENABLED=0?"
+  options={[
+    'It makes the binary run faster',
+    'It is needed to cross-compile to arm64',
+    'No libc link: it runs on any Linux of that arch',
+  ]}
+  answer={2}
+>
+With cgo, a program using `net` links the C library of the build machine and may not start on an older distribution or a minimal container image. Without it, it's one self-contained file.
+</Quiz>
+
+<Quiz
+  question="In the workflow, why does only the release job have contents: write?"
+  options={[
+    'Least privilege: only it needs to create a release',
+    'Tests are not allowed to read the repository',
+    'GitHub requires each job to declare permissions',
+  ]}
+  answer={0}
+>
+The token's power is limited to what each job needs. If a test or a third-party action misbehaves, a read-only token can't change your repository.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s21-teachback" prompt="Explain to a teammate in 4–5 sentences how a netpeek release goes from git tag to a file on a server, and what each step guarantees." revealLabel="Compare with a model answer">
+*Model answer:* Pushing a tag like `v0.1.0` starts the workflow on GitHub's machines, where the `test` job checks formatting, runs `go vet`, and runs every test with the race detector, all against that exact commit. Only if it passes does the `release` job build static binaries for amd64 and arm64 with `-trimpath` and the tag stamped in with `-X`, write their SHA-256 sums, and publish them as a GitHub release, using a token that can write to the repo only during that job. On the server you download the binary and `SHA256SUMS`, run `sha256sum -c` to confirm it's the file CI built, and `-version` or `go version -m` tells you which tag and commit it is. No one's laptop is involved, so every release is tested, reproducible and traceable.
+</Think>
+
+**Next:** S22, review #3 and the phase 3 gate: you build `pe-check` yourself, a CLI that checks DNS, TLS certificate expiry and HTTP health for a list of URLs, concurrently, with tests and a release. Plus the Go sheet.
