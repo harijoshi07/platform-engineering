@@ -1,0 +1,473 @@
+---
+title: 'S17 · Go for a Kotlin developer'
+description: Go from what you already know in Kotlin. The toolchain and a single static binary, structs and zero values instead of constructors and nulls, errors as values instead of exceptions, and packages and modules, ending with netpeek, a small tool that reads the routing table and listening sockets straight from /proc.
+sidebar:
+  label: 'S17 · Go for Kotlin devs'
+  order: 17
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**the toolchain** → **types without constructors or nulls** → **errors as values** → **packages and modules**. Win: you write, build and ship (as one file) a Go program that prints this machine's routes and listening ports by reading the kernel's own tables, and its errors say exactly what went wrong and where.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s17-recall-proc" prompt="S02: what is /proc, and where would you look in it for a process's open files? Is anything under /proc stored on disk?" revealLabel="Check">
+A view of the kernel's data, made up on the fly when you read it; nothing is on disk. A process's open files are links in `/proc/PID/fd`. Today you'll read two more of its files, `/proc/net/route` and `/proc/net/tcp`, which is what `ip route` and `ss` show you in nicer form. ([S02](../../p01-linux/s02-processes-from-the-inside/))
+</Think>
+
+<Think id="pf-s17-recall-exit" prompt="S05: a script calls a tool that fails. What should the tool do so the script notices, and where should its message go?" revealLabel="Check">
+Exit with a non-zero code (so `set -e` and `if` see it), and print the message on **stderr**, so it doesn't mix with output that another program might be reading. Your Go program today does both. ([S05](../../p01-linux/s05-bash-for-operators/))
+</Think>
+
+## The problem
+
+Bash is fine until a script needs real data structures, parsing, concurrency, or has to run on a machine where you can't install anything. Kotlin can do all that, but it needs a JVM on every machine and starts slowly, which is wrong for a tool you run a hundred times a day. The platform world settled on **Go**: Kubernetes, Docker's engine, containerd, Prometheus, OpenTofu, Caddy, etcd and Argo CD are all written in it. To read their code, debug them, or write the small tools a platform team lives on, you need it. You already know a typed language; today maps Go onto Kotlin, and drops what doesn't carry over.
+
+## Brick 1 · The toolchain
+
+```console
+$ sudo dnf install -y golang
+$ go version
+go version go1.27.4-X:nodwarf5 linux/arm64
+```
+
+One command, `go`, does everything Gradle does for Kotlin and more: `go mod init` starts a project, `go run` compiles and runs, `go build` makes a binary, `go vet` finds suspicious code, `gofmt` formats it, `go test` (S21) tests it, `go doc` shows documentation offline. A project is a **module**, described by `go.mod`:
+
+```console
+$ mkdir -p ~/s17/netpeek && cd ~/s17/netpeek
+$ go mod init netpeek
+go: creating new go.mod: module netpeek
+$ cat go.mod
+module netpeek
+
+go 1.27.4
+```
+
+That's the whole build file. (`go mod tidy` adds third-party modules when you import them; today's program uses only the standard library.) Build it, once it's written in brick 4, and look at what you get:
+
+```console
+$ go build -o netpeek .
+$ ls -l netpeek
+-rwxr-xr-x. 1 lima lima 2654455 Dec  7 19:25 netpeek
+$ file netpeek
+netpeek: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, Go BuildID=…, with debug_info, not stripped
+```
+
+**One 2.6 MB file, statically linked**: no runtime, no libraries to install on the target. Copy it to any arm64 Linux machine and it runs. Need it for x86 (S06's AL2023 on a `t3`, say)? Set two variables; no cross-compiler to install:
+
+```console
+$ GOOS=linux GOARCH=amd64 go build -o netpeek-amd64 .
+$ file netpeek-amd64
+netpeek-amd64: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, Go BuildID=…, with debug_info, not stripped
+```
+
+Style isn't a discussion in Go. Effective Go: "With Go we take an unusual approach and let the machine take care of most formatting issues. The gofmt program … reads a Go program and emits the source in a standard style" ([Effective Go](https://go.dev/doc/effective_go)). `gofmt -l .` lists files that aren't formatted; empty means fine. Run it and `go vet ./...` before every commit, like `shellcheck`.
+
+## Brick 2 · Types without constructors or nulls
+
+Save as `~/s17/play/main.go` (after `go mod init play` in that folder):
+
+```go
+package main
+
+import "fmt"
+
+// Server is like a Kotlin data class, minus the generated methods.
+type Server struct {
+	Name  string
+	Port  int
+	Tags  []string
+	Admin *string // a pointer: may be nil, like String? in Kotlin
+}
+
+// Addr is a method: a function with a receiver.
+func (s Server) Addr() string {
+	return fmt.Sprintf("%s:%d", s.Name, s.Port)
+}
+
+func main() {
+	var s Server // no constructor needed: every field starts at its zero value
+	fmt.Printf("%+v\n", s)
+	fmt.Println(s.Tags == nil, len(s.Tags), s.Admin == nil)
+
+	s = Server{Name: "api", Port: 8080}
+	s.Tags = append(s.Tags, "web") // appending to a nil slice just works
+	fmt.Println(s.Addr(), s.Tags)
+
+	ports := map[string]int{"http": 80, "https": 443}
+	p, ok := ports["ssh"] // missing key: zero value, and ok says so
+	fmt.Println(p, ok)
+
+	n := 3 // := declares and infers the type, like val n = 3
+	n = n + 1
+	fmt.Println(n)
+}
+```
+
+```console
+$ go run .
+{Name: Port:0 Tags:[] Admin:<nil>}
+true 0 true
+api:8080 [web]
+0 false
+4
+```
+
+The idea that replaces constructors and most nulls: **every type has a zero value**, and a variable you don't set holds it. `""` for strings, `0` for numbers, `false`, and `nil` for pointers, slices and maps. Effective Go makes it a design rule: "it's helpful to arrange when designing your data structures that the zero value of each type can be used without further initialization". An empty `Server` is valid; a `nil` slice has length 0 and you can append to it.
+
+| Kotlin | Go | Note |
+|---|---|---|
+| `data class Server(val name: String)` | `type Server struct { Name string }` | no generated `equals`/`copy`; `==` compares fields |
+| `val n = 3` / `var n = 3` | `n := 3` | Go has no `val`; constants are `const` |
+| `String?`, `?.`, `!!` | `*string`, check `!= nil` | nothing stops you dereferencing `nil`: a crash, like `!!` |
+| `List<String>` | `[]string` (a slice) | `s = append(s, x)`: always keep the result |
+| `map["k"]` returns `null` | `v, ok := m["k"]` | zero value plus a flag |
+| `fun Server.addr()` | `func (s Server) Addr()` | methods live next to the type, any file in the package |
+| `class X : Interface` | nothing | interfaces are satisfied implicitly (brick 4) |
+| `try`/`catch` | `if err != nil` | brick 3 |
+
+Why "always keep the result" of `append`? `go doc builtin.append`: if the slice is full, "a new underlying array will be allocated. Append returns the updated slice. It is therefore necessary to store the result of append".
+
+## Brick 3 · Errors as values
+
+Go has no exceptions for ordinary failures. A function that can fail returns an `error` as its last value, and the caller checks it right there. Effective Go: "Library routines must often return some sort of error indication to the caller. As mentioned earlier, Go's multivalue return makes it easy to return a detailed error description alongside the normal return value."
+
+```go
+data, err := os.ReadFile(path)
+if err != nil {
+	return nil, fmt.Errorf("reading routes: %w", err)
+}
+```
+
+Three habits in those lines. **Check at once**: nothing runs on with a half-valid result. **Add context**, so the final message reads like a path through the program. **Wrap with `%w`**, which keeps the original error inside the new one: per `go doc fmt.Errorf`, "If the format specifier includes a %w verb with an error operand, the returned error will implement an Unwrap method returning the operand." Then `errors.Is` can look inside: it "reports whether any error in err's tree matches target".
+
+Here is netpeek (brick 4) failing two different ways. Pointed at a folder that doesn't exist:
+
+```console
+$ PROC_ROOT=/nope ./netpeek; echo "exit $?"
+netpeek: reading routes: open /nope/net/route: no such file or directory
+netpeek: no such file; is this Linux, and is PROC_ROOT right?
+exit 1
+```
+
+The first line is three layers: `os.ReadFile`'s own error (`open …: no such file or directory`), wrapped by `Routes` ("reading routes"), printed by `main` with the program's name. The second line exists because `main` asked `errors.Is(err, fs.ErrNotExist)` and got `true` through the wrapping. Given a route file with a corrupt address:
+
+```console
+$ PROC_ROOT=/tmp/fakeproc ./netpeek; echo "exit $?"
+netpeek: /tmp/fakeproc/net/route line 2: destination: bad hex address "0005A8ZZ": strconv.ParseUint: parsing "0005A8ZZ": invalid syntax
+exit 1
+```
+
+File, line, field, value, and the library's reason: you could fix that without opening the code. Compare a Kotlin stack trace, which tells you where the code was, not what the data was. Messages on stderr, exit 1: a good citizen for S05's scripts.
+
+Yes, `if err != nil` gets repetitive. Rob Pike's post on exactly that complaint is worth ten minutes: [Errors are values](https://go.dev/blog/errors-are-values). (Go does have `panic`, for bugs that should crash the program, not for "file not found".)
+
+<Think id="pf-s17-think-wrap" prompt="Why does netpeek wrap with %w instead of just returning err, and instead of fmt.Errorf with %v? What would each change about the two outputs above?" revealLabel="Check">
+Returning `err` bare loses the context: you'd see `open /nope/net/route: no such file or directory` without knowing which step failed (here the path helps, but a parse error would just say `invalid syntax`). `%v` keeps the text but not the error itself, so `errors.Is(err, fs.ErrNotExist)` would be `false` and the hint line would disappear. `%w` keeps both.
+</Think>
+
+## Brick 4 · Packages and modules: netpeek
+
+Code is organised in **packages**: one folder, one package. A module holds packages; `netpeek/procnet` is the `procnet` folder inside module `netpeek`. Visibility is one rule, from Effective Go: "the visibility of a name outside a package is determined by whether its first character is upper case". `Routes` is public; `hexIPv4` is private to `procnet`. No `public`, `private` or `internal` keywords.
+
+```
+~/s17/netpeek
+├── go.mod
+├── main.go            package main: settings, output, exit codes
+└── procnet
+    └── procnet.go     package procnet: reads and parses /proc
+```
+
+**What it parses.** `/proc/net/tcp` is the kernel's TCP socket table: in `proc_net(5)`'s words, "the "local_address" is the local address and port number pair … "St" is the internal status of the socket" ([proc_net(5)](https://man7.org/linux/man-pages/man5/proc_net.5.html)). Everything is hex:
+
+```console
+$ head -3 /proc/net/tcp
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 3600007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000   193        0 50146 1 …
+   1: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 19227 1 …
+```
+
+(Lines cut at `…`; the rest are timers and memory addresses.)
+
+`0035` is port 53, `0016` is 22. The address `3600007F` is `127.0.0.54` with its bytes in the machine's own order, which on Arm and x86 is reversed (`7F`=127, `00`, `00`, `36`=54). `0A` is state 10, `TCP_LISTEN`, the tenth entry in the kernel's list of TCP states (`include/net/tcp_states.h`, counting `TCP_ESTABLISHED = 1`). `/proc/net/route` uses the same hex addresses, with a header the kernel prints as `Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT` (`net/ipv4/fib_trie.c`).
+
+`procnet/procnet.go`:
+
+```go
+// Package procnet reads the kernel's routing table and TCP sockets from /proc.
+package procnet
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math/bits"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// Route is one line of /proc/net/route.
+type Route struct {
+	Iface   string
+	Dest    netip.Prefix
+	Gateway netip.Addr
+}
+
+// String makes Route print like a line of `ip route`.
+func (r Route) String() string {
+	if r.Gateway.IsUnspecified() {
+		return fmt.Sprintf("%s dev %s", r.Dest, r.Iface)
+	}
+	return fmt.Sprintf("%s via %s dev %s", r.Dest, r.Gateway, r.Iface)
+}
+
+// Routes reads a file in the format of /proc/net/route.
+func Routes(path string) ([]Route, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading routes: %w", err)
+	}
+	var routes []Route
+	for i, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if i == 0 {
+			continue // header
+		}
+		f := strings.Fields(line)
+		if len(f) < 8 {
+			return nil, fmt.Errorf("%s line %d: want 8+ fields, got %d", path, i+1, len(f))
+		}
+		dest, err := hexIPv4(f[1])
+		if err != nil {
+			return nil, fmt.Errorf("%s line %d: destination: %w", path, i+1, err)
+		}
+		gw, err := hexIPv4(f[2])
+		if err != nil {
+			return nil, fmt.Errorf("%s line %d: gateway: %w", path, i+1, err)
+		}
+		mask, err := strconv.ParseUint(f[7], 16, 32)
+		if err != nil {
+			return nil, fmt.Errorf("%s line %d: mask: %w", path, i+1, err)
+		}
+		prefix := netip.PrefixFrom(dest, bits.OnesCount32(uint32(mask)))
+		routes = append(routes, Route{Iface: f[0], Dest: prefix, Gateway: gw})
+	}
+	return routes, nil
+}
+
+// Listening returns the local address of every IPv4 TCP socket in LISTEN state,
+// read from a file in the format of /proc/net/tcp.
+func Listening(path string) ([]netip.AddrPort, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading sockets: %w", err)
+	}
+	var out []netip.AddrPort
+	for i, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		f := strings.Fields(line)
+		if i == 0 || len(f) < 4 || f[3] != "0A" { // 0A is TCP_LISTEN
+			continue
+		}
+		host, port, ok := strings.Cut(f[1], ":")
+		if !ok {
+			return nil, fmt.Errorf("%s line %d: bad address %q", path, i+1, f[1])
+		}
+		ip, err := hexIPv4(host)
+		if err != nil {
+			return nil, fmt.Errorf("%s line %d: %w", path, i+1, err)
+		}
+		p, err := strconv.ParseUint(port, 16, 16)
+		if err != nil {
+			return nil, fmt.Errorf("%s line %d: port: %w", path, i+1, err)
+		}
+		out = append(out, netip.AddrPortFrom(ip, uint16(p)))
+	}
+	return out, nil
+}
+
+// hexIPv4 turns the kernel's "0105A8C0" (little-endian hex) into 192.168.5.1.
+func hexIPv4(s string) (netip.Addr, error) {
+	n, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("bad hex address %q: %w", s, err)
+	}
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], uint32(n))
+	return netip.AddrFrom4(b), nil
+}
+```
+
+`main.go`:
+
+```go
+// netpeek prints the routing table and listening TCP sockets, read straight from /proc.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"netpeek/procnet"
+)
+
+func main() {
+	root := os.Getenv("PROC_ROOT")
+	if root == "" {
+		root = "/proc"
+	}
+	if err := run(root); err != nil {
+		fmt.Fprintln(os.Stderr, "netpeek:", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			fmt.Fprintln(os.Stderr, "netpeek: no such file; is this Linux, and is PROC_ROOT right?")
+		}
+		os.Exit(1)
+	}
+}
+
+func run(root string) error {
+	routes, err := procnet.Routes(filepath.Join(root, "net/route"))
+	if err != nil {
+		return err
+	}
+	fmt.Println("routes:")
+	for _, r := range routes {
+		fmt.Println(" ", r)
+	}
+
+	socks, err := procnet.Listening(filepath.Join(root, "net/tcp"))
+	if err != nil {
+		return err
+	}
+	fmt.Println("listening (tcp, IPv4):")
+	for _, s := range socks {
+		fmt.Println(" ", s)
+	}
+	return nil
+}
+```
+
+Points to notice, each one a Go habit:
+
+- **`String()`**: `Route` gets a `String` method, and `fmt.Println(r)` uses it, though nothing says `Route implements Stringer`. `go doc fmt.Stringer`: "Stringer is implemented by any value that has a String method". That's how all Go interfaces work: implicitly.
+- **`main` is tiny.** It reads the environment, calls `run`, and turns an error into a message and an exit code. `run` returns errors like any other function, so it's testable (S21).
+- **Functions take a path, not a hard-coded `/proc`**, so a test can hand them a fake file, and `PROC_ROOT` could point at another machine's `/proc` copied into a folder.
+- **Standard library only:** `netip` for addresses and prefixes, `strconv` for hex, `strings.Fields` and `strings.Cut` for splitting.
+
+Run it next to the real tools:
+
+```console
+$ ./netpeek
+routes:
+  0.0.0.0/0 via 192.168.5.2 dev eth0
+  192.168.5.0/24 dev eth0
+listening (tcp, IPv4):
+  127.0.0.54:53
+  0.0.0.0:22
+  127.0.0.53:53
+  0.0.0.0:5355
+  127.0.0.1:37365
+$ ip route
+default via 192.168.5.2 dev eth0 proto dhcp src 192.168.5.15 metric 200
+192.168.5.0/24 dev eth0 proto kernel scope link src 192.168.5.15 metric 200
+$ ss -tln4
+State  Recv-Q Send-Q Local Address:Port  Peer Address:Port
+LISTEN 0      4096      127.0.0.54:53         0.0.0.0:*
+LISTEN 0      128          0.0.0.0:22         0.0.0.0:*
+LISTEN 0      4096   127.0.0.53%lo:53         0.0.0.0:*
+LISTEN 0      4096         0.0.0.0:5355       0.0.0.0:*
+LISTEN 0      4096       127.0.0.1:37365      0.0.0.0:*
+```
+
+Same routes, and the same sockets in the same order as `ss` (`ss` adds `%lo` because that socket is tied to one interface; `ss` asks the kernel directly, and `/proc/net/tcp` has no column for it) (systemd-resolved's stub and proxy on 53, SSH on 22, resolved's LLMNR on 5355, and Lima's containerd on 37365). You've written a small `ip` and `ss`.
+
+## 📖 Primary source
+
+[Effective Go](https://go.dev/doc/effective_go): Formatting, Names, Data (allocation with `new` and `make`, slices, maps), Functions (multiple return values) and Errors (about 40 minutes). For hands-on practice alongside it, [A Tour of Go](https://go.dev/tour/) runs in the browser.
+
+## Hands-on
+
+<Steps>
+
+1. `sudo dnf install -y golang` in the practice machine, `go version`. (Before starting, `sudo ~/s11/dns-lab.sh down` if S11's lab is still up, or your socket list will be longer than mine.)
+
+2. Brick 2: make `~/s17/play`, `go mod init play`, write `main.go`, `go run .`. Then change it: give `Server` a `Port` of `-1` and make `Addr` return an `error` when the port is out of range. What does every caller now have to do?
+
+3. Brick 4: make `~/s17/netpeek` and `~/s17/netpeek/procnet`, `go mod init netpeek`, write both files. `gofmt -l .` (no output) and `go vet ./...` (no output), then `go build -o netpeek .` and run it. Compare with `ip route` and `ss -tln4`.
+
+4. Break it on purpose: `PROC_ROOT=/nope ./netpeek`, then make a fake `/tmp/fakeproc/net/route` with a corrupt address (copy the real one and change one hex digit to `Z`). Read each error from left to right.
+
+5. Add the `Metric` column (field 7, decimal) to `Route` and print it like `ip route` does. Rebuild.
+
+6. `GOOS=linux GOARCH=amd64 go build -o netpeek-amd64 .` and `file` both binaries.
+
+7. Stretch: also list `ESTABLISHED` connections (state `01`) with their remote address, like `ss -tn`. Then IPv6 from `/proc/net/tcp6`: each address is 32 hex digits, four groups of 8, each group in the same reversed byte order.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="var s []string; s = append(s, &quot;a&quot;) — what happens?"
+  options={[
+    'A runtime panic, because s is nil',
+    'It works: s becomes a one-element slice',
+    'A compile error: s was never initialised',
+  ]}
+  answer={1}
+>
+A nil slice is a valid empty slice: length 0, and `append` allocates as needed. That's the zero-value design at work.
+</Quiz>
+
+<Quiz
+  question="A function returns fmt.Errorf(&quot;loading config: %v&quot;, err), and the caller checks errors.Is(err, fs.ErrNotExist). Result?"
+  options={[
+    'true, because the message contains the original text',
+    'A compile error: %v is not allowed for errors',
+    'false, because %v keeps only the text, not the error',
+  ]}
+  answer={2}
+>
+Only `%w` makes the new error wrap the old one, so `errors.Is` can find it. `%v` formats it into a string.
+</Quiz>
+
+<Quiz
+  question="In package procnet, which of these can package main call?"
+  options={[
+    'Routes and hexIPv4',
+    'Routes and Listening',
+    'Only functions declared in main.go',
+  ]}
+  answer={1}
+>
+Names starting with an upper-case letter are exported; `hexIPv4` starts lower-case, so it's private to `procnet`.
+</Quiz>
+
+<Quiz
+  question="Why does netpeek put the output and exit code in main, and the work in run()?"
+  options={[
+    'run returns an error, so it can be tested and reused',
+    'Go forbids os.Exit outside of main',
+    'main may not call functions from other packages',
+  ]}
+  answer={0}
+>
+`os.Exit` ends the process at once (tests included). Keeping it in `main` and returning errors everywhere else keeps every other function testable.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s17-teachback" prompt="Explain to a Kotlin teammate, in 4–5 sentences, the three things that will feel strangest in Go and why Go chose them: zero values, errors as values, and implicit interfaces." revealLabel="Compare with a model answer">
+*Model answer:* There are no constructors you must call and no nullable types: every variable starts at its type's zero value, so you design types whose zero value is already useful, and use a pointer when "absent" must be distinguishable. Failures aren't exceptions: a function returns an `error` next to its result, you check it immediately, and you wrap it with `%w` to add context while keeping the original for `errors.Is`. That's noisier than `try`, but every failure path is visible where it happens. Interfaces are satisfied by having the methods, without declaring it, so a type in one package can satisfy an interface written later in another, like `fmt.Stringer`. Together they make Go code very plain to read, which matters when you're debugging someone else's tool at 2 a.m.
+</Think>
+
+**Next:** S18, a real CLI: flags, a config file, exit codes and JSON output. netpeek grows a proper interface, the way `kubectl` and `tofu` have one.
