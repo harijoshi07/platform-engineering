@@ -1,0 +1,129 @@
+---
+title: 'Sheet · Go'
+description: "Phase 3 on one page: the go command, Go next to Kotlin, errors, packages, a CLI's flags, exit codes and JSON, HTTP timeouts and graceful shutdown, goroutines and the worker pool, tests, and the release build."
+sidebar:
+  label: 'Sheet · Go'
+  order: 23
+---
+
+From sessions [S17](../s17-go-for-a-kotlin-developer/) to [S21](../s21-testing-and-shipping/). Go 1.27 on Fedora 45; everything below is standard library.
+
+## The go command (S17, S21)
+
+| Do | Command |
+|---|---|
+| start a module | `go mod init NAME` |
+| run, build | `go run .`, `go build -o BIN .` (`./cmd/x` for one of several programs) |
+| format, check | `gofmt -l .` (empty = fine), `go vet ./...` |
+| test | `go test ./...`, `-v`, `-run 'TestX/case'`, `-race`, `-cover`, `-count=1` (no cache) |
+| coverage by function | `go test -coverprofile=c.out ./... && go tool cover -func=c.out` |
+| docs, offline | `go doc fmt.Errorf`, `go doc net/http.Server` |
+| what's in a binary | `go version -m BIN` |
+
+## Go next to Kotlin (S17)
+
+| Kotlin | Go |
+|---|---|
+| `data class S(val n: String)` | `type S struct { N string }` |
+| `val x = 3` | `x := 3` |
+| `String?` | `*string`, check `!= nil` |
+| `List<T>` | `[]T`; `s = append(s, v)` (keep the result) |
+| `map["k"]` → `null` | `v, ok := m["k"]` |
+| `class X : I` | nothing: having the methods is enough |
+| `public` / `private` | Capital first letter = exported |
+| exceptions | `error` as the last return value |
+
+Zero values: `""`, `0`, `false`, `nil`. A nil slice and a nil map can be read; **writing to a nil map panics**, use `make(map[K]V)`.
+
+## Errors (S17)
+
+```go
+if err != nil {
+	return fmt.Errorf("reading %s: %w", path, err) // %w keeps err inside
+}
+…
+if errors.Is(err, fs.ErrNotExist) { … }           // looks through the wrapping
+```
+
+## A CLI (S18)
+
+```go
+func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+
+func run(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("tool", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.BoolVar(&cfg.JSON, "json", cfg.JSON, "print JSON") // default = value so far
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) { return 0 }
+		return 2
+	}
+	cmd, rest := flags.Arg(0), flags.Args()[1:]               // subcommand + its own FlagSet
+	…
+}
+```
+
+Exit codes: 0 ok · 1 failed · 2 usage · your own for answers (netpeek: 3 = nothing listening). Data → stdout, messages → stderr. Precedence: flags > environment > config file > defaults. JSON: struct tags `` `json:"name"` ``; return `[]T{}`, not a nil slice (that's `null`). Config: `os.UserConfigDir()` (`~/.config`), `dec.DisallowUnknownFields()`.
+
+## HTTP (S19)
+
+```go
+ctx, cancel := context.WithTimeout(ctx, 3*time.Second) // every outbound call
+defer cancel()
+req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+
+srv := &http.Server{
+	Handler:           http.TimeoutHandler(mux, 20*time.Second, "timed out\n"),
+	ReadHeaderTimeout: 5 * time.Second,
+	ReadTimeout:       10 * time.Second,
+	WriteTimeout:      30 * time.Second, // > handler limit; does NOT stop a handler
+	IdleTimeout:       60 * time.Second,
+}
+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+go srv.Serve(ln)
+<-ctx.Done()
+srv.Shutdown(shutdownCtx) // close listener, finish requests, then return
+```
+
+Default client: **no** overall timeout (30 s to connect only). Pass `r.Context()` to whatever a handler calls. Context is the first parameter, named `ctx`.
+
+## Concurrency (S20)
+
+| Do | Code |
+|---|---|
+| run concurrently | `go f()` (nothing waits for it) |
+| wait for many | `var wg sync.WaitGroup; wg.Go(f); wg.Wait()` |
+| guard shared data | `mu.Lock(); …; mu.Unlock()`, or `atomic.Int64` |
+| send, receive | `ch <- v`, `v := <-ch`, `for v := range ch` (until closed) |
+| first of several | `select { case v := <-a: … case <-ctx.Done(): … case <-time.After(d): … }` |
+| find races | `go test -race`, `go build -race` |
+
+Worker pool: feeder → `jobs` (closed by the feeder) → N workers → `results` (closed after `wg.Wait()`) → collector stores by index. N = the limit on work in flight. Every goroutine needs a way to finish; a send nobody receives leaks it.
+
+## Tests (S21)
+
+```go
+func TestX(t *testing.T) {
+	tests := []struct{ name, in, want string }{
+		{"case one", "…", "…"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := X(tt.in); got != tt.want {
+				t.Errorf("X(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+```
+
+`testdata/` for fixed inputs · `t.TempDir()` for made-up files · `t.Setenv` to isolate from the machine · `httptest.NewServer` / `NewTLSServer` for HTTP. See every test fail once before trusting it.
+
+## Release (S21)
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -X main.version=v0.1.0" -o dist/tool-linux-arm64 .
+cd dist && sha256sum tool-* > SHA256SUMS      # users: sha256sum -c SHA256SUMS
+```
+
+`CGO_ENABLED=0`: static, no libc (check with `ldd`: "not a dynamic executable"). CI: `test` job on every push (`contents: read`); `release` job on `v*` tags with `needs: test` and `contents: write`; `gh release create "$GITHUB_REF_NAME" dist/* --generate-notes`. Lint workflows with `actionlint`.

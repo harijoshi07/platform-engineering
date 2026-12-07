@@ -1,0 +1,188 @@
+---
+title: 'S22 · Review #3 and the phase 3 gate'
+description: A cumulative check of sessions 17 to 21 from memory, mixed questions, a teach-back and retro, and the phase 3 gate. Build pe-check, a tested, released CLI that checks DNS, TLS expiry and HTTP health for a list of URLs concurrently, then explain every verdict and every slow stage it reports.
+sidebar:
+  label: 'S22 · Review #3 + gate'
+  order: 22
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: review ≈1 h · the gate in its own sittings (expect 6–10 h)">
+**recall without notes** → **mixed questions** → **teach-back and retro** → **the gate**. Win: a tool you wrote, tested and released, that you'll keep using for the rest of the course. The [Go sheet](../sheet-go/) is the one page to keep.
+</Aside>
+
+<Aside type="note" title="How review works">
+Same as [S08](../../p01-linux/s08-review-1/) and [S16](../../p02-networks/s16-review-2/): do the recall boxes **before** opening any session or the sheet, then check, and reread only what you got wrong.
+</Aside>
+
+## Part 1 · Recall, from memory
+
+<Think id="pf-s22-recall-zero" prompt="S17: what do you get from var s []string; var m map[string]int; var p *Server, and which of these is safe: append(s, &quot;x&quot;), m[&quot;k&quot;] = 1, len(m), p.Name?" revealLabel="Check">
+All three are `nil`. `append` to a nil slice works (and you must keep its result). `len(m)` of a nil map is 0, and reading from it gives the zero value, but **writing** `m["k"] = 1` panics: a map needs `make` (or a literal) before you write. `p.Name` on a nil pointer panics too. Zero values are useful by design, but not every one is writable.
+</Think>
+
+<Think id="pf-s22-recall-errors" prompt="S17: write the four lines that open a file, return a wrapped error that keeps the original, and say how a caller checks for 'file doesn't exist' through the wrapping." revealLabel="Check">
+```go
+data, err := os.ReadFile(path)
+if err != nil {
+	return nil, fmt.Errorf("reading routes: %w", err)
+}
+```
+The caller: `errors.Is(err, fs.ErrNotExist)`. `%w` keeps the original inside the new error; `%v` would keep only its text, and `errors.Is` would say false.
+</Think>
+
+<Think id="pf-s22-recall-cli" prompt="S18: netpeek's four exit codes and what each means; where data and messages go; and the order in which settings override each other." revealLabel="Check">
+0 ok, 1 the work failed, 2 bad usage or config, 3 "asked a question and the answer is no" (nothing listens on that port). Data on stdout, everything else (errors, warnings, progress) on stderr. Default < config file < environment < flags, implemented by applying them lowest first and making each flag's default the value so far.
+</Think>
+
+<Think id="pf-s22-recall-http" prompt="S19: name every timeout you set on a Go HTTP client and server, what each protects against, and which one does not stop a slow handler." revealLabel="Check">
+Client: a deadline per call with `context.WithTimeout` (or `http.Client.Timeout`); the default client has none, only a 30 s connect limit. Server: `ReadHeaderTimeout` (slowloris), `ReadTimeout` (slow request bodies), `WriteTimeout` (slow response writes), `IdleTimeout` (idle keep-alives), and `http.TimeoutHandler` for the handler itself: `WriteTimeout` doesn't stop a handler; the client just gets `EOF` at the end. On SIGTERM: `Shutdown` with a deadline inside the platform's grace period.
+</Think>
+
+<Think id="pf-s22-recall-pool" prompt="S20: draw the worker pool: which goroutines exist, which channels connect them, who closes each channel and when, and what limits concurrency." revealLabel="Check">
+A feeder sends job positions on `jobs` and closes it when done (or stops on `ctx.Done()`). N workers each `range jobs` and send on `results`; N is the limit on work in flight. A closer goroutine does `wg.Wait()` then `close(results)`. The collector ranges over `results` and stores each at its position. Each channel is closed once, by the only side that knows no more values are coming.
+</Think>
+
+<Think id="pf-s22-recall-ship" prompt="S21: the release build command, what each part of it does, and the two jobs of the workflow with their permissions." revealLabel="Check">
+`CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -X main.version=v0.1.0"`: no C library (static), target OS and CPU, no local paths, no symbol table or debug info, version stamped into a variable. Workflow: `test` (gofmt, vet, `go test -race`) on every push with `contents: read`; `release` only on `v*` tags, `needs: test`, with `contents: write` to run `gh release create`.
+</Think>
+
+## Part 2 · Mixed questions
+
+<Quiz
+  question="A Go service works on your Fedora VM. Copied into a minimal container image, it fails at once with 'no such file or directory', though the file is there. Most likely?"
+  options={[
+    'It was built with cgo and needs a missing libc',
+    'The container is missing /etc/resolv.conf',
+    'Go binaries need the Go runtime installed',
+  ]}
+  answer={0}
+>
+A dynamically linked binary names its loader (`/lib/ld-linux-…`); when the loader itself isn't there, the kernel reports "no such file or directory". `ldd` shows it; `CGO_ENABLED=0` fixes it (S21).
+</Quiz>
+
+<Quiz
+  question="A handler calls a slow downstream API with context.Background() instead of r.Context(). The user closes the browser after 2 s. What happens to the downstream call?"
+  options={[
+    'It is cancelled when the user disconnects',
+    'It runs to the end, for an answer nobody reads',
+    'It fails at once with context canceled',
+  ]}
+  answer={1}
+>
+Only the request's context is cancelled when the client leaves. `context.Background()` is never cancelled, so the work continues (S19).
+</Quiz>
+
+<Quiz
+  question="Ten workers each write results[i] = check(urls[i]) for the i they received, into one shared slice. Is that a data race?"
+  options={[
+    'Yes: every write to a shared slice is a race',
+    'Only on machines with more than one CPU',
+    'No: each element is written by one goroutine',
+  ]}
+  answer={2}
+>
+Different slice elements are different variables. A race needs two goroutines on the *same* memory location, at least one writing. The collector reads them only after `wg.Wait()`, which orders the writes before the reads.
+</Quiz>
+
+<Quiz
+  question="On SIGTERM a server calls Shutdown with a 10 s context. One request takes 40 s. Kubernetes' grace period is 30 s. What does that client get?"
+  options={[
+    'Its full response: Shutdown waits for requests',
+    'A cut-off connection after about 10 s',
+    'A cut-off connection after about 30 s',
+  ]}
+  answer={1}
+>
+`Shutdown` returns the context's error at 10 s, `run` returns, and the process exits, closing the connection. Kubernetes' SIGKILL at 30 s never comes into it. Long requests need a longer shutdown deadline (and grace period), or to be designed to resume.
+</Quiz>
+
+<Quiz
+  question="config.json has {&quot;json&quot;: true}. A script runs netpeek -json=false routes | wc -l. Which is true?"
+  options={[
+    'Output is JSON: the config file wins over flags',
+    'Output is text: a flag beats the config file',
+    'It exits 2: the flag and the file conflict',
+  ]}
+  answer={1}
+>
+Flags are the highest level. That's why scripts should pass what they depend on explicitly instead of trusting whatever config the machine has (S18).
+</Quiz>
+
+<Quiz
+  question="A test passes locally and fails in CI. It calls run() and reads os.Getenv(&quot;HOME&quot;) indirectly through os.UserConfigDir. The fix?"
+  options={[
+    'Skip the test in CI with t.Skip',
+    'Retry the test three times in CI',
+    'Point XDG_CONFIG_HOME at t.TempDir() with t.Setenv',
+  ]}
+  answer={2}
+>
+Isolate the test from the machine: the environment, files and config it depends on must come from the test itself (S21's `isolate`).
+</Quiz>
+
+## Part 3 · Teach-back and retro
+
+<Think id="pf-s22-teachback" prompt="Explain to a new teammate how a well-behaved Go CLI for platform work is put together, from main to the release: use as many of these as fit: run(), io.Writer, exit codes, %w, context, worker pool, -race, table test, testdata, CGO_ENABLED=0, -X, needs: test." revealLabel="Compare with a model answer">
+*Model answer:* `main` only calls `run(args, stdout, stderr)` and exits with the code it returns, so everything else can be tested with buffers; data goes to stdout, messages to stderr, and each exit code has one documented meaning. Errors are returned, wrapped with `%w` to add context, and checked with `errors.Is` where the program must react to a specific one. Anything that talks to the network takes a `context` with a deadline, and the program's top-level context is cancelled on Ctrl-C or SIGTERM, which every goroutine respects. Doing many checks at once means a worker pool: a fixed number of goroutines fed by a channel, results collected by position, nothing shared without a channel or a mutex, and `-race` in the tests to prove it. Tests are tables of cases, fed from `testdata` and `t.TempDir`, isolated from the machine with `t.Setenv`. CI runs them on every push, and only when they pass on a tagged commit does it build static binaries with `CGO_ENABLED=0`, stamp the version with `-X`, and publish them with checksums.
+</Think>
+
+<Think id="pf-s22-retro" prompt="Retro, honestly: which phase 3 session was hardest, which Go idea still feels foreign coming from Kotlin, and which hands-on did you skip? Did the S21 workflow run first time on GitHub?" revealLabel="Done">
+Write it, then say it in the chat too. If the S21 workflow failed on its first run, paste the log: I tested everything except the GitHub run itself, and a difference there is worth fixing in the lesson. Ideas that usually stay slippery: when a nil is safe to use (S17), why `WriteTimeout` doesn't stop a handler (S19), who closes which channel (S20).
+</Think>
+
+## Part 4 · The phase 3 gate
+
+### Gate A · Build pe-check
+
+Write it yourself, in a new module and a new GitHub repository (`<gh-user>/pe-check`). You may read S17–S21; don't copy netpeek or probe whole. Sketch the types and the goroutines on paper first.
+
+**What it does.** `pe-check [flags] URL...`, or URLs on stdin, one per line, skipping blank lines and lines starting with `#`. For each URL, in this order, stopping at the first stage that fails:
+
+1. **DNS**: look up the host; record the addresses and how long it took.
+2. **TLS** (`https` only): connect and do the handshake, verifying the chain and the name as S12 taught; record how long it took and the **days until the server certificate expires**.
+3. **HTTP**: `GET` the URL; record the status and how long it took.
+
+Each URL gets a verdict: **FAIL** if any stage failed or the final status isn't 2xx; **WARN** if the certificate expires within `-warn-days` (default 21); otherwise **OK**.
+
+**How it behaves.**
+
+- Concurrent: `-workers` (default 10) checks at once, never more; `-timeout` (default 10 s) per URL.
+- Output in **input order**, one line per URL with the verdict, each stage's time, the days left and the status, and the reason for any FAIL or WARN; `-json` for the same as JSON (stable key names, `[]` not `null`).
+- Exit codes: **0** all OK, **3** at least one WARN and no FAIL, **1** at least one FAIL, **2** usage. Document them in `-h`.
+- Ctrl-C stops checks in flight and still prints every URL's line.
+- `-version`, stamped at build time.
+
+**How it's built.** `run()` testable with buffers; table tests including the whole CLI; the TLS stage tested with `net/http/httptest`'s `NewTLSServer` (hint: your checker needs to accept a `*x509.CertPool`, so a test can trust `srv.Certificate()` and another can trust nothing); `go test -race` clean; `gofmt` and `go vet` clean; S21's workflow, and a release `v0.1.0` with static amd64 and arm64 binaries and `SHA256SUMS`.
+
+**Pass when** the released binary, downloaded and checked with `sha256sum -c`, gives the right verdict and exit code for this list, run in your practice machine:
+
+```
+https://example.com
+https://badssl.com
+https://expired.badssl.com
+https://wrong.host.badssl.com
+https://self-signed.badssl.com
+https://untrusted-root.badssl.com
+https://nonexistent.invalid
+https://example.com/nope
+https://api.dristi.lab:8443/
+```
+
+For the last line, use S12's lab CA to issue a **new** certificate for `api.dristi.lab` valid for **10 days**, trust the CA (S12's anchors folder and `update-ca-trust`), point `api.dristi.lab` at `127.0.0.1` in `/etc/hosts`, and serve it with `openssl s_server -accept 8443 -cert … -key … -www`. It must come out WARN. Undo all three afterwards. (badssl.com is a public test site; if one of its hosts is down when you try, say so and we'll swap it.)
+
+### Gate B · Explain every line
+
+Paste pe-check's output for that list into the chat, then explain every line: for each FAIL, which S12 check (or which S11 answer) failed and what the error text says exactly; for the WARN, the number of days and why it's that number and not 10. Then look at the **timings**:
+
+- Which stage is slowest, for which URLs, and is it the same on a second run straight after? Find out **why** with S11's tools (`dig`, `resolvectl`, `getent`), not by guessing. If nothing is slow in your setup, explain why yours differs from what you'd expect in a VM like mine.
+- What exactly does your HTTP stage's time include? Does it reuse the TLS connection from stage 2, or make a new one (and a new DNS lookup)? Show how you know, and say whether that's the right design for this tool.
+
+**Pass when** every line and every number is accounted for. I'll ask follow-up questions, as in the phase 2 gate; answer them from your tool's output and your captures, not from memory.
+
+When both parts pass, phase 3 is done, and `pe-check` joins your toolbox: later phases use it to watch deploys.
+
+**Next:** Phase 4, containers from scratch. S23, namespaces: with `unshare` by hand, give a shell its own process IDs, mounts, network and hostname, the first half of what a container is, before any container runtime is involved.
