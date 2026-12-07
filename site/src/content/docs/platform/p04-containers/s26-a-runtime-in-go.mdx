@@ -1,0 +1,924 @@
+---
+title: 'S26 · A runtime in Go'
+description: "Write box, a 245-line container runtime: re-exec into new namespaces, a cgroup with limits, an overlay root with pivot_root, /proc, /dev, /sys, loopback and a non-root user. Then test it against the OOM killer, the CPU limit, a Go server, a JVM, and a PID 1 that won't die."
+sidebar:
+  label: 'S26 · A runtime in Go'
+  order: 26
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈2½ h">
+**the parent: namespaces and a cgroup** → **the child: overlay and pivot_root** → **what programs expect** → **test it** → **real programs**. Win: `sudo ./box run -mem 512M rootfs java …` runs the JRE from Docker Hub inside your own runtime, and the JVM sizes its heap from the limit you set.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s26-recall-pid1" prompt="S23: sleep ran as PID 1 of a new PID namespace. What happened when you sent it SIGTERM, and why did podman stop take 10 seconds for the same reason?" revealLabel="Check">
+Nothing: PID 1 only gets signals it has a handler for, and `sleep` has none for SIGTERM. Only SIGKILL from outside the namespace works. `podman stop` sends SIGTERM, waits 10 seconds, then sends SIGKILL; with `--init`, a tiny init is PID 1, passes SIGTERM on to `sleep`, and the stop took 0.11 s. ([S23](../s23-namespaces/))
+</Think>
+
+<Think id="pf-s26-recall-overlay" prompt="S25: an overlay mount takes three directories plus a mount point. Which, and where does a file the container writes end up?" revealLabel="Check">
+`lowerdir` (read-only, the image's layers), `upperdir` (empty at start), `workdir` (overlayfs's own scratch space, same filesystem as upper), mounted on a `merged` directory. New and changed files land in `upper`; deleting a lower file writes a whiteout there. Delete `upper` and every change is gone. ([S25](../s25-images-are-tarballs/))
+</Think>
+
+## The problem
+
+`podman run` did four things for you in S23–S25: new namespaces, a cgroup with limits, an image's files as `/`, and the program started inside all of that. You have done each by hand with `unshare`, `mkdir /sys/fs/cgroup/…` and `mount -t overlay`. Today you put them together in one Go program, `box`. It is not production code (no user namespaces, no seccomp, no capabilities dropped), but every line is something `runc`, the runtime under podman, Docker and most Kubernetes nodes, also does. Once you've written it, "the container" stops being a thing: it's a process with some flags set.
+
+Everything below runs as root in the lab VM. Make a directory `~/s26/box`, run `go mod init box`, and put the code in `main.go` (the full file is under **Hands-on**).
+
+## Brick 1 · The parent: namespaces and a cgroup
+
+The namespaces are chosen when a process is created: they're flags to `clone(2)`, the system call behind fork. Go's `os/exec` does the create-and-exec in one step, so there is no moment between them to run your own Go code. But a container needs code to run *inside* the new namespaces before the user's program starts: mount things, change the root, set the hostname. The trick, which runc also uses (`runc init`): **start yourself again**. `/proc/self/exe` is always the running binary; run it with the first argument `child`, in the new namespaces, and let that copy do the setup.
+
+```go
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "child" {
+		// We are the container's first process, re-executed by run (below).
+		if err := child(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "box child:", err)
+			os.Exit(127)
+		}
+	}
+	if len(os.Args) < 2 || os.Args[1] != "run" {
+		fmt.Fprintln(os.Stderr, "usage: box run [flags] ROOTFS COMMAND [ARGS...]")
+		os.Exit(2)
+	}
+	os.Exit(run(os.Args[2:]))
+}
+```
+
+`run` is the parent. It parses flags, makes a scratch directory for overlayfs, and makes a cgroup exactly as in S24: a directory and three files.
+
+```go
+// run is the parent: it prepares a cgroup and a scratch directory, starts the
+// child in new namespaces inside that cgroup, waits, reports and cleans up.
+func run(args []string) int {
+	flags := flag.NewFlagSet("box run", flag.ContinueOnError)
+	mem := flags.String("mem", "256M", "memory limit (memory.max); swap is off")
+	cpus := flags.Float64("cpus", 1, "CPU limit in CPUs (cpu.max)")
+	hostname := flags.String("hostname", "box", "the container's hostname")
+	user := flags.Int("user", 0, "run the command as this `uid` (and gid)")
+	var env []string
+	flags.Func("e", "set an environment variable, `KEY=VALUE` (repeatable)", func(s string) error {
+		env = append(env, s)
+		return nil
+	})
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if flags.NArg() < 2 {
+		fmt.Fprintln(os.Stderr, "usage: box run [flags] ROOTFS COMMAND [ARGS...]")
+		return 2
+	}
+	rootfs, err := filepath.Abs(flags.Arg(0))
+	if err != nil {
+		return fail(err)
+	}
+
+	// Scratch space for overlayfs: the container writes here, never to ROOTFS.
+	tmp, err := os.MkdirTemp("", "box-")
+	if err != nil {
+		return fail(err)
+	}
+	defer os.RemoveAll(tmp)
+	for _, d := range []string{"upper", "work", "merged"} {
+		if err := os.Mkdir(filepath.Join(tmp, d), 0o755); err != nil {
+			return fail(err)
+		}
+	}
+
+	// The cgroup: a directory and three files (S24).
+	cg := filepath.Join("/sys/fs/cgroup", filepath.Base(tmp))
+	if err := os.Mkdir(cg, 0o755); err != nil {
+		return fail(err)
+	}
+	defer os.Remove(cg) // only works once the cgroup is empty, i.e. after Wait
+	limits := map[string]string{
+		"memory.max":      *mem,
+		"memory.swap.max": "0",
+		"cpu.max":         fmt.Sprintf("%d 100000", int(*cpus*100000)),
+	}
+	for file, value := range limits {
+		if err := os.WriteFile(filepath.Join(cg, file), []byte(value), 0o644); err != nil {
+			return fail(fmt.Errorf("%s: %w", file, err))
+		}
+	}
+	cgfd, err := syscall.Open(cg, syscall.O_DIRECTORY|syscall.O_RDONLY, 0)
+	if err != nil {
+		return fail(err)
+	}
+	defer syscall.Close(cgfd)
+
+	// Start ourselves again as "child", in new namespaces (S23), born inside the cgroup.
+	childArgs := append([]string{"child", *hostname, rootfs, tmp, strconv.Itoa(*user)}, flags.Args()[1:]...)
+	cmd := exec.Command("/proc/self/exe", childArgs...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	// The container's environment, not ours. For duplicate keys exec.Cmd keeps the last, so -e wins.
+	cmd.Env = append([]string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOSTNAME=" + *hostname}, env...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS |
+			syscall.CLONE_NEWNET | syscall.CLONE_NEWIPC | syscall.CLONE_NEWCGROUP,
+		UseCgroupFD: true, // clone straight into the cgroup: no moment outside the limits
+		CgroupFD:    cgfd,
+	}
+	if err := cmd.Start(); err != nil {
+		return fail(err)
+	}
+	fmt.Fprintf(os.Stderr, "box: started, host PID %d, cgroup %s\n", cmd.Process.Pid, cg)
+```
+
+Three details:
+
+- **`Cloneflags`** are S23's namespaces: UTS (hostname), PID, mount, network, IPC, and a cgroup namespace (brick 3 needs it).
+- **`UseCgroupFD` / `CgroupFD`** make the kernel create the child *inside* the cgroup. Without them you'd start the child and then write its PID to `cgroup.procs`, and for that moment it would run without limits. Go's doc: `CgroupFD int // File descriptor of a cgroup to put the new process into.`
+- **`cmd.Env`** is the container's whole environment. The child passes it on to the command, so nothing from the host's environment (or `sudo`'s) leaks in. An image's `ENV` lines have to come in through `-e`.
+
+After the child exits, `run` reads what the cgroup saw, then removes it. `rmdir` on a cgroup only works when no process is left in it, which is why the `defer` runs after `Wait`.
+
+```go
+	err = cmd.Wait()
+
+	report(cg)
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &exit):
+		if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal()) // the shell's convention: 137 = SIGKILL
+		}
+		return exit.ExitCode()
+	default:
+		return fail(err)
+	}
+}
+
+// report prints what the cgroup saw, before it is removed.
+func report(cg string) {
+	read := func(file, key string) string {
+		data, _ := os.ReadFile(filepath.Join(cg, file))
+		for _, line := range strings.Split(string(data), "\n") {
+			if k, v, ok := strings.Cut(line, " "); ok && k == key {
+				return v
+			}
+		}
+		return "?"
+	}
+	peak, _ := os.ReadFile(filepath.Join(cg, "memory.peak"))
+	fmt.Fprintf(os.Stderr, "box: memory peak %s bytes, oom_kill %s, cpu %s µs, throttled %s times\n",
+		strings.TrimSpace(string(peak)), read("memory.events", "oom_kill"),
+		read("cpu.stat", "usage_usec"), read("cpu.stat", "nr_throttled"))
+}
+```
+
+<Think id="pf-s26-think-reexec" prompt="Why couldn't box call unshare(2) with CLONE_NEWPID on itself and then exec the command directly?" revealLabel="Check">
+A new PID namespace only applies to the *children* of the process that creates it, not to the process itself. S23 showed it: `unshare --pid` without `--fork` failed with "Cannot allocate memory", because the first child became PID 1 and exited. Creating the child with the flags (`clone`) gives you a process that *is* PID 1 of the new namespace, which is what the re-exec does.
+</Think>
+
+## Brick 2 · The child: overlay and pivot_root
+
+`child` runs as PID 1 in the new namespaces, still as root, still seeing the host's files. First half: build the new `/`.
+
+```go
+// child runs as PID 1 of the new namespaces. It builds the container's
+// filesystem view, then replaces itself with the user's command.
+func child(args []string) error {
+	hostname, rootfs, tmp, uidText, command := args[0], args[1], args[2], args[3], args[4:]
+
+	if err := syscall.Sethostname([]byte(hostname)); err != nil {
+		return fmt.Errorf("hostname: %w", err)
+	}
+	// Keep every mount we make inside this mount namespace (S23: propagation).
+	if err := syscall.Mount("", "/", "", syscall.MS_PRIVATE|syscall.MS_REC, ""); err != nil {
+		return fmt.Errorf("making / private: %w", err)
+	}
+	// ROOTFS is the read-only lower layer; the container's changes go to upper (S25).
+	merged := filepath.Join(tmp, "merged")
+	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", rootfs, filepath.Join(tmp, "upper"), filepath.Join(tmp, "work"))
+	if err := syscall.Mount("overlay", merged, "overlay", 0, opts); err != nil {
+		return fmt.Errorf("overlay: %w", err)
+	}
+	// pivot_root: merged becomes /, the old / moves to /.oldroot, then we drop it.
+	if err := os.MkdirAll(filepath.Join(merged, ".oldroot"), 0o700); err != nil {
+		return err
+	}
+	if err := syscall.PivotRoot(merged, filepath.Join(merged, ".oldroot")); err != nil {
+		return fmt.Errorf("pivot_root: %w", err)
+	}
+	if err := os.Chdir("/"); err != nil {
+		return err
+	}
+	if err := syscall.Unmount("/.oldroot", syscall.MNT_DETACH); err != nil {
+		return fmt.Errorf("unmounting old root: %w", err)
+	}
+	os.Remove("/.oldroot")
+```
+
+**Make `/` private first.** Fedora's mounts are *shared* (systemd sets that up), and a new mount namespace starts with copies that stay in the same sharing group, so a mount made inside could appear on the host. `MS_PRIVATE|MS_REC` cuts every mount loose. `pivot_root` insists on it too: "The propagation type of the parent mount of new_root and the parent mount of the current root directory must not be MS_SHARED".
+
+**Overlay** is S25's by-hand mount: the image's root filesystem as `lowerdir`, a fresh `upper` and `work` from the scratch directory, mounted on `merged`.
+
+**Why `pivot_root` and not `chroot`.** S25 used `chroot`: it changes one process's idea of `/`, but the host's filesystem stays mounted in its mount namespace, and a process running as root can find its way back to it. The man page:
+
+> pivot_root() changes the root mount in the mount namespace of the calling process. More precisely, it moves the root mount to the directory put_old and makes new_root the new root mount.
+
+So the host's root moves to `/.oldroot` inside the new one, the *place* where you can get rid of it: pivot_root allows "placing the old root mount at a location under new_root from where it can subsequently be unmounted." `MNT_DETACH` unmounts it even though things are still using it, and from then on there is no path from the container to the host's files. The rules the man page lists explain the rest of the code: "new_root must be a path to a mount point, but can't be "/"" (the overlay mount on `merged` is one), and pivot_root "does not change the caller's current working directory … and thus it should be followed by a chdir("/") call."
+
+The result, from inside (brick 4 builds it):
+
+```
+$ sudo ./box run ~/s25/rootfs /bin/sh -c 'awk "{print \$5, \$9}" /proc/self/mountinfo'
+box: started, host PID 58583, cgroup /sys/fs/cgroup/box-850522541
+/ overlay
+/proc proc
+/dev tmpfs
+/sys sysfs
+/sys/fs/cgroup cgroup2
+box: memory peak 1310720 bytes, oom_kill 0, cpu 1689 µs, throttled 0 times
+```
+
+Five mounts. The VM itself has 34.
+
+<Think id="pf-s26-think-oldroot" prompt="Suppose box skipped the Unmount of /.oldroot. What would a shell in the container find there, and why does it matter that the container runs as root?" revealLabel="Check">
+The VM's entire filesystem: `/.oldroot/etc/shadow`, `/.oldroot/home/…`, the host's `/sys/fs/cgroup` with every other cgroup. As root, the shell could read and write all of it, including its own `memory.max`. Unmounting the old root is what turns "a different `/`" into "no way back".
+</Think>
+
+## Brick 3 · What programs expect
+
+The new root has the image's files and nothing else: `/proc` is an empty directory, `/dev` has nothing in it, and the network has only `lo`, which is down. Second half of `child`:
+
+```go
+	// A /proc for our PID namespace, and a minimal /dev.
+	os.MkdirAll("/proc", 0o555)
+	if err := syscall.Mount("proc", "/proc", "proc", 0, ""); err != nil {
+		return fmt.Errorf("proc: %w", err)
+	}
+	os.MkdirAll("/dev", 0o755)
+	if err := syscall.Mount("tmpfs", "/dev", "tmpfs", syscall.MS_NOSUID, "mode=755"); err != nil {
+		return fmt.Errorf("dev: %w", err)
+	}
+	syscall.Umask(0)
+	for name, minor := range map[string]int{"null": 3, "zero": 5, "random": 8, "urandom": 9} {
+		// Character devices with major 1: the kernel's memory devices (old dev_t encoding).
+		if err := syscall.Mknod("/dev/"+name, syscall.S_IFCHR|0o666, 1<<8|minor); err != nil {
+			return fmt.Errorf("mknod %s: %w", name, err)
+		}
+	}
+	syscall.Umask(0o022)
+	// Read-only /sys, and our own cgroup at /sys/fs/cgroup (the cgroup namespace
+	// makes it look like the root), so programs can read their limits.
+	os.MkdirAll("/sys", 0o555)
+	ro := uintptr(syscall.MS_RDONLY | syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC)
+	if err := syscall.Mount("sysfs", "/sys", "sysfs", ro, ""); err != nil {
+		return fmt.Errorf("sys: %w", err)
+	}
+	if err := syscall.Mount("cgroup2", "/sys/fs/cgroup", "cgroup2", ro, ""); err != nil {
+		return fmt.Errorf("cgroup: %w", err)
+	}
+	if err := loopbackUp(); err != nil {
+		return fmt.Errorf("loopback: %w", err)
+	}
+```
+
+- **`/proc`**: a new mount of the proc filesystem shows the processes of *this* PID namespace (S23: without it, `ps` showed the host).
+- **`/dev`**: a small tmpfs with four character devices. `mknod` makes a file that the kernel connects to a driver by number: major 1 is the kernel's memory devices, minor 3 is `null`, 5 `zero`, 8 `random`, 9 `urandom`. The `Umask(0)` stops the default umask from removing the `rw` for others. Real runtimes add a few more (`/dev/full`, `/dev/tty`, `/dev/pts` …).
+- **`/sys` and `/sys/fs/cgroup`**, read-only. Thanks to the cgroup namespace, the cgroup2 mount shows box's cgroup as its root. From `cgroup_namespaces(7)`: when a process creates a new cgroup namespace, "its current cgroups directories become the cgroup root directories of the new namespace." The child was born inside box's cgroup (`CgroupFD`), so that's where its view starts. Brick 5 shows who needs it.
+
+Last part: the loopback interface, then the user, then the command.
+
+```go
+	// Drop to the requested user, then become the command (it is now PID 1).
+	if uid, _ := strconv.Atoi(uidText); uid != 0 {
+		if err := syscall.Setgroups(nil); err != nil {
+			return err
+		}
+		if err := syscall.Setgid(uid); err != nil {
+			return err
+		}
+		if err := syscall.Setuid(uid); err != nil {
+			return err
+		}
+	}
+	path, err := exec.LookPath(command[0])
+	if err != nil {
+		return err
+	}
+	return syscall.Exec(path, command, os.Environ()) // the environment run gave us
+}
+
+// loopbackUp sets the IFF_UP flag on "lo", like `ip link set lo up`,
+// with the SIOCSIFFLAGS ioctl on a socket. struct ifreq: name[16], then flags.
+func loopbackUp() error {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	var ifr [40]byte
+	copy(ifr[:], "lo")
+	*(*uint16)(unsafe.Pointer(&ifr[16])) = syscall.IFF_UP | syscall.IFF_LOOPBACK | syscall.IFF_RUNNING
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.SIOCSIFFLAGS, uintptr(unsafe.Pointer(&ifr[0]))); errno != 0 {
+		return errno
+	}
+	return nil
+}
+```
+
+`ip link set lo up` is one `ioctl(2)` on any socket: a 40-byte `struct ifreq` with the interface name at the start and the flags at byte 16. The user switch goes groups, then group, then user, in that order: once you've given up root with `Setuid`, you no longer have the right to change your groups. Finally `syscall.Exec` replaces box's child with the command, keeping its PID, so **the command is PID 1**.
+
+## Brick 4 · Build it and test it
+
+```
+$ gofmt -l . && go vet .
+[exit 0]
+$ CGO_ENABLED=0 go build -o box .
+$ stat -c '%s bytes' box
+3153259 bytes
+```
+
+A first look, with the S25 Alpine root filesystem:
+
+```
+$ sudo ./box run ~/s25/rootfs /bin/sh -c 'hostname; id; ps; ls -a /; ip link; wget -qO- -T 3 http://example.com'
+box: started, host PID 59056, cgroup /sys/fs/cgroup/box-903247099
+box
+uid=0(root) gid=0(root) groups=0(root)
+PID   USER     TIME  COMMAND
+    1 root      0:00 /bin/sh -c hostname; id; ps; ls -a /; ip link; wget -qO- -T 3 http://example.com
+    7 root      0:00 ps
+.
+..
+bin
+dev
+etc
+home
+lib
+media
+mnt
+opt
+proc
+root
+run
+sbin
+srv
+sys
+tmp
+usr
+var
+1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN qlen 1000
+    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+wget: bad address 'example.com'
+box: memory peak 1421312 bytes, oom_kill 0, cpu 5933 µs, throttled 0 times
+[exit 1]
+$ sudo ./box run ~/s25/rootfs /bin/sh -c 'stat -c "%A %t,%T %n" /dev/*'
+box: started, host PID 58486, cgroup /sys/fs/cgroup/box-3613146357
+crw-rw-rw- 1,3 /dev/null
+crw-rw-rw- 1,8 /dev/random
+crw-rw-rw- 1,9 /dev/urandom
+crw-rw-rw- 1,5 /dev/zero
+box: memory peak 1310720 bytes, oom_kill 0, cpu 1747 µs, throttled 0 times
+[exit 0]
+```
+
+Hostname `box`, the shell is PID 1, no `.oldroot`, `lo` is UP, and there is no way out: no interface but `lo`, no DNS server, so `wget` can't even look up a name. The container's own view of its cgroup:
+
+```
+$ sudo ./box run -mem 100M -cpus 0.5 ~/s25/rootfs /bin/sh -c 'cat /proc/self/cgroup; cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/cpu.max; echo 1 > /sys/fs/cgroup/memory.max'
+box: started, host PID 58124, cgroup /sys/fs/cgroup/box-2834718741
+0::/
+104857600
+50000 100000
+/bin/sh: can't create /sys/fs/cgroup/memory.max: Read-only file system
+box: memory peak 1310720 bytes, oom_kill 0, cpu 4762 µs, throttled 0 times
+[exit 1]
+```
+
+It believes it's in the root cgroup (`0::/`), reads its own limits, and can't change them.
+
+**From the host.** Start `sudo ./box run ~/s25/rootfs sleep 1000 &` and look from outside:
+
+```
+$ cat $CG/cgroup.procs
+58138
+$ ps -o pid,ppid,user,args -p 58138,$(pgrep -x box)
+    PID    PPID USER     COMMAND
+  58138   58133 root     sleep 1000
+  58133   58130 root     ./box run /home/lima.guest/s25/rootfs sleep 1000
+$ sudo lsns -p 58138
+        NS TYPE   NPROCS   PID USER COMMAND
+4026531834 time      132     1 root /usr/lib/systemd/systemd --system --deserialize=52 no_timer_check
+4026531837 user      128     1 root /usr/lib/systemd/systemd --system --deserialize=52 no_timer_check
+4026532410 mnt         1 58138 root sleep 1000
+4026532411 uts         1 58138 root sleep 1000
+4026532412 ipc         1 58138 root sleep 1000
+4026532413 pid         1 58138 root sleep 1000
+4026532414 cgroup      1 58138 root sleep 1000
+4026532415 net         1 58138 root sleep 1000
+$ findmnt -n -o TARGET,FSTYPE | grep -c overlay
+0
+$ sudo ls /tmp/box-*
+merged
+upper
+work
+$ sudo kill -TERM 58138; sleep 1; ps -o pid,stat,args -p 58138
+    PID STAT COMMAND
+  58138 S    sleep 1000
+$ sudo kill -KILL 58138
+box: memory peak 1310720 bytes, oom_kill 0, cpu 2286 µs, throttled 0 times
+```
+
+(`CG=$(ls -d /sys/fs/cgroup/box-*)` first.) `sleep`, the box's PID 1, is host PID 58138, its parent is the `box` parent. Six namespaces of its own; `time` and `user` are still the host's (box doesn't make those). The overlay mount is invisible on the host: that's `MS_PRIVATE`. And SIGTERM does nothing to PID 1, exactly as in S23.
+
+**Writes are thrown away**:
+
+```
+$ sudo ./box run ~/s25/rootfs /bin/sh -c 'echo hi > /hello.txt; cat /hello.txt'
+box: started, host PID 58171, cgroup /sys/fs/cgroup/box-3647382205
+hi
+box: memory peak 1310720 bytes, oom_kill 0, cpu 2716 µs, throttled 0 times
+[exit 0]
+$ sudo ./box run ~/s25/rootfs cat /hello.txt
+box: started, host PID 58182, cgroup /sys/fs/cgroup/box-2818043378
+cat: can't open '/hello.txt': No such file or directory
+box: memory peak 1310720 bytes, oom_kill 0, cpu 1587 µs, throttled 0 times
+[exit 1]
+$ ls ~/s25/rootfs/hello.txt
+ls: cannot access '/home/lima.guest/s25/rootfs/hello.txt': No such file or directory
+[exit 2]
+```
+
+**Limits and exit codes**:
+
+```
+$ sudo ./box run -mem 32M ~/s25/rootfs tail /dev/zero
+box: started, host PID 58194, cgroup /sys/fs/cgroup/box-1461604486
+box: memory peak 33554432 bytes, oom_kill 1, cpu 64916 µs, throttled 0 times
+[exit 137]
+$ sudo ./box run -cpus 0.5 ~/s25/rootfs /bin/sh -c 'sha256sum /dev/zero & sleep 3; kill $!'
+box: started, host PID 58205, cgroup /sys/fs/cgroup/box-2573412686
+box: memory peak 1310720 bytes, oom_kill 0, cpu 1514718 µs, throttled 30 times
+[exit 0]
+$ sudo ./box run ~/s25/rootfs /bin/sh -c 'exit 3'
+box: started, host PID 58220, cgroup /sys/fs/cgroup/box-2764279817
+box: memory peak 1048576 bytes, oom_kill 0, cpu 1398 µs, throttled 0 times
+[exit 3]
+$ sudo ./box run ~/s25/rootfs nosuchcommand
+box: started, host PID 58231, cgroup /sys/fs/cgroup/box-2923087651
+box child: exec: "nosuchcommand": executable file not found in $PATH
+box: memory peak 1310720 bytes, oom_kill 0, cpu 1303 µs, throttled 0 times
+[exit 127]
+$ ls -d /sys/fs/cgroup/box-* /tmp/box-* 2>&1 | head -3
+ls: cannot access '/sys/fs/cgroup/box-*': No such file or directory
+ls: cannot access '/tmp/box-*': No such file or directory
+```
+
+`tail /dev/zero` keeps one ever-growing "line" in memory: peak exactly 32 MiB (33554432 bytes), one OOM kill, exit 137 = 128 + 9 (SIGKILL), the same as podman reports. Half a CPU for about 3 seconds gives 1.51 s of CPU time and 30 throttled periods, one per 100 ms. Exit codes pass straight through; 127 is the shell's code for "command not found", and box uses it for any failure in the child before the exec. Nothing is left behind.
+
+## Brick 5 · Real programs
+
+**A Go server as a non-root user.** S19's server, built static and put in an image as S25 showed (`FROM alpine:3.22`, `COPY server /server`, `USER 10001`), then exported with `podman export` into `~/s26/web/rootfs`:
+
+```
+$ sudo ./box run -user 10001 ~/s26/web/rootfs /bin/sh -c '/server & sleep 1; id; ps; wget -qO- http://127.0.0.1:8080/health; kill $!; wait'
+box: started, host PID 58244, cgroup /sys/fs/cgroup/box-2443880139
+16:58:25 listening on 127.0.0.1:8080
+uid=10001 gid=10001
+PID   USER     TIME  COMMAND
+    1 10001     0:00 /bin/sh -c /server & sleep 1; id; ps; wget -qO- http://127.0.0.1:8080/health; kill $!; wait
+    5 10001     0:00 /server
+   13 10001     0:00 ps
+ok
+16:58:26 shutting down: no new connections, finishing open requests
+16:58:26 stopped
+box: memory peak 11603968 bytes, oom_kill 0, cpu 16399 µs, throttled 0 times
+[exit 0]
+```
+
+uid 10001 has no name (`/etc/passwd` in the image doesn't list it), and that's fine: the kernel only knows numbers. The server answers on `lo` and shuts down cleanly on SIGTERM, because here it isn't PID 1: the shell is.
+
+**PID 1 that won't die.** Busybox's `timeout` keeps its own PID, becomes the command, and forks a helper that sleeps, then sends SIGTERM to its parent. Make it PID 1:
+
+```
+$ sudo ./box run -cpus 0.5 ~/s25/rootfs timeout 3 sha256sum /dev/zero &
+box: started, host PID 58498, cgroup /sys/fs/cgroup/box-3452215380
+$ ps -o pid,ppid,stat,etime,args -p 58498 --ppid 58498
+    PID    PPID STAT     ELAPSED COMMAND
+  58498   58493 R          00:08 sha256sum /dev/zero
+  58503   58498 Zs         00:08 [timeout] <defunct>
+$ sudo kill -TERM 58498; sleep 1; ps -o pid,stat,args -p 58498
+    PID STAT COMMAND
+  58498 R    sha256sum /dev/zero
+$ sudo kill -KILL 58498
+box: memory peak 1310720 bytes, oom_kill 0, cpu 4527009 µs, throttled 90 times
+```
+
+Eight seconds in, the 3-second timeout has fired and nothing happened. Two PID 1 problems at once. `sha256sum` has no SIGTERM handler, so as PID 1 it never gets the signal. And the helper has exited but is a **zombie** (`Z`, `<defunct>`): a process that has finished but whose parent hasn't collected its exit status with `wait(2)`. A normal parent does; `sha256sum` was never written to have children. On a real system, init (PID 1) adopts orphans and reaps them; in a container, PID 1 is whatever you ran. Let a shell be PID 1 and the same command works:
+
+```
+$ sudo ./box run -cpus 0.5 ~/s25/rootfs /bin/sh -c 'timeout 3 sha256sum /dev/zero; echo sh saw $?'
+box: started, host PID 58292, cgroup /sys/fs/cgroup/box-3794359879
+sh saw 143
+Terminated
+box: memory peak 1310720 bytes, oom_kill 0, cpu 1544222 µs, throttled 30 times
+[exit 0]
+```
+
+143 = 128 + 15 (SIGTERM). This is why `podman run --init`, `docker run --init` and `tini` exist: a small init that is PID 1, passes signals on to your program, and reaps zombies.
+
+**A JVM that reads its limits.** Dristi's image ends in `eclipse-temurin:25-jre` with `ENTRYPOINT ["java", "-XX:MaxRAMPercentage=60", "-jar", "/app/dristi.jar"]`: the heap may use 60% of the memory the JVM thinks it has. Export the JRE image the same way into `~/s26/jre/rootfs` (358 MB), and give box the image's environment: `podman image inspect --format '{{json .Config.Env}}' eclipse-temurin:25-jre` lists `PATH=/opt/java/openjdk/bin:…` and `JAVA_HOME=/opt/java/openjdk`, so set `E="-e PATH=/opt/java/openjdk/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin -e JAVA_HOME=/opt/java/openjdk"`. Output filtered with `grep`:
+
+```
+$ sudo ./box run -mem 512M -cpus 1.5 -user 10001 $E ~/s26/jre/rootfs java -XX:MaxRAMPercentage=60 -XshowSettings:system -XX:+PrintFlagsFinal -version
+box: started, host PID 58307, cgroup /sys/fs/cgroup/box-816702451
+      int ActiveProcessorCount                     = -1                                        {product} {default}
+   size_t MaxHeapSize                              = 322961408                                 {product} {ergonomic}
+Operating System Metrics:
+    Provider: cgroupv2
+    Effective CPU Count: 2
+    CPU Quota: 150000us
+    Memory Limit: 512.00M
+    Memory & Swap Limit: 512.00M
+openjdk version "25.0.5.1" 2026-11-17 LTS
+box: memory peak 43679744 bytes, oom_kill 0, cpu 97103 µs, throttled 0 times
+$ sudo ./box run -mem 1G -cpus 1.5 -user 10001 $E ~/s26/jre/rootfs java -XX:MaxRAMPercentage=60 -XshowSettings:system -XX:+PrintFlagsFinal -version
+box: started, host PID 58332, cgroup /sys/fs/cgroup/box-1150897500
+      int ActiveProcessorCount                     = -1                                        {product} {default}
+   size_t MaxHeapSize                              = 645922816                                 {product} {ergonomic}
+Operating System Metrics:
+    Provider: cgroupv2
+    Effective CPU Count: 2
+    CPU Quota: 150000us
+    Memory Limit: 1.00G
+    Memory & Swap Limit: 1.00G
+openjdk version "25.0.5.1" 2026-11-17 LTS
+box: memory peak 44396544 bytes, oom_kill 0, cpu 80035 µs, throttled 0 times
+$ sudo ./box run -mem 512M -cpus 1.5 $E ~/s26/jre/rootfs sh -c 'umount /sys/fs/cgroup; java -XX:MaxRAMPercentage=60 -XshowSettings:system -XX:+PrintFlagsFinal -version'
+box: started, host PID 58357, cgroup /sys/fs/cgroup/box-4145304220
+      int ActiveProcessorCount                     = -1                                        {product} {default}
+   size_t MaxHeapSize                              = 1222639616                                {product} {ergonomic}
+Operating System Metrics:
+    No metrics available for this platform
+openjdk version "25.0.5.1" 2026-11-17 LTS
+box: memory peak 48148480 bytes, oom_kill 0, cpu 46760 µs, throttled 0 times
+```
+
+With the limit visible, the heap is about 60% of it: 323 MB of 512 MB, 646 MB of 1 GB, and 1.5 CPUs round up to 2 for thread pools (`ActiveProcessorCount = -1` means nobody overrode that count). In the last run (as root, so it may unmount) the JVM can't find a cgroup and uses the VM's 2 GB instead: a 1.2 GB maximum heap inside a 512 MB box. Long before the heap is full the kernel's OOM killer would end it with exit 137, with no `OutOfMemoryError` and no Java stack trace. That is exactly how my first version of box behaved: it had no cgroup namespace and no `/sys/fs/cgroup` mount, and I found it by reading these lines. Runtimes mount the cgroup for this reason.
+
+**One more surprise.** Images are per-CPU (S25's index). This VM is arm64, yet an amd64 Alpine exported the same way runs:
+
+```
+$ sudo ./box run ~/s26/amd64 /bin/sh -c "echo hello"
+box: started, host PID 58850, cgroup /sys/fs/cgroup/box-1131113902
+hello
+box: memory peak 12091392 bytes, oom_kill 0, cpu 13492 µs, throttled 0 times
+[exit 0]
+```
+
+The kernel's `binfmt_misc` has an entry for x86-64 programs (`cat /proc/sys/fs/binfmt_misc/qemu-x86_64`: interpreter `/usr/bin/qemu-x86_64-static`, flags `F`), so it runs them through the QEMU emulator; the `F` flag means the kernel opened the emulator in advance, which is why it works inside a root where `/usr/bin/qemu-x86_64-static` doesn't exist. About nine times the memory for `echo`, and much slower. Fine for `echo`; for a JVM you'd want the native image. Dristi's image is built on an amd64 GitHub runner, so it is amd64 only. That matters in the hands-on.
+
+<Think id="pf-s26-think-heap" prompt="Dristi runs with -XX:MaxRAMPercentage=60 under a 768M limit. Roughly how big can the heap get, and what uses the other 40%?" revealLabel="Check">
+About 460 MB. The rest is memory the JVM uses outside the heap: class metadata (Metaspace), the JIT's compiled code, a stack for each thread, the garbage collector's own structures, and direct buffers for network I/O. All of it counts toward `memory.max`. Setting the heap close to 100% of the limit is how a JVM gets OOM-killed with no Java error.
+</Think>
+
+## 📖 Primary source
+
+[`pivot_root(2)`](https://man7.org/linux/man-pages/man2/pivot_root.2.html): DESCRIPTION, the list of restrictions, and NOTES. About 15 minutes. Then, for brick 3, the first two paragraphs of [`cgroup_namespaces(7)`](https://man7.org/linux/man-pages/man7/cgroup_namespaces.7.html). With both read, every `return fmt.Errorf` in `child` maps to a rule in a man page.
+
+## Hands-on
+
+<details>
+<summary>The full <code>main.go</code> (245 lines)</summary>
+
+```go
+// box is a tiny container runtime: namespaces, a cgroup, overlayfs and pivot_root.
+// Run as root: sudo ./box run [flags] ROOTFS COMMAND [ARGS...]
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"unsafe"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "child" {
+		// We are the container's first process, re-executed by run (below).
+		if err := child(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "box child:", err)
+			os.Exit(127)
+		}
+	}
+	if len(os.Args) < 2 || os.Args[1] != "run" {
+		fmt.Fprintln(os.Stderr, "usage: box run [flags] ROOTFS COMMAND [ARGS...]")
+		os.Exit(2)
+	}
+	os.Exit(run(os.Args[2:]))
+}
+
+// run is the parent: it prepares a cgroup and a scratch directory, starts the
+// child in new namespaces inside that cgroup, waits, reports and cleans up.
+func run(args []string) int {
+	flags := flag.NewFlagSet("box run", flag.ContinueOnError)
+	mem := flags.String("mem", "256M", "memory limit (memory.max); swap is off")
+	cpus := flags.Float64("cpus", 1, "CPU limit in CPUs (cpu.max)")
+	hostname := flags.String("hostname", "box", "the container's hostname")
+	user := flags.Int("user", 0, "run the command as this `uid` (and gid)")
+	var env []string
+	flags.Func("e", "set an environment variable, `KEY=VALUE` (repeatable)", func(s string) error {
+		env = append(env, s)
+		return nil
+	})
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if flags.NArg() < 2 {
+		fmt.Fprintln(os.Stderr, "usage: box run [flags] ROOTFS COMMAND [ARGS...]")
+		return 2
+	}
+	rootfs, err := filepath.Abs(flags.Arg(0))
+	if err != nil {
+		return fail(err)
+	}
+
+	// Scratch space for overlayfs: the container writes here, never to ROOTFS.
+	tmp, err := os.MkdirTemp("", "box-")
+	if err != nil {
+		return fail(err)
+	}
+	defer os.RemoveAll(tmp)
+	for _, d := range []string{"upper", "work", "merged"} {
+		if err := os.Mkdir(filepath.Join(tmp, d), 0o755); err != nil {
+			return fail(err)
+		}
+	}
+
+	// The cgroup: a directory and three files (S24).
+	cg := filepath.Join("/sys/fs/cgroup", filepath.Base(tmp))
+	if err := os.Mkdir(cg, 0o755); err != nil {
+		return fail(err)
+	}
+	defer os.Remove(cg) // only works once the cgroup is empty, i.e. after Wait
+	limits := map[string]string{
+		"memory.max":      *mem,
+		"memory.swap.max": "0",
+		"cpu.max":         fmt.Sprintf("%d 100000", int(*cpus*100000)),
+	}
+	for file, value := range limits {
+		if err := os.WriteFile(filepath.Join(cg, file), []byte(value), 0o644); err != nil {
+			return fail(fmt.Errorf("%s: %w", file, err))
+		}
+	}
+	cgfd, err := syscall.Open(cg, syscall.O_DIRECTORY|syscall.O_RDONLY, 0)
+	if err != nil {
+		return fail(err)
+	}
+	defer syscall.Close(cgfd)
+
+	// Start ourselves again as "child", in new namespaces (S23), born inside the cgroup.
+	childArgs := append([]string{"child", *hostname, rootfs, tmp, strconv.Itoa(*user)}, flags.Args()[1:]...)
+	cmd := exec.Command("/proc/self/exe", childArgs...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	// The container's environment, not ours. For duplicate keys exec.Cmd keeps the last, so -e wins.
+	cmd.Env = append([]string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOSTNAME=" + *hostname}, env...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS |
+			syscall.CLONE_NEWNET | syscall.CLONE_NEWIPC | syscall.CLONE_NEWCGROUP,
+		UseCgroupFD: true, // clone straight into the cgroup: no moment outside the limits
+		CgroupFD:    cgfd,
+	}
+	if err := cmd.Start(); err != nil {
+		return fail(err)
+	}
+	fmt.Fprintf(os.Stderr, "box: started, host PID %d, cgroup %s\n", cmd.Process.Pid, cg)
+	err = cmd.Wait()
+
+	report(cg)
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &exit):
+		if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal()) // the shell's convention: 137 = SIGKILL
+		}
+		return exit.ExitCode()
+	default:
+		return fail(err)
+	}
+}
+
+// report prints what the cgroup saw, before it is removed.
+func report(cg string) {
+	read := func(file, key string) string {
+		data, _ := os.ReadFile(filepath.Join(cg, file))
+		for _, line := range strings.Split(string(data), "\n") {
+			if k, v, ok := strings.Cut(line, " "); ok && k == key {
+				return v
+			}
+		}
+		return "?"
+	}
+	peak, _ := os.ReadFile(filepath.Join(cg, "memory.peak"))
+	fmt.Fprintf(os.Stderr, "box: memory peak %s bytes, oom_kill %s, cpu %s µs, throttled %s times\n",
+		strings.TrimSpace(string(peak)), read("memory.events", "oom_kill"),
+		read("cpu.stat", "usage_usec"), read("cpu.stat", "nr_throttled"))
+}
+
+// child runs as PID 1 of the new namespaces. It builds the container's
+// filesystem view, then replaces itself with the user's command.
+func child(args []string) error {
+	hostname, rootfs, tmp, uidText, command := args[0], args[1], args[2], args[3], args[4:]
+
+	if err := syscall.Sethostname([]byte(hostname)); err != nil {
+		return fmt.Errorf("hostname: %w", err)
+	}
+	// Keep every mount we make inside this mount namespace (S23: propagation).
+	if err := syscall.Mount("", "/", "", syscall.MS_PRIVATE|syscall.MS_REC, ""); err != nil {
+		return fmt.Errorf("making / private: %w", err)
+	}
+	// ROOTFS is the read-only lower layer; the container's changes go to upper (S25).
+	merged := filepath.Join(tmp, "merged")
+	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", rootfs, filepath.Join(tmp, "upper"), filepath.Join(tmp, "work"))
+	if err := syscall.Mount("overlay", merged, "overlay", 0, opts); err != nil {
+		return fmt.Errorf("overlay: %w", err)
+	}
+	// pivot_root: merged becomes /, the old / moves to /.oldroot, then we drop it.
+	if err := os.MkdirAll(filepath.Join(merged, ".oldroot"), 0o700); err != nil {
+		return err
+	}
+	if err := syscall.PivotRoot(merged, filepath.Join(merged, ".oldroot")); err != nil {
+		return fmt.Errorf("pivot_root: %w", err)
+	}
+	if err := os.Chdir("/"); err != nil {
+		return err
+	}
+	if err := syscall.Unmount("/.oldroot", syscall.MNT_DETACH); err != nil {
+		return fmt.Errorf("unmounting old root: %w", err)
+	}
+	os.Remove("/.oldroot")
+
+	// A /proc for our PID namespace, and a minimal /dev.
+	os.MkdirAll("/proc", 0o555)
+	if err := syscall.Mount("proc", "/proc", "proc", 0, ""); err != nil {
+		return fmt.Errorf("proc: %w", err)
+	}
+	os.MkdirAll("/dev", 0o755)
+	if err := syscall.Mount("tmpfs", "/dev", "tmpfs", syscall.MS_NOSUID, "mode=755"); err != nil {
+		return fmt.Errorf("dev: %w", err)
+	}
+	syscall.Umask(0)
+	for name, minor := range map[string]int{"null": 3, "zero": 5, "random": 8, "urandom": 9} {
+		// Character devices with major 1: the kernel's memory devices (old dev_t encoding).
+		if err := syscall.Mknod("/dev/"+name, syscall.S_IFCHR|0o666, 1<<8|minor); err != nil {
+			return fmt.Errorf("mknod %s: %w", name, err)
+		}
+	}
+	syscall.Umask(0o022)
+	// Read-only /sys, and our own cgroup at /sys/fs/cgroup (the cgroup namespace
+	// makes it look like the root), so programs can read their limits.
+	os.MkdirAll("/sys", 0o555)
+	ro := uintptr(syscall.MS_RDONLY | syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC)
+	if err := syscall.Mount("sysfs", "/sys", "sysfs", ro, ""); err != nil {
+		return fmt.Errorf("sys: %w", err)
+	}
+	if err := syscall.Mount("cgroup2", "/sys/fs/cgroup", "cgroup2", ro, ""); err != nil {
+		return fmt.Errorf("cgroup: %w", err)
+	}
+	if err := loopbackUp(); err != nil {
+		return fmt.Errorf("loopback: %w", err)
+	}
+
+	// Drop to the requested user, then become the command (it is now PID 1).
+	if uid, _ := strconv.Atoi(uidText); uid != 0 {
+		if err := syscall.Setgroups(nil); err != nil {
+			return err
+		}
+		if err := syscall.Setgid(uid); err != nil {
+			return err
+		}
+		if err := syscall.Setuid(uid); err != nil {
+			return err
+		}
+	}
+	path, err := exec.LookPath(command[0])
+	if err != nil {
+		return err
+	}
+	return syscall.Exec(path, command, os.Environ()) // the environment run gave us
+}
+
+// loopbackUp sets the IFF_UP flag on "lo", like `ip link set lo up`,
+// with the SIOCSIFFLAGS ioctl on a socket. struct ifreq: name[16], then flags.
+func loopbackUp() error {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	var ifr [40]byte
+	copy(ifr[:], "lo")
+	*(*uint16)(unsafe.Pointer(&ifr[16])) = syscall.IFF_UP | syscall.IFF_LOOPBACK | syscall.IFF_RUNNING
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.SIOCSIFFLAGS, uintptr(unsafe.Pointer(&ifr[0]))); errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+func fail(err error) int {
+	fmt.Fprintln(os.Stderr, "box:", err)
+	return 1
+}
+```
+
+</details>
+
+<Steps>
+
+1. Build `box` in `~/s26/box`: `go mod init box`, `main.go`, `gofmt -l .`, `go vet .`, `CGO_ENABLED=0 go build -o box .`. Run brick 4's first look against `~/s25/rootfs`.
+
+2. In one shell run `sudo ./box run ~/s25/rootfs /bin/sh` and create a file, `echo hi > /note`. In a second shell look from outside: `cgroup.procs`, `lsns -p`, the overlay count with `findmnt`, and `sudo ls -R /tmp/box-*/upper` (find `note`). Exit the box shell and check nothing is left in `/sys/fs/cgroup` or `/tmp`. Then brick 4's `sleep 1000` with SIGTERM and SIGKILL.
+
+3. Break it, one change at a time, predict first, rebuild, run, put it back: (a) delete the `Unmount("/.oldroot", …)` and `Remove` lines and run `ls /.oldroot`; (b) remove `CLONE_NEWCGROUP` and run `cat /proc/self/cgroup` and `ls /sys/fs/cgroup | head`. What can the container see in each case?
+
+4. Brick 4's limits: `-mem 32M tail /dev/zero`, `-cpus 0.5` with `sha256sum`, `exit 3`, `nosuchcommand`. Then compare a run with `-mem 32M` against `podman run --rm --memory 32m --memory-swap 32m alpine:3.22 tail /dev/zero`: same exit code?
+
+5. Brick 5's web server: `podman build` the three-line Containerfile, `C=$(podman create s26-web); podman export $C | sudo tar x -C rootfs; podman rm $C`, then run it with `-user 10001`. Then the `timeout` zombie, and its fix with `sh -c`.
+
+6. The JVM: export `eclipse-temurin:25-jre` the same way and reproduce the 512M and 1G runs. Then run `java … -version` with `-mem 256M`, and with `-mem 64M`: what happens?
+
+7. **Your Dristi image.** If `podman pull` says it's unauthorized (the repo is private, so the package probably is too), `podman login ghcr.io -u <gh-user>` first, with a token that has `read:packages` typed at the password prompt (**keep the token out of the chat and out of any file in the repo**). Pull it with `--arch amd64` (that's all it's built for), then take the jar out, which runs on any CPU: `C=$(podman create --arch amd64 ghcr.io/<gh-user>/dristi:latest); podman cp $C:/app/dristi.jar .; podman rm $C`. Make a native root: `sudo cp -a ~/s26/jre/rootfs ~/s26/dristi && sudo mkdir -p ~/s26/dristi/app && sudo cp dristi.jar ~/s26/dristi/app/`. Run it as the image would: `sudo ./box run -mem 768M -cpus 1.5 -user 10001 $E -e SPRING_PROFILES_ACTIVE=prod ~/s26/dristi java -XX:MaxRAMPercentage=60 -jar /app/dristi.jar`. It won't get far. Find the first `ERROR` line and say which missing piece of box (or missing `-e`) causes it. Spring prints database URLs and host names in its log: **don't paste the log into the chat**, describe the error in your own words.
+
+8. Stretch: add `-init` to box. In `child`, instead of `syscall.Exec`, start the command with `exec.Command`, forward SIGTERM and SIGINT to it (`signal.Notify`), and reap every child with `syscall.Wait4(-1, …)` in a loop until the command itself exits. The `timeout` example should then stop after 3 seconds.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="box makes / private (MS_PRIVATE|MS_REC) before mounting anything. What would go wrong without it on Fedora?"
+  options={[
+    'The overlay would be mounted read-only by default',
+    'The cgroup limits would apply to the whole host',
+    'pivot_root refuses, and mounts could reach the host',
+  ]}
+  answer={2}
+>
+Fedora's mounts are shared, and a new mount namespace's copies stay in the same sharing group, so mounts made inside could propagate out. pivot_root also requires that the mounts involved are not `MS_SHARED`, and fails with EINVAL.
+</Quiz>
+
+<Quiz
+  question="A script with no signal handlers runs as PID 1 in a container. podman stop sends SIGTERM, waits 10 s, then SIGKILL. What happens?"
+  options={[
+    'The script ends at once with exit code 143',
+    'Nothing for 10 s, then SIGKILL ends it with 137',
+    'The kernel turns SIGTERM into SIGKILL for PID 1',
+  ]}
+  answer={1}
+>
+PID 1 of a namespace only receives signals it has a handler for; SIGKILL from the parent namespace is the exception. Run with `--init`, or have PID 1 handle SIGTERM, to stop in milliseconds instead of 10 seconds.
+</Quiz>
+
+<Quiz
+  question="The same JRE gives MaxHeapSize 322961408 under -mem 512M and 645922816 under -mem 1G. Where does the JVM learn the limit?"
+  options={[
+    'From memory.max in its cgroup, at /sys/fs/cgroup',
+    'From an environment variable box sets for -mem',
+    'From /proc/meminfo, which the kernel scales down',
+  ]}
+  answer={0}
+>
+The JVM reads its cgroup's `memory.max` and `cpu.max`. box mounts cgroup2 at `/sys/fs/cgroup`, and the cgroup namespace makes box's cgroup look like the root. With that mount gone, the JVM falls back to the machine's memory.
+</Quiz>
+
+<Quiz
+  question="Inside a box, ps shows [timeout] <defunct> next to PID 1. What is it, and whose job was it to clean it up?"
+  options={[
+    'A finished child that PID 1 never wait()ed for',
+    'A stopped process; the kernel resumes it later',
+    'A crashed process that the cgroup should remove',
+  ]}
+  answer={0}
+>
+A zombie: it has exited, but its exit status is waiting to be collected with `wait(2)`. Its parent is PID 1 here, so collecting it was PID 1's job, and `sha256sum` never does that. An init like tini does it for every orphan.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s26-teachback" prompt="Explain to a teammate, in 5–6 sentences, what box does between sudo ./box run -mem 256M -user 10001 ROOTFS sh and the sh prompt, using: re-exec, clone flags, CgroupFD, overlay, pivot_root, /proc, setuid, exec, PID 1." revealLabel="Compare with a model answer">
+*Model answer:* box creates a cgroup directory, writes `memory.max` (256M), `memory.swap.max` (0) and `cpu.max`, and an empty scratch directory for overlayfs. It then starts itself again (`/proc/self/exe child …`) with clone flags for new UTS, PID, mount, network, IPC and cgroup namespaces, and with `CgroupFD`, so the child is born inside the cgroup. The child, PID 1 of the new PID namespace, makes `/` private, mounts the root filesystem as the read-only lower layer of an overlay, and `pivot_root`s into it, then unmounts the old root so the host's files are gone. It mounts a fresh `/proc` for its own PIDs, a tmpfs `/dev` with `null`, `zero`, `random` and `urandom`, a read-only `/sys` and its own cgroup, and brings `lo` up. Then it drops groups, sets gid and uid to 10001, and `exec`s `sh`, which takes over PID 1, so it never gets signals it doesn't handle and has to reap any orphans itself.
+</Think>
+
+**Next:** S27, image hygiene: why Dristi's image is built in two stages, what a smaller base removes, running as non-root, and scanning an image for known vulnerabilities.
