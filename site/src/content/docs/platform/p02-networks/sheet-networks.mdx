@@ -1,0 +1,118 @@
+---
+title: 'Sheet · Networks'
+description: "Phase 2 on one page: addresses and routes, TCP states and failures, DNS lookups and errors, TLS checks and openssl, nftables and NAT, HAProxy, and the AWS VPC pieces mapped to what they are."
+sidebar:
+  label: 'Sheet · Networks'
+  order: 17
+---
+
+From sessions [S09](../s09-subnets-and-routes/) to [S15](../s15-cloud-networks/). Commands as tested on Fedora 45 in network namespaces; `sudo ip netns exec NS` in front runs them inside one.
+
+## Addresses and routes (S09)
+
+`/N` = N network bits; a `/24` has 256 addresses, a `/16` 65,536. Private ranges: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. Longest matching prefix wins.
+
+| Do | Command |
+|---|---|
+| my addresses | `ip -br addr` |
+| routing table, which route for X | `ip route`, `ip route get X` |
+| neighbours (ARP) | `ip neigh` (`FAILED` = nobody answered) |
+| a subnet's range | `ipcalc 10.20.8.0/21`, split: `ipcalc -S 26 10.0.0.0/24` |
+| path | `tracepath -n X` |
+| forward between interfaces | `sysctl -w net.ipv4.ip_forward=1` |
+
+`Network is unreachable` at once = no route. Silence = left, dropped later (forwarding off, no route back, firewall). `Destination Host Unreachable` from yourself = on-link, ARP failed.
+
+## TCP (S10)
+
+| Do | Command |
+|---|---|
+| listening sockets, with process | `ss -tlnp` |
+| all connections and states | `ss -tan` |
+| watch a connection | `tcpdump -nn -i IF 'tcp port 80'` (`-S` absolute seq numbers) |
+| time a connect | `curl -s -o /dev/null -w '%{time_connect} %{time_total}\n' URL` |
+
+`[S]` SYN · `[S.]` SYN-ACK · `[.]` ACK · `[P.]` data · `[F.]` FIN · `[R]` RST. The side that closes first sits in `TIME-WAIT`.
+
+| You see | Means |
+|---|---|
+| `Connection refused`, at once | reachable, nothing listening (RST) |
+| timed out | SYNs dropped; Linux retries for ≈2 min unless you set a connect timeout |
+
+## DNS (S11)
+
+Program → nsswitch (`/etc/hosts` first) → resolved `127.0.0.53` (cache) → recursive resolver (cache) → root → TLD → zone (`aa`).
+
+| Do | Command |
+|---|---|
+| as the app sees it | `getent hosts NAME` |
+| ask a server directly | `dig @SERVER NAME TYPE`, `+short`, `+noall +answer` |
+| walk it yourself | `dig @AUTH NAME +norecurse`, or `dig +trace NAME` |
+| port 53 blocked? | `dig +https @1.1.1.1 NAME` |
+| local resolver | `resolvectl status`, `resolvectl query NAME`, `resolvectl flush-caches` |
+| check a zone file | `named-checkzone ZONE FILE` |
+
+`NXDOMAIN` = no such name (cached for the SOA's last field) · `NOERROR`, empty = name exists, not that type · `SERVFAIL` = a server failed · TTL = seconds left in a cache. Lower TTLs a full TTL before a change.
+
+## TLS (S12)
+
+Client checks: chain to an anchor in **its** trust store · name in the **SAN** · dates · key usage. Server sends leaf + intermediates, never needs to send the root.
+
+| Do | Command |
+|---|---|
+| see a server's chain | `echo \| openssl s_client -connect H:443 -servername H` |
+| read a certificate | `openssl x509 -in C -noout -subject -issuer -dates -ext subjectAltName` |
+| verify against a CA | `openssl verify -CAfile ca.crt server.crt` |
+| trust a CA (Fedora) | copy to `/etc/pki/ca-trust/source/anchors/`, `sudo update-ca-trust` |
+| curl with a private CA, a client cert | `--cacert ca.crt`, `--cert c.crt --key c.key` |
+
+Never `-k` / `verify=False` to "fix" it: read the error. TLS 1.3 hides the certificates; the SNI (server name) is still visible.
+
+## Firewalls and NAT (S13)
+
+Hooks: `prerouting` → (`input` | `forward`) → `output` → `postrouting`. First verdict wins; `counter` isn't one.
+
+```
+table inet filter {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        ct state established,related accept
+        iif lo accept
+        tcp dport { 22, 443 } accept
+    }
+}
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "wan0" masquerade
+    }
+}
+```
+
+| Do | Command |
+|---|---|
+| show, with handles | `nft list ruleset`, `nft -a list chain inet filter input` |
+| load / check a file | `nft -f FILE`, `nft -c -f FILE` |
+| connection table | `conntrack -L` (original → expected reply) |
+| keep at boot (Fedora) | `/etc/sysconfig/nftables.conf` + `systemctl enable --now nftables` |
+
+DNAT (port forward) keeps the client's address; a proxy doesn't. Allow SSH before `policy drop`.
+
+## Load balancing (S14)
+
+HAProxy: `frontend` (bind, route) → `backend` (`balance`, `option httpchk`, `option forwardfor`, `option redispatch`, `server … check`). Check with `haproxy -c -f FILE`. Defaults: `inter 2s`, `fall 3`, `rise 2`.
+
+Log: `client [time] frontend backend/server TR/Tw/Tc/Tr/Ta status bytes … TERM … retries`. Big `Tc` = connecting; big `Tr` = the app. `SC` = server refused; `+N` retries = redispatched. Layer 4 (`mode tcp`): per connection, no headers, no paths.
+
+## AWS VPC (S15)
+
+| AWS | Is |
+|---|---|
+| subnet | a range in **one** zone; 5 addresses reserved (251 usable per `/24`) |
+| public subnet | its route table sends `0.0.0.0/0` to an internet gateway (instance also needs a public IP) |
+| private subnet | no route to an internet gateway |
+| main route table | used by subnets with no explicit association |
+| NAT gateway | masquerade for private subnets; Mumbai: $0.056/h + $0.056/GB + $0.005/h for its IPv4 |
+| security group | stateful, per network interface; can reference other groups |
+| network ACL | stateless, per subnet |
+| S3 gateway endpoint | private path to S3, free |

@@ -1,0 +1,185 @@
+---
+title: 'S16 · Review #2 and the phase 2 gate'
+description: A cumulative check of sessions 9 to 15 from memory, mixed questions, a teach-back and retro, your first blog post, and the phase 2 gate. Build a two-tier network with a load balancer from one script, then kill a server mid-request and explain every packet.
+sidebar:
+  label: 'S16 · Review #2 + gate'
+  order: 16
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: review + blog + gate · ≈2 h, plus the blog and the gate in their own sittings">
+**recall without notes** → **mixed questions** → **teach-back and retro** → **blog #1** → **the gate**. Win: proof that you can follow a packet anywhere in phase 2's world, written up so someone else can learn from it. The [networks sheet](../sheet-networks/) is the one page to keep.
+</Aside>
+
+<Aside type="note" title="How review works">
+Same as [S08](../../p01-linux/s08-review-1/): do the recall boxes **before** opening any session or the sheet, then check, and reread only what you got wrong.
+</Aside>
+
+## Part 1 · Recall, from memory
+
+<Think id="pf-s16-recall-cidr" prompt="S09: 10.20.8.0/21. How many addresses, which is the first and last, and is 10.20.15.200 inside it? How many can AWS give to instances if it's a subnet?" revealLabel="Check">
+A `/21` leaves 11 host bits: 2,048 addresses, `10.20.8.0` to `10.20.15.255`. `10.20.15.200` is inside. As an AWS subnet, 2,048 − 5 = 2,043 usable (S15). `ipcalc 10.20.8.0/21` checks it.
+</Think>
+
+<Think id="pf-s16-recall-errors" prompt="S09, S10, S11: name the error and where it comes from for: no route at all; a firewall dropping SYNs; nothing listening on the port; a name that doesn't exist; the zone's server can't load its zone." revealLabel="Check">
+No route: `Network is unreachable`, at once, from your own kernel. Dropped SYNs: a timeout after the SYN retries (about 2 minutes by default without your own timeout). Nothing listening: `Connection refused` at once, a RST from the remote kernel. No such name: `NXDOMAIN`, with the zone's SOA in the authority section. Zone not loaded: `SERVFAIL`, passed on by the resolver.
+</Think>
+
+<Think id="pf-s16-recall-dns" prompt="S11: draw the path from 'curl api.example.com' to an address, naming every place a cached or overriding answer could come from." revealLabel="Check">
+curl → C library → nsswitch: `/etc/hosts` (an override wins here) → systemd-resolved on `127.0.0.53` (its own cache) → the configured DNS server, a recursive resolver (its cache) → if not cached: root → `com.` → `example.com.`'s authoritative servers (`aa` set). Every cache keeps an answer until its TTL runs out, including "doesn't exist" (the SOA's last field).
+</Think>
+
+<Think id="pf-s16-recall-tls" prompt="S12: list the four checks a TLS client does on a server certificate, and the error for each when it fails." revealLabel="Check">
+Chain to a trusted anchor (`unable to get local issuer certificate`, `self-signed certificate in certificate chain`); the name is in the SAN (`no alternative certificate subject name matches`); today is within the dates (`certificate has expired`); the certificate may be used for this (`unsuitable certificate purpose`, and for clients `unsupported certificate`).
+</Think>
+
+<Think id="pf-s16-recall-nft" prompt="S13: write, from memory, the nftables input chain for a server that may be pinged, accepts SSH from 10.0.0.0/24 only and HTTPS from anywhere, and lets its own outgoing connections work." revealLabel="Check">
+```
+table inet filter {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        ct state established,related accept
+        iif lo accept
+        icmp type echo-request accept
+        ip saddr 10.0.0.0/24 tcp dport 22 accept
+        tcp dport 443 accept
+    }
+}
+```
+Missed the `ct state` line? That's the one that makes outgoing connections work (S13 brick 2).
+</Think>
+
+<Think id="pf-s16-recall-lb" prompt="S14: a backend crashes. Describe what clients see from the crash until it's out of rotation, with and without option redispatch, and the settings that decide how long that is." revealLabel="Check">
+Until the health checks fail `fall` times (default 3, every `inter`, default 2 s), the server stays in rotation. Without redispatch, requests sent to it fail after the retries on the same server (3 retries, about a second apart: a 503 after about 3 s). With redispatch, the failed connection is retried on another server and the client just gets an answer. Requests already inside the server when it crashed can't be saved by either.
+</Think>
+
+<Think id="pf-s16-recall-vpc" prompt="S15: what makes a subnet public, and what two things does an instance there need to reach the internet? What does a private subnet need to reach S3 without a NAT gateway?" revealLabel="Check">
+A route table with `0.0.0.0/0` to an internet gateway makes it public. The instance also needs a public IPv4 (or IPv6) address, and security group rules that allow the traffic. A private subnet reaches S3 through a **gateway endpoint** on its route table, which is free.
+</Think>
+
+## Part 2 · Mixed questions
+
+<Quiz
+  question="A container can reach 10.0.3.7 by IP but 'curl http://db/' fails with 'Could not resolve host'. What do you check first?"
+  options={[
+    "Its /etc/resolv.conf and getent hosts db inside it",
+    'The security group on the database server',
+    'The TLS certificate presented by the database',
+  ]}
+  answer={0}
+>
+The network works (the IP answers); the name doesn't. That's resolution: the container's resolver config, search domains and `/etc/hosts`, tested the way the app resolves (`getent`). (S11)
+</Quiz>
+
+<Quiz
+  question="After moving a service behind a new load balancer, half the clients still hit the old one for hours. The DNS record's TTL was 86400. What should have happened first?"
+  options={[
+    'Flush the DNS cache on the new load balancer',
+    'Lower the TTL a day before, then make the change',
+    'Delete the old record before adding the new one',
+  ]}
+  answer={1}
+>
+Resolvers keep the old answer for up to the TTL. Lower it at least one old TTL ahead, change, then raise it again. (S11)
+</Quiz>
+
+<Quiz
+  question="A client gets 'certificate has expired', but the server's certificate is valid until next year. Most likely?"
+  options={[
+    'The intermediate certificate is missing',
+    "The client's clock is wrong",
+    'The SAN does not include the hostname',
+  ]}
+  answer={1}
+>
+"Expired" is judged against the client's clock. A missing intermediate or a wrong name produce different errors. (S12)
+</Quiz>
+
+<Quiz
+  question="Behind a NAT gateway, an app's outbound calls to a partner API time out. The partner allows only your NAT gateway's Elastic IP. Your instance's security group allows all outbound. What changed recently is most likely?"
+  options={[
+    'The NAT gateway was recreated with a new Elastic IP',
+    'The instance got a new private address after a reboot',
+    'The internet gateway was moved to another subnet',
+  ]}
+  answer={0}
+>
+Everything leaving through NAT carries the NAT gateway's public address (S13, S15). A new NAT gateway with a new Elastic IP isn't on the partner's allowlist, so their firewall drops you: a timeout.
+</Quiz>
+
+<Quiz
+  question="An app logs every request as coming from 10.0.1.1. Which change fixes it safely?"
+  options={[
+    'Switch the load balancer to layer 4 (mode tcp)',
+    'Log the X-Forwarded-For header from any source',
+    'Trust X-Forwarded-For only from the proxy address',
+  ]}
+  answer={2}
+>
+A layer 7 proxy opens its own connection, so the app sees the proxy. The header carries the client, but only the proxy's copy is trustworthy. (S14)
+</Quiz>
+
+<Quiz
+  question="nft list ruleset shows policy drop on input and a counter at the end of the chain climbing by 3 every few seconds. What does that tell you?"
+  options={[
+    'Three rules above it are failing to load',
+    'Something keeps retrying a connection that is dropped',
+    'The conntrack table is full and dropping packets',
+  ]}
+  answer={1}
+>
+The counter counts what fell through every rule. Bursts of 3 look like one client's SYN plus retries, again and again. A `tcpdump` on that port tells you who. (S10, S13)
+</Quiz>
+
+## Part 3 · Teach-back and retro
+
+<Think id="pf-s16-teachback" prompt="Explain, as if to a new teammate, everything that happens from typing https://api.example.com/books in a browser to the first byte of the response, where the app runs in a private subnet behind a load balancer. Use as many of these as fit: resolver, TTL, SYN, SAN, trust store, security group, X-Forwarded-For, route table, conntrack, health check." revealLabel="Compare with a model answer">
+*Model answer:* The browser asks the OS for the name; the OS checks `/etc/hosts`, its cache, then a recursive resolver, which walks root → `com.` → `example.com.`'s servers if it hasn't got a cached answer, and keeps the answer for the record's TTL. The browser opens TCP to the load balancer's address (SYN, SYN-ACK, ACK), allowed in by the load balancer's security group on 443. TLS: the load balancer sends its certificate chain; the browser builds a path to a root in its trust store, checks `api.example.com` is in the SAN and the dates, then they agree on keys. The load balancer reads the HTTP request, picks a backend that has passed its health checks, and opens a new connection to it across the VPC's `local` route, allowed by the app's security group because it names the load balancer's group; it adds `X-Forwarded-For` with the browser's address. The app answers, and the reply goes back the same way, each stateful filter letting it through because it belongs to a connection it already saw.
+</Think>
+
+<Think id="pf-s16-retro" prompt="Retro, honestly: which phase 2 session was hardest, which idea are you least sure of, and which hands-on did you skip? Did you run S15 in AWS, and did anything differ from the lesson?" revealLabel="Done">
+Write it, then say it in the chat too. If S15's `vpc.sh` behaved differently in real AWS than in the emulator I tested it with, paste the output: that's worth fixing in the lesson for the next person. Common slippery ideas in this phase: why replies need `ct state` (S13), referral vs answer (S11), and SAN vs CN (S12).
+</Think>
+
+## Part 4 · Blog #1
+
+Writing it up for someone else is the strongest test of understanding, and a public record of your work. Write one post, **800–1,200 words**, on one of:
+
+1. *What really happens when a server dies behind a load balancer* (S14 plus the gate below).
+2. *Following one name from my laptop to the root servers and back* (S11).
+3. *Building a private certificate authority, and the four ways TLS says no* (S12).
+
+Rules that make it good: one real capture or command output, trimmed and explained line by line; one mistake you made and how you found it; one primary source, linked and quoted; and nothing from a real system: lab addresses only, no IPs, account numbers, keys or hostnames of your own. Post it where you like (your own site, dev.to, Hashnode), then send me the link and I'll review it like a pull request.
+
+## Part 5 · The phase 2 gate
+
+### Gate A · Build a two-tier network from one script
+
+Write `~/gate2/gate2.sh up|down` yourself, using S09–S14 (you may read them; don't copy `lb-lab.sh` whole). Draw the addresses on paper first. It builds, in network namespaces:
+
+- **Public tier:** a `client`, and the load balancer `lb`.
+- **Private tier:** `app1` and `app2`, each running `echo.py` from S14 on port 80, reachable **only** through `lb`.
+- **HAProxy on `lb`** at layer 7: round robin, HTTP health checks, `option redispatch`, `option forwardfor`, and timeouts set.
+- **nftables on each app:** policy drop; replies, loopback, and port 80 **only from `lb`'s address** allowed.
+
+It must be idempotent (second run prints only `done`), `shellcheck`-clean, and `down` must leave nothing behind (`ip netns list` empty, no units left).
+
+**Pass when:** requests from `client` alternate between the apps; `client` can't reach either app directly; `app1` can't reach `app2:80` (that's what the app firewall is for; prove it); stopping one app gives no errors to a request loop; and you can explain every line in the chat. Stretch: serve HTTPS on the frontend with a certificate from your S12 CA, and give the apps names with your S11 DNS lab.
+
+### Gate B · Kill a server mid-request
+
+1. Start two captures on `lb`, written to files: one on the interface facing `client`, one on the interface facing `app2` (`tcpdump -n -i IF -w FILE.pcap 'tcp port 80'`).
+2. Send a request that `app2` will get, to `/slow` (it takes 5 seconds).
+3. About 1.5 seconds in, kill `app2`'s process with **SIGKILL**.
+4. Keep the captures running ten more seconds, then stop them and read them back with `tcpdump -n -r FILE.pcap`.
+
+Then, in the chat, paste both captures (trimmed of nothing) and HAProxy's log line for that request, and explain **every packet**: which are your request and which are health checks, what each side sent when the process died and why it was that, what status the client got and why that status and not a 503, what the log's termination code means, what the health checks look like before and after, and what would (and would not) have made the client's experience better.
+
+**Pass when:** every packet is accounted for and every "why" is right. I'll ask follow-up questions; answering them from the captures, not from memory, is the point.
+
+When both parts pass, phase 2 is done. `sudo ~/gate2/gate2.sh down` afterwards.
+
+**Next:** Phase 3, Go for platform work. S17, Go for a Kotlin developer: types, errors as values, packages and modules, compared with what you already know, ending with a small program that reads this machine's routes and sockets.
