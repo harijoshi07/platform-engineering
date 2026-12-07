@@ -1,0 +1,378 @@
+---
+title: 'S30 · CI design'
+description: "Run GitHub Actions workflows on your own machine with act, then design a pipeline: fast checks in parallel, a matrix build, a cache per job that survives GitHub's rules, artifacts built once and checked by digest, and a speed budget measured step by step."
+sidebar:
+  label: 'S30 · CI design'
+  order: 30
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**run a workflow locally** → **stages and order** → **caching** → **artifacts, built once**. Win: S21's workflow finally runs (and fails first, for a reason worth knowing), and its redesign gives a warm run where vet, the race-enabled tests and both builds each take under half a second.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s30-recall-wf" prompt="S21: in a GitHub Actions workflow, what are on:, jobs:, needs: and permissions: for, and what does a job run on?" revealLabel="Check">
+`on:` says which events start the workflow (push to `main`, `v*` tags, pull requests). `jobs:` are units that each run on a fresh machine, the **runner** (`runs-on: ubuntu-latest`), as a list of steps. Jobs run in parallel unless `needs:` makes one wait for others (and skip if they fail). `permissions:` limits what the job's token may do; `contents: read` unless a job needs more. ([S21](../../p03-go/s21-testing-and-shipping/))
+</Think>
+
+<Think id="pf-s30-recall-cache" prompt="S21 and S27: where does Go keep compiled packages between builds, and why did a podman build with COPY go.mod before COPY . go faster on the second run?" revealLabel="Check">
+In the build cache, `go env GOCACHE` (`~/.cache/go-build`), keyed by the inputs of each compile; modules go to `GOMODCACHE` (`~/go/pkg/mod`). Image layers are cached by the instruction and the files it copies: if `go.mod` didn't change, the layer after `COPY go.mod` is reused, and only the steps after the first change run again. Today: the same idea across CI runs, which start on empty machines.
+</Think>
+
+## The problem
+
+S21 wrote a workflow and never ran it: the course doesn't create runs on your GitHub. That leaves the usual questions open. Does it work? How long does it take? What happens on the second run? Where would it be slow when the project grows? Fowler's article on continuous integration puts the stakes plainly: "The whole point of Continuous Integration is to provide rapid feedback. Nothing sucks the blood of Continuous Integration more than a build that takes a long time."
+
+Today you run GitHub Actions workflows on the lab VM with **act**, which reads `.github/workflows/` and runs each job in a container, and use it to design a pipeline and measure it.
+
+## Brick 1 · Run a workflow locally
+
+`act` is a single Go binary. Install it as S27 installed trivy, a pinned release checked against its published checksum (release v0.2.97 from `github.com/nektos/act/releases`):
+
+```
+$ grep ' act_Linux_arm64.tar.gz$' checksums.txt | sha256sum -c
+act_Linux_arm64.tar.gz: OK
+```
+
+act talks to a container engine through the Docker API, which podman also serves on a socket (`systemctl --user enable --now podman.socket`, done in S27). Each job needs an image standing in for GitHub's `ubuntu-latest` runner. GitHub's is a full Ubuntu with dozens of tools; this one is the smallest that works, and the two fixes in it are both things the runs below taught me:
+
+```dockerfile
+# A small stand-in for GitHub's ubuntu-latest runner, for act on podman.
+FROM docker.io/library/node:24-bookworm-slim
+# podman's copy API won't write through the /var/run -> /run symlink that act uses.
+RUN rm /var/run && mkdir -p /var/run
+# ubuntu-latest has a C compiler; go test -race needs one (cgo).
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc libc6-dev >/dev/null && rm -rf /var/lib/apt/lists/*
+```
+
+`podman build -t localhost/act-runner:24 .` (434 MB). Then tell act to use it, in `~/.actrc`:
+
+```
+-P ubuntu-latest=localhost/act-runner:24
+--container-daemon-socket -
+--artifact-server-path /home/lima.guest/s30/artifacts
+--pull=false
+```
+
+And in the shell: `export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock TZ=UTC` (act's artifact server, brick 4, fails on machines whose clock isn't set to UTC). Now copy S21's `netpeek`, with its `.github/workflows/ci.yml`, into `~/s30/netpeek`, commit it, and run what a push to `main` would run:
+
+```
+$ act push
+…
+[ci/test]   ✅  Success - Main go vet ./... [5.009875786s]
+[ci/test] ⭐ Run Main go test -race ./...
+[ci/test]   | go: -race requires cgo; enable cgo by setting CGO_ENABLED=1
+[ci/test]   ❌  Failure - Main go test -race ./... [142.513862ms]
+[ci/test] exitcode '2': failure
+[ci/test] ⭐ Run Complete job
+[ci/test]   ✅  Success - Complete job
+[ci/test] 🏁  Job failed
+Error: Job 'test' failed
+```
+
+(That's with a runner image *without* the `gcc` line. The very first run also spent 32.9 s in `setup-go`, downloading Go; act keeps it for later runs, as GitHub's runners keep common versions preinstalled.) The race detector is built on C code, so `go test -race` needs cgo, and cgo needs a C compiler; the Go tool turns cgo off when it can't find one. GitHub's runner has `gcc`, so this exact workflow would pass there. The lesson isn't about Go: **the runner image is part of your pipeline**. A pipeline that works only because of what happens to be installed on someone else's machine breaks when that machine changes. With `gcc` in the runner, two runs in a row:
+
+```
+=== run 1
+[ci/test]   ✅  Success - Main go vet ./... [5.084744377s]
+[ci/test]   ✅  Success - Main go test -race ./... [9.19688507s]
+=== run 2
+[ci/test]   ✅  Success - Main go vet ./... [190.228786ms]
+[ci/test]   ✅  Success - Main go test -race ./... [159.699105ms]
+[ci/test]   | ok  	netpeek	(cached)
+[ci/test]   | ok  	netpeek/procnet	(cached)
+```
+
+(Lines picked from the full log.) `setup-go` saves Go's build cache at the end of a job and restores it at the start of the next. The second time, nothing needs compiling, and `go test` doesn't even run the tests: its cache knows the code, the test binary and the files the tests read (`testdata/`) haven't changed, so it reports the old result as `(cached)`. That's correct here. A test that depends on something outside those inputs (the network, the clock) should run with `-count=1`.
+
+## Brick 2 · Stages and order
+
+S21's workflow is one job doing everything in a line, with the release build only on tags. A better design follows three rules.
+
+**Cheapest, most informative checks first, in parallel.** Formatting and `vet` take seconds and catch silly mistakes; tests take longer. Separate jobs with no `needs` between them run at the same time and *both* report: you learn about the vet failure and the test failure in one go.
+
+**Build once, after the checks, for every target.** A `needs: [lint, test]` job builds; a **matrix** runs it once per value, here per CPU architecture.
+
+**Check what was built, not something like it.** The last job downloads the binaries the build made and runs one.
+
+```yaml
+# Fast feedback first, build once, and keep exactly what was built.
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true # a newer push to the same branch makes this run pointless
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false # one shared key would be clobbered or frozen: cache per job instead
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-${{ runner.os }}-lint-${{ hashFiles('go.mod', 'go.sum') }}-${{ github.sha }}
+          restore-keys: go-${{ runner.os }}-lint-${{ hashFiles('go.mod', 'go.sum') }}-
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false # one shared key would be clobbered or frozen: cache per job instead
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-${{ runner.os }}-test-${{ hashFiles('go.mod', 'go.sum') }}-${{ github.sha }}
+          restore-keys: go-${{ runner.os }}-test-${{ hashFiles('go.mod', 'go.sum') }}-
+      - run: go test -race ./...
+
+  build:
+    needs: [lint, test] # nothing is built from a commit that failed either
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false # one shared key would be clobbered or frozen: cache per job instead
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-${{ runner.os }}-build-${{ matrix.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ github.sha }}
+          restore-keys: go-${{ runner.os }}-build-${{ matrix.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-
+      - name: build
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p dist
+          go build -trimpath -ldflags "-s -X main.version=${GITHUB_SHA::12}" -o "dist/netpeek-linux-$GOARCH" .
+          sha256sum dist/*
+      - uses: actions/upload-artifact@v4 # v4: the newest that act can run locally (on GitHub, v7 works the same here)
+        with:
+          name: netpeek-linux-${{ matrix.arch }}
+          path: dist/
+          retention-days: 7
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: netpeek-linux-*
+          merge-multiple: true
+          path: dist
+      - run: sha256sum dist/*
+      - name: run the binary for this runner's CPU
+        run: |
+          arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+          chmod +x "dist/netpeek-linux-$arch"
+          "dist/netpeek-linux-$arch" -version
+```
+
+What each part is for:
+
+- `concurrency` with `cancel-in-progress`: push twice to a branch and the first run is cancelled. Nobody needs its answer any more.
+- `timeout-minutes`: a hung test stops a job after minutes, not GitHub's default of six hours.
+- `strategy.matrix.arch` makes `build` two jobs, `build (amd64)` and `build (arm64)`, run in parallel. A matrix can have several keys (Go versions × operating systems), and the job count is the product.
+- `${GITHUB_SHA::12}` stamps each binary with the commit it came from (bash's substring: the first 12 characters).
+
+`actionlint` passes. Before reading on, think about the order.
+
+<Think id="pf-s30-think-order" prompt="Why does build wait for both lint and test, when it doesn't use anything they produce? What would you lose by letting it start at the same time?" revealLabel="Check">
+Nothing it builds is worth keeping if the checks fail, so starting it early only spends runner time on artifacts you'll throw away, and on a busy team, runner minutes are shared and billed. More importantly, an artifact only exists for commits that passed: anything downstream (S31's deploys) can take "there is an artifact" to mean "this passed the checks". The cost is the build's time added to the critical path, which caching (brick 3) keeps small.
+</Think>
+
+## Brick 3 · Caching
+
+A CI job starts on an empty machine, so without a cache every run compiles everything from nothing. The first version of the workflow above used `setup-go`'s built-in cache. It restores and saves one cache, under one key, for every job that uses `setup-go`: `setup-go-Linux-arm64-ubuntu20-go-1.27.4-cb6e2dd3…`, where the hash comes from the dependency file. Lint, test and both builds all share it. In act's log, every job restores that key and every job saves it again, last writer wins:
+
+```
+[ci/build-2]   | Cache saved with the key: setup-go-Linux-arm64-ubuntu20-go-1.27.4-cb6e2dd33f176d4b2e8785f61f7afeb263f7725d3645b635f530f4e04fe351a9
+[ci/build-1]   | Cache saved with the key: setup-go-Linux-arm64-ubuntu20-go-1.27.4-cb6e2dd33f176d4b2e8785f61f7afeb263f7725d3645b635f530f4e04fe351a9
+```
+
+The amd64 build saved last, overwriting the arm64 build's compiled packages, so in the next run the arm64 build compiled everything again (6.0 s instead of under half a second). GitHub is different, and worse: "You cannot change the contents of an existing cache." The first job to save a key wins; every later save of that key is refused. And since the key only changes when the dependency file does, that first cache, from whichever job finished first, is restored by every job on every run for as long as the dependencies stay the same, while the code moves on.
+
+The fix is to give each job its own key, and give *each run* a new one:
+
+```yaml
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-${{ runner.os }}-lint-${{ hashFiles('go.mod', 'go.sum') }}-${{ github.sha }}
+          restore-keys: go-${{ runner.os }}-lint-${{ hashFiles('go.mod', 'go.sum') }}-
+```
+
+The key ends in the commit, so every run saves a fresh cache that nobody else wrote. At the start of a run the exact key doesn't exist yet, and GitHub falls back to `restore-keys`: "these keys will be checked sequentially for partial matches", taking the most recent cache with that prefix, which is the previous run's. Old caches don't pile up forever: "GitHub will remove any cache entries that have not been accessed in over 7 days", within a limit of 10 GB per repository. The job name (and the arch, for the matrix) in the key keeps jobs from restoring each other's.
+
+Measured with act: the first run with an empty cache, then a second run of the same commit:
+
+| Step | Run 1 (empty cache) | Run 2 (warm) |
+|---|---|---|
+| lint: `go vet ./...` | 9.86 s | 0.46 s |
+| test: `go test -race ./...` | 15.99 s | 0.29 s |
+| build (amd64) | 7.55 s | 0.34 s |
+| build (arm64) | 7.23 s | 0.38 s |
+| restoring the cache | 0.46–0.56 s (nothing found) | 0.95–1.12 s |
+
+From the logs:
+
+```
+== run 1
+[ci/lint]   | Cache not found for input keys: go-Linux-lint-cb6e2dd33f176d4b2e8785f61f7afeb263f7725d3645b635f530f4e04fe3
+[ci/build-2]   | Cache not found for input keys: go-Linux-build-arm64-cb6e2dd33f176d4b2e8785f61f7afeb263f7725d3645b635f5
+== run 2
+[ci/lint]   | Cache restored from key: go-linux-lint-cb6e2dd33f176d4b2e8785f61f7afeb263f7725d3645b635f530f4e04fe351a9-45
+[ci/build-2]   | Cache restored from key: go-linux-build-arm64-cb6e2dd33f176d4b2e8785f61f7afeb263f7725d3645b635f530f4e04
+```
+
+A cache is a bet that restoring is cheaper than redoing. Restoring took about a second; compiling took 7–16. For a project with heavy dependencies (Dristi's Gradle and npm downloads), the gap is much bigger. What *not* to cache: anything a job must produce fresh (the build output itself, test reports), and anything with secrets in it.
+
+**The speed budget.** Fowler: "For most projects, however, the XP guideline of a ten minute build is perfectly within reason." The time that matters is the **critical path**, the longest chain of `needs`: here the slower of lint and test, then build, then smoke. On act most of the wall time is container setup (a run took 1 min 9 s with every step warm), and GitHub adds its own wait for a free runner. So set the budget for the whole run, measure each step as above, and spend effort on the longest step on the critical path, nothing else. Make it visible: a run that creeps from 4 to 9 minutes over a few months is something nobody notices until it's too late to be cheap to fix.
+
+## Brick 4 · Artifacts, built once
+
+Each job runs on its own machine, so files don't pass between jobs by themselves. `upload-artifact` stores files from a job with the run; `download-artifact` fetches them in a later one. The rule that matters: **build once, then use those exact bytes everywhere after**, for tests, for staging, for production. Rebuilding for each stage can produce different bytes (a newer base image, a dependency resolved again, a different toolchain), and then you deploy something nobody tested. The digests show it held:
+
+```
+[ci/build-2]   | 1579bad03b4b1b8615273128db558a3197d3d8f2960eedcadc6d1825155dd7b5  dist/netpeek-linux-arm64
+[ci/build-1]   | afc3535620b8d0c387060d1c753a453002eadcc9cc865b669bd94952fa4905bb  dist/netpeek-linux-amd64
+[ci/smoke  ]   | afc3535620b8d0c387060d1c753a453002eadcc9cc865b669bd94952fa4905bb  dist/netpeek-linux-amd64
+[ci/smoke  ]   | 1579bad03b4b1b8615273128db558a3197d3d8f2960eedcadc6d1825155dd7b5  dist/netpeek-linux-arm64
+[ci/smoke  ] ⭐ Run Main run the binary for this runner's CPU
+[ci/smoke  ]   | netpeek 45db0f8c57af
+```
+
+The smoke job ran the arm64 binary (this runner is arm64; on GitHub's it would pick amd64), stamped with the commit. For a container image, the same rule says: build the image once, push it, and deploy it by its **digest** (S25), never by rebuilding or by a tag that might move.
+
+Two act-specific notes, both found the hard way. `upload-artifact@v7`, the current version on GitHub, failed under act: act's artifact server rejected a field (`mime_type`) that v7 sends, and the step retried five times over a minute and a half. v4 works with act and does the same job here, so the workflow uses v4; on GitHub, use the current major. And the artifact server's links failed as "expired" until act ran with `TZ=UTC`. A local stand-in for a CI service is worth having, but it's an imitation, and its differences are part of what you learn.
+
+<Think id="pf-s30-think-dristi" prompt="Dristi's image workflow builds and pushes the image on every push to main that touches backend/ or web/, with no tests first. Using today's rules, what would you change, in what order?" revealLabel="Check">
+Add a test job (Gradle tests, the web app's lint and tests) and make the image job `needs:` it, so only commits that passed become images. Cache Gradle's and npm's downloads per job, keyed on their lock files plus the commit, so the tests stay fast. Keep building the image once, tagged with the commit SHA, and have the deploy use that image's digest. Add `concurrency` so a newer push cancels an older run, `timeout-minutes` on every job, and (from S27) a scan step and a weekly `schedule:`.
+</Think>
+
+## 📖 Primary source
+
+Martin Fowler, [*Continuous Integration*](https://martinfowler.com/articles/continuousIntegration.html): the sections "Practices of Continuous Integration" (especially *Keep the Build Fast* and *Fix Broken Builds Immediately*) and "Benefits". About 30 minutes. Then GitHub's [*Dependency caching reference*](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching): *Cache key matching* and *Usage limits and eviction policy*.
+
+## Hands-on
+
+<Steps>
+
+1. Install act (checksum first), build the runner image without the `gcc` line, write `~/.actrc`, and run S21's workflow: see the `-race requires cgo` failure yourself. Add `gcc`, rebuild, run twice, and find the `(cached)` lines.
+
+2. Run once more with `-count=1` added to the test command. How long does the test step take now, warm, and why?
+
+3. Write the new `ci.yml` (first with `setup-go`'s cache, as in brick 3's first version), `actionlint` it, and run it twice. In the logs, find which job's cache each job restored, and which one ended up saved.
+
+4. Switch to a cache per job and run twice, after `rm -rf ~/.cache/actcache` (act's cache store). Fill in your own version of the table. Then change one line of `main.go` and run again: which `restore-keys` match does each job find, and how long do vet, test and build take?
+
+5. Break `gofmt` on purpose (an extra space in an indent) and run. Which jobs run, which are skipped, and what's the total time? Then break a test instead. Then both at once: do you see both failures in one run?
+
+6. Add a second matrix key, `go: ['1.27.x', 'stable']`, used as setup-go's `go-version` in `build`. How many build jobs run? What has to change in the cache key and the artifact name so they don't collide?
+
+7. Write down a speed budget for netpeek's pipeline (the time, and what you'd cut first if it's exceeded). Then read Dristi's `image.yml` and write the changes from the Think box above as a plan; make them when you're next working in the Dristi repo.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="lint and test are separate jobs with no needs: between them. What does that buy you?"
+  options={[
+    'They share one runner and so one cache',
+    'They run at once, and both failures show',
+    'GitHub bills parallel jobs at a lower rate',
+  ]}
+  answer={1}
+>
+Jobs without `needs` start together on separate runners. The run takes as long as the slower one, not the sum, and if both fail you see both failures in one run instead of fixing one and waiting to discover the other.
+</Quiz>
+
+<Quiz
+  question="Why does the cache key end in the commit SHA, with restore-keys set to everything before it?"
+  options={[
+    'A saved cache can never change; this saves a new one each run',
+    'GitHub refuses cache keys that do not include the commit SHA',
+    'The SHA makes the cache private to the author of each commit',
+  ]}
+  answer={0}
+>
+GitHub caches are immutable: the first save of a key wins. A key with the commit in it is new on every run, so every run can save its up-to-date cache, and `restore-keys` finds the most recent one with the same prefix at the start of the next run.
+</Quiz>
+
+<Quiz
+  question="Staging tested an image built from commit abc123. For production, the pipeline rebuilds from abc123. What's the risk?"
+  options={[
+    'None: the same commit always gives the same bytes',
+    'The production build will be slower than staging',
+    'Production may run different bytes nobody tested',
+  ]}
+  answer={2}
+>
+A rebuild can pull a newer base image or resolve dependencies differently, so the same commit can give a different image. Build once, record the digest, and promote that exact artifact through every stage.
+</Quiz>
+
+<Quiz
+  question="In CI, go test prints ok netpeek (cached) and takes 0.2 s. What happened?"
+  options={[
+    'Nothing they depend on changed, so the result is reused',
+    'The tests were skipped because the cache is stale',
+    'The tests ran, and Go only cached their output text',
+  ]}
+  answer={0}
+>
+Go's test cache keys a result on the test binary and the files and environment variables the tests read. The restored `GOCACHE` had a result for identical inputs, so Go reported it without running the tests. Use `-count=1` for tests that depend on things outside those inputs.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s30-teachback" prompt="Explain to a teammate, in 5–6 sentences, how you'd design CI for a service, using: runner image, parallel jobs, needs, matrix, cache key, restore-keys, artifact, digest, critical path." revealLabel="Compare with a model answer">
+*Model answer:* Treat the runner image as part of the pipeline: know what the jobs rely on being installed, because "it passed on CI" means "it passed on that machine". Run the cheap checks (formatting, vet, unit tests) as parallel jobs so a broken commit is reported in the time of the slowest one, and make the build `needs:` all of them so only commits that passed produce anything. Build each target once, with a matrix for architectures or versions, and upload the results as artifacts; every later stage downloads those and checks them by digest, so what's deployed is what was tested. Give each job its own cache, keyed on the lock files plus the commit, with `restore-keys` on the prefix, because GitHub caches can't be overwritten and a shared key goes stale. Finally, set a budget for the run, watch the critical path (the longest chain of `needs`), and speed up the longest step on it first.
+</Think>
+
+**Next:** S31, deploy strategies by hand: rolling, blue-green and canary releases with Caddy in front of two versions of a service, and what each costs when the new version is bad.
