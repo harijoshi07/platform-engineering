@@ -79,7 +79,7 @@ export default defineConfig({
         { label: 'Reference', items: [{ autogenerate: { directory: 'reference' } }] },
         { label: 'Junior to senior', items: [{ autogenerate: { directory: 'road' } }] },
         { label: 'Phase 1 · Linux, properly', collapsed: true, items: [{ autogenerate: { directory: 'platform/p01-linux' } }] },
-        // { label: 'Phase 2 · Networks for operators', collapsed: true, items: [{ autogenerate: { directory: 'platform/p02-networks' } }] },  // uncomment when its first session lands
+        { label: 'Phase 2 · Networks for operators', collapsed: true, items: [{ autogenerate: { directory: 'platform/p02-networks' } }] },
         // { label: 'Phase 3 · Go for platform work', collapsed: true, items: [{ autogenerate: { directory: 'platform/p03-go' } }] },  // uncomment when its first session lands
         // { label: 'Phase 4 · Containers from scratch', collapsed: true, items: [{ autogenerate: { directory: 'platform/p04-containers' } }] },  // uncomment when its first session lands
         // { label: 'Phase 5 · Delivery pipelines', collapsed: true, items: [{ autogenerate: { directory: 'platform/p05-delivery' } }] },  // uncomment when its first session lands

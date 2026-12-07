@@ -1,0 +1,337 @@
+---
+title: 'S09 · Subnets, routes and CIDR'
+description: What an IP address and a prefix length really say, how a machine decides where to send a packet, ARP, TTL, and a tiny network of two subnets and a router built from network namespaces, broken and fixed three ways.
+sidebar:
+  label: 'S09 · Subnets, routes, CIDR'
+  order: 9
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**addresses and prefixes** → **the routing table** → **next door: ARP** → **a network of your own**. Win: you build two subnets and a router inside one VM, make a ping fail three different ways, and know from the error which way it failed.
+</Aside>
+
+<Aside type="note" title="Phase 2 · Networks for operators">
+Eight sessions on how packets really move: subnets and routes (today), TCP, DNS, TLS, firewalls and NAT, load balancing, cloud networks, then review. The phase gate: a private two-tier network of VMs behind a load balancer, where you kill a server mid-request and explain every packet.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s09-recall-private" prompt="Dristi lesson 1: name the three private address blocks, and say why millions of homes can all use 192.168.1.x at the same time." revealLabel="Check">
+`10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` (RFC 1918). Private addresses only mean something inside their own network; routers outside are expected to filter them out, and NAT on each home router swaps them for the one public address on the way out. ([Dristi lesson 1](../../../lessons/0001-why-your-laptop-is-not-a-server/))
+</Think>
+
+<Think id="pf-s09-recall-subnet" prompt="Dristi lesson 4: where did your EC2 instance's private address come from?" revealLabel="Check">
+"from the CIDR range of the subnet": the instance lives in a subnet of the default VPC, and AWS picked a free address in that subnet's range. Today you'll see what a "CIDR range" actually is. ([Dristi lesson 4](../../../lessons/0004-renting-a-computer/))
+</Think>
+
+## The problem
+
+`ping` fails. Is the other machine down? Is there no path to it? Is there a path there but none back? Is a firewall dropping it? These have different fixes, and from the outside they all look like "it doesn't work". An operator reads the difference from the error message and two commands. That needs a picture of how a packet decides where to go, and today you build one small enough to hold in your head.
+
+## Brick 1 · An address and a prefix
+
+An IPv4 address is 32 bits, written as four numbers from 0 to 255: `192.168.5.15`. On its own it says nothing about which machines are its neighbours. That's the job of the **prefix length**, the `/24` in `192.168.5.15/24`: the first 24 bits name the **network**, the remaining 8 name the **host** inside it.
+
+```
+192.168.5.15/24
+11000000.10101000.00000101 . 00001111
+└────── network: 24 bits ──┘ └ host ┘
+```
+
+Everything with the same first 24 bits, `192.168.5.0` to `192.168.5.255`, is on the same network. `ipcalc` does the arithmetic (`sudo dnf install -y ipcalc`):
+
+```console
+$ ipcalc 192.168.5.15/24
+Address:	192.168.5.15
+Network:	192.168.5.0/24
+Netmask:	255.255.255.0 = 24
+Broadcast:	192.168.5.255
+
+Address space:	Private Use
+HostMin:	192.168.5.1
+HostMax:	192.168.5.254
+Hosts/Net:	254
+```
+
+The first address names the network itself and the last is the **broadcast** address (to everyone on it), so a /24 has 256 − 2 = 254 usable host addresses. The **netmask** `255.255.255.0` is the same /24 written as 24 one-bits.
+
+This notation is **CIDR**, Classless Inter-Domain Routing. Before it, networks came in three fixed sizes; CIDR let a prefix be any length: "prefixes may be defined to describe any power of two-sized block of between one and 2^32 end system addresses" ([RFC 4632](https://www.rfc-editor.org/rfc/rfc4632)). One more bit of prefix halves the block:
+
+| Prefix | Addresses | Usable hosts | Typical use |
+|---|---|---|---|
+| `/16` | 65,536 | 65,534 | a whole cloud VPC |
+| `/24` | 256 | 254 | one subnet, one home network |
+| `/26` | 64 | 62 | a small subnet |
+| `/32` | 1 | (one host) | a single address, as in a firewall rule |
+
+Splitting a range is just adding bits:
+
+```console
+$ ipcalc -S 26 10.0.0.0/24
+[Split networks]
+Network:	10.0.0.0/26
+Network:	10.0.0.64/26
+Network:	10.0.0.128/26
+Network:	10.0.0.192/26
+```
+
+That's how a cloud network is planned: one big range for the VPC, carved into subnets (S15). (AWS keeps 5 addresses per subnet, not 2; S15 covers why.)
+
+## Brick 2 · The routing table
+
+Every machine with an IP address has a **routing table**: a list of "to reach *this* range, send it *there*". The practice machine's:
+
+```console
+$ ip -br addr
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+eth0             UP             192.168.5.15/24 fe80::5055:55ff:feae:6571/64
+$ ip route
+default via 192.168.5.2 dev eth0 proto dhcp src 192.168.5.15 metric 200
+192.168.5.0/24 dev eth0 proto kernel scope link src 192.168.5.15 metric 200
+```
+
+Two kinds of route:
+
+- `192.168.5.0/24 dev eth0 … scope link`: **directly connected**. The kernel added it (`proto kernel`) the moment `eth0` got a /24 address. Anything in this range is a neighbour, reachable straight out of `eth0`.
+- `default via 192.168.5.2`: everything else goes to the **gateway** `192.168.5.2`, a router that knows more. `default` "is equivalent to IP 0/0" ([ip-route(8)](https://man7.org/linux/man-pages/man8/ip-route.8.html)): a prefix of length zero matches every address.
+
+When several routes match, the most specific wins: "Forwarding in the Internet is done on a longest-match basis" (RFC 4632). `192.168.5.2` matches both the /24 and the /0; the /24 is longer, so it's sent directly. `ip route get` asks the kernel to decide for you:
+
+```console
+$ ip route get 1.1.1.1
+1.1.1.1 via 192.168.5.2 dev eth0 src 192.168.5.15 uid 502
+$ ip route get 192.168.5.2
+192.168.5.2 dev eth0 src 192.168.5.15 uid 502
+```
+
+`via` means "hand it to that router". No `via` means "it's right here on the wire". (Lima gave this VM a private network of its own, `192.168.5.0/24`, with Lima as the router; on EC2 it's the VPC router, and at home your Wi-Fi router.)
+
+## Brick 3 · Next door: ARP, and the hop count
+
+Routing picks the next machine by **IP address**, but a frame on an Ethernet wire is addressed by **MAC address**, the hardware address of a network card. The **Address Resolution Protocol** fills the gap: it "is used to convert between Layer2 hardware addresses and IPv4 protocol addresses on directly connected networks" ([arp(7)](https://man7.org/linux/man-pages/man7/arp.7.html)). The machine shouts "who has 192.168.5.2?" to everyone on the wire, the owner answers with its MAC, and the answer is cached:
+
+```console
+$ ip neigh
+192.168.5.2 dev eth0 lladdr 5a:94:ef:e4:0c:dd REACHABLE
+```
+
+The key idea: **for a packet to a far-away address, the machine ARPs for the gateway, not for the destination.** The IP header says "to 1.1.1.1" the whole way; the MAC address changes at every hop. You'll see this with your own eyes in brick 4.
+
+Every IP packet also carries a **TTL** (time to live), a hop counter: "every module that processes a datagram must decrease the TTL by at least one", and "If this field contains the value zero, then the datagram must be destroyed" ([RFC 791](https://www.rfc-editor.org/rfc/rfc791)). It stops packets looping forever. Linux sends with TTL 64, so a reply arriving with `ttl=63` came through one router. `tracepath` and `traceroute` use the TTL on purpose: send with TTL 1, 2, 3…, and each router that destroys the packet reports back, revealing the path.
+
+## Brick 4 · A network of your own
+
+You can build a whole network inside one VM. A **network namespace** "is logically another copy of the network stack, with its own routes, firewall rules, and network devices" ([ip-netns(8)](https://man7.org/linux/man-pages/man8/ip-netns.8.html)): to the programs inside it, it looks like a separate machine. **veth** devices are virtual network cables: "always created in interconnected pairs" ([veth(4)](https://man7.org/linux/man-pages/man4/veth.4.html)); what goes in one end comes out the other. (Phase 4 shows that every container gets exactly this: its own namespace and one end of a veth pair.)
+
+The plan: two subnets, joined by a router.
+
+```
+  red                    router                    blue
+ 10.0.1.10/24 ──veth── 10.0.1.1 | 10.0.2.1 ──veth── 10.0.2.10/24
+  (subnet 10.0.1.0/24)              (subnet 10.0.2.0/24)
+```
+
+```bash
+sudo ip netns add red
+sudo ip netns add blue
+sudo ip netns add router
+sudo ip link add red-r type veth peer name r-red      # cable red <-> router
+sudo ip link add blue-r type veth peer name r-blue    # cable blue <-> router
+sudo ip link set red-r netns red
+sudo ip link set r-red netns router
+sudo ip link set blue-r netns blue
+sudo ip link set r-blue netns router
+sudo ip -n red addr add 10.0.1.10/24 dev red-r
+sudo ip -n router addr add 10.0.1.1/24 dev r-red
+sudo ip -n router addr add 10.0.2.1/24 dev r-blue
+sudo ip -n blue addr add 10.0.2.10/24 dev blue-r
+for ns in red blue router; do sudo ip -n $ns link set lo up; done
+sudo ip -n red link set red-r up
+sudo ip -n blue link set blue-r up
+sudo ip -n router link set r-red up
+sudo ip -n router link set r-blue up
+```
+
+`ip -n red …` runs an `ip` command inside `red`; `sudo ip netns exec red cmd` runs any command there. Red's view of the world:
+
+```console
+$ sudo ip -n red route
+10.0.1.0/24 dev red-r proto kernel scope link src 10.0.1.10
+$ sudo ip netns exec red ping -c1 10.0.1.1
+64 bytes from 10.0.1.1: icmp_seq=1 ttl=64 time=0.056 ms
+$ sudo ip netns exec red ping -c1 10.0.2.10
+ping: connect: Network is unreachable
+```
+
+**Failure 1: no route.** Red knows only its own subnet. For `10.0.2.10` no route matches, not even a default, so the kernel refuses at once: `Network is unreachable`, without sending anything. Give red a default route via the router:
+
+```console
+$ sudo ip -n red route add default via 10.0.1.1
+$ sudo ip netns exec red ping -c2 -W1 10.0.2.10
+2 packets transmitted, 0 received, 100% packet loss, time 1049ms
+```
+
+**Failure 2: silence.** Now the packets leave, and nothing comes back. Two reasons, stacked. First, a Linux box doesn't pass packets between its interfaces unless told to: `ip_forward` is "Forward Packets between interfaces", "Default: 0 (disabled)" ([kernel docs: ip-sysctl](https://docs.kernel.org/networking/ip-sysctl.html)). I turned it on in the router and listened there with `tcpdump`, which prints every packet an interface sees:
+
+```console
+$ sudo ip netns exec router sysctl -w net.ipv4.ip_forward=1
+net.ipv4.ip_forward = 1
+$ sudo ip netns exec router tcpdump -n -i any icmp
+17:04:21.783162 r-red In  IP 10.0.1.10 > 10.0.2.10: ICMP echo request, id 6303, seq 1, length 64
+17:04:21.783172 r-blue Out IP 10.0.1.10 > 10.0.2.10: ICMP echo request, id 6303, seq 1, length 64
+```
+
+Requests come **in** from red and go **out** to blue, but no reply. Blue received the ping and wants to answer `10.0.1.10`, yet blue's only route is its own subnet. Every packet needs a route **there** and a route **back**:
+
+```console
+$ sudo ip -n blue route add default via 10.0.2.1
+$ sudo ip netns exec red ping -c1 10.0.2.10
+64 bytes from 10.0.2.10: icmp_seq=1 ttl=63 time=0.017 ms
+$ sudo ip netns exec red tracepath -n 10.0.2.10
+ 1?: [LOCALHOST]                      pmtu 1500
+ 1:  10.0.1.1                                              0.184ms
+ 1:  10.0.1.1                                              0.019ms
+ 2:  10.0.2.10                                             0.020ms reached
+     Resume: pmtu 1500 hops 2 back 2
+```
+
+`ttl=63`: one router on the way. `tracepath` shows the path: router, then blue.
+
+**ARP, seen.** I emptied red's neighbour cache and watched red's cable with `tcpdump -e` (show MAC addresses), during one ping:
+
+```console
+$ sudo ip netns exec red tcpdump -n -e -i red-r
+5a:58:5f:c6:58:3e > Broadcast, ethertype ARP (0x0806), length 42: Request who-has 10.0.1.1 tell 10.0.1.10, length 28
+6e:f8:9c:84:19:24 > 5a:58:5f:c6:58:3e, ethertype ARP (0x0806), length 42: Reply 10.0.1.1 is-at 6e:f8:9c:84:19:24, length 28
+5a:58:5f:c6:58:3e > 6e:f8:9c:84:19:24, ethertype IPv4 (0x0800), length 98: 10.0.1.10 > 10.0.2.10: ICMP echo request, id 6382, seq 1, length 64
+6e:f8:9c:84:19:24 > 5a:58:5f:c6:58:3e, ethertype IPv4 (0x0800), length 98: 10.0.2.10 > 10.0.1.10: ICMP echo reply, id 6382, seq 1, length 64
+```
+
+Red asked "who has **10.0.1.1**" (the router), never "who has 10.0.2.10". The ping went out with the IP destination `10.0.2.10` but the MAC destination `6e:f8:…`, the router's card. Exactly brick 3.
+
+**Failure 3: nobody home.** A ping to an address *inside* red's subnet that no machine has:
+
+```console
+$ sudo ip netns exec red ping -c5 10.0.1.99
+From 10.0.1.10 icmp_seq=1 Destination Host Unreachable
+…
+5 packets transmitted, 0 received, +5 errors, 100% packet loss, time 4098ms
+$ sudo ip -n red neigh
+10.0.1.99 dev red-r FAILED
+```
+
+The route said "it's on the wire", red asked who had `10.0.1.99`, nobody answered, and the neighbour entry went `FAILED`. The error comes **from red itself** (`From 10.0.1.10`).
+
+| You see | Means | Check |
+|---|---|---|
+| `Network is unreachable`, at once | no route matches | `ip route`, `ip route get ADDR` |
+| `Destination Host Unreachable` from yourself | on-link address, ARP got no answer | `ip neigh` (`FAILED`), is the host up, right subnet? |
+| silence, 100% loss | packets left; no reply came back | the far side's route back, forwarding, firewalls; `tcpdump` hop by hop |
+
+> 📖 **Primary source:** Peterson & Davie, *Computer Networks: A Systems Approach*, [section 3.3, Internet (IP)](https://book.systemsapproach.org/internetworking/basic-ip.html), free online (30 min): datagrams, addressing, forwarding and ARP, explained from first principles.
+
+## Hands-on
+
+Inside the practice machine. `sudo dnf install -y ipcalc tcpdump` first.
+
+<Steps>
+
+1. **Your own addresses.** `ip -br addr`, `ip route`, `ip route get 1.1.1.1`, `ip route get 192.168.5.2`, `ip neigh`. Then `ipcalc` on your `eth0` address.
+
+   <Think id="pf-s09-own" prompt="What's your VM's address and prefix, its gateway, and how many usable addresses are in its subnet? Which route does a packet to 8.8.8.8 use, and which to 192.168.5.2? Why?" revealLabel="Compare">
+   Mine: `192.168.5.15/24`, gateway `192.168.5.2`, 254 usable. `8.8.8.8` matches only `default` (/0), so it goes `via 192.168.5.2`. `192.168.5.2` matches both the /24 and the /0; longest match wins, the /24, so it's sent directly on `eth0` (no `via`). These are Lima's private addresses, harmless to share; never paste your home router's public address.
+   </Think>
+
+2. **Prefix arithmetic.** Without `ipcalc` first, write down the network, broadcast and usable host count for `10.20.30.40/20`. Then check with `ipcalc 10.20.30.40/20`. Then `ipcalc -S 24 10.0.0.0/22`.
+
+   <Think id="pf-s09-cidr" prompt="What did you get for 10.20.30.40/20, and how did you work it out? How many /24s fit in a /22?" revealLabel="Compare">
+   /20 leaves 12 host bits: 4,096 addresses, 4,094 usable. The third number holds the boundary: 20 bits = 8 + 8 + 4, so the third number is cut into blocks of 2^(8−4) = 16: 0, 16, 32… `30` falls in 16–31. Network `10.20.16.0/20`, broadcast `10.20.31.255`. A /22 holds 2^(24−22) = 4 /24s: `10.0.0.0`, `.1.0`, `.2.0`, `.3.0`.
+   </Think>
+
+3. **Build the network.** Paste brick 4's block of commands. Check with `ip netns list`, `sudo ip -n red -br addr` and `sudo ip -n router -br addr`.
+
+4. **Failure 1.** `sudo ip netns exec red ping -c1 10.0.2.10`. Read red's routes. Add the default route.
+
+5. **Failure 2.** Ping again with `-c2 -W1`. In a **second** terminal (`limactl shell lab`), run `sudo ip netns exec router tcpdump -n -i any icmp`, then ping from the first. Turn on forwarding in the router, ping again and watch. Then fix blue's route back.
+
+   <Think id="pf-s09-silence" prompt="Before forwarding was on, what did tcpdump on the router show? After? Where exactly did the packets die in each case, and what fixed it?" revealLabel="Compare">
+   Forwarding off: only `r-red In` lines; the router received the requests and dropped them, because a Linux machine doesn't forward by default. Forwarding on: `r-red In` and `r-blue Out`: the router passed them to blue, but blue had no route back to `10.0.1.0/24`, so its replies went nowhere. Adding `default via 10.0.2.1` in blue fixed the return path. Two separate faults, both looking like the same silence from red.
+   </Think>
+
+6. **Watch ARP.** `sudo ip -n red neigh flush all`, then in the second terminal `sudo ip netns exec red tcpdump -n -e -i red-r`, and in the first `sudo ip netns exec red ping -c1 10.0.2.10`. Then `sudo ip netns exec red tracepath -n 10.0.2.10`.
+
+7. **Failure 3.** `sudo ip netns exec red ping -c5 10.0.1.99`, then `sudo ip -n red neigh`.
+
+8. **Longest match.** Add a more specific route that sends one address somewhere wrong: `sudo ip -n red route add 10.0.2.10/32 via 10.0.1.99`. Run `sudo ip netns exec red ip route get 10.0.2.10` and ping it. Remove it with `sudo ip -n red route del 10.0.2.10/32`.
+
+   <Think id="pf-s09-longest" prompt="Which route did ip route get choose for 10.0.2.10 with the /32 in place, and what happened to the ping? Why did the default route lose?" revealLabel="Compare">
+   It chose `10.0.2.10 via 10.0.1.99`: a /32 is longer (more specific) than the /0 default, so it wins. The ping failed with `Destination Host Unreachable`, because red tried to ARP for `10.0.1.99`, which doesn't exist. One wrong specific route beats a correct general one; `ip route get` is how you catch it.
+   </Think>
+
+9. **Tidy.** `for n in red blue router; do sudo ip netns del $n; done`. Deleting a namespace deletes the veth ends inside it.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="How many usable host addresses does a /27 have?"
+  options={[
+    '30, from 32 addresses minus network and broadcast',
+    '27, one for each bit in the prefix',
+    '32, since every address can be a host',
+  ]}
+  answer={0}
+>
+32 − 27 = 5 host bits: 2^5 = 32 addresses, minus the network and broadcast addresses = 30.
+</Quiz>
+
+<Quiz
+  question="A machine has routes 10.0.0.0/8 via A, 10.1.0.0/16 via B and default via C. Where does a packet to 10.1.2.3 go?"
+  options={[
+    'A, since 10.0.0.0/8 is listed first',
+    'C, since default always applies',
+    'B, the longest matching prefix',
+  ]}
+  answer={2}
+>
+All three match, but `/16` is the longest (most specific) prefix. Order in the table doesn't matter.
+</Quiz>
+
+<Quiz
+  question="red pings 10.0.2.10 through a router. Whose MAC address is on the frame leaving red?"
+  options={[
+    'Blue\'s, the final destination',
+    'The router\'s, the next hop',
+    'The broadcast address, to everyone',
+  ]}
+  answer={1}
+>
+The IP destination stays 10.0.2.10; the MAC destination is whoever the next hop is. Red ARPs for its gateway, not for blue.
+</Quiz>
+
+<Quiz
+  question="ping fails with 100% loss and no error message. Which is NOT a likely cause?"
+  options={[
+    'The far side has no route back to you',
+    'A router on the way isn\'t forwarding',
+    'Your machine has no route to the target',
+  ]}
+  answer={2}
+>
+With no route at all, your own kernel refuses at once: `Network is unreachable`. Silence means the packet left and something later dropped it or its reply.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s09-teachback" prompt="Explain to a friend, in 4–5 sentences, how a packet from your laptop reaches 1.1.1.1. Use: routing table, default gateway, ARP, MAC address, TTL." revealLabel="Compare with a model answer">
+*Model answer:* The laptop looks up 1.1.1.1 in its routing table; it's not on the local subnet, so the only match is the default route, via the home router. It ARPs for the router's MAC address and sends the packet in a frame addressed to that MAC, while the IP header still says 1.1.1.1. The router does the same thing again: looks up its own routing table, picks a next hop, rewrites the frame for the next link and lowers the TTL by one. Hop by hop the IP destination stays the same and the MAC addresses change, until the last router delivers it on 1.1.1.1's own network. The reply makes the same kind of trip back, which is why both directions need routes.
+</Think>
+
+**Next:** S10, TCP you can see: ports and sockets, the three-way handshake, retransmissions, and closing, watched packet by packet with `tcpdump` and `ss`.
