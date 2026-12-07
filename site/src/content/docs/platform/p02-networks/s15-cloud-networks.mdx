@@ -1,0 +1,474 @@
+---
+title: 'S15 · Cloud networks'
+description: Everything in phase 2, rebuilt as an AWS VPC. Address planning across two Availability Zones, public and private subnets as route tables, the internet gateway, a NAT gateway and what it costs in Mumbai, a free S3 gateway endpoint, and security groups that refer to each other. One idempotent script you run in CloudShell, and tear down the same day.
+sidebar:
+  label: 'S15 · Cloud networks'
+  order: 15
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h, plus ≈30 min in AWS">
+**a VPC is what you built** → **plan the addresses** → **build it from a script** → **the NAT gateway's bill, and endpoints**. Win: you build a VPC with public and private subnets in two zones from one script, read its route tables and say which subnets can reach the internet and how, then delete all of it, and you can say what a NAT gateway would cost you per month before anyone asks.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s15-recall-longest" prompt="S09: a routing table has 10.20.0.0/16 → local and 0.0.0.0/0 → a gateway. Where does a packet to 10.20.11.7 go, and one to 52.95.0.10? Why?" revealLabel="Check">
+`10.20.11.7` matches both, and the **longest prefix** wins: `/16` beats `/0`, so it stays local. `52.95.0.10` only matches `0.0.0.0/0`, so it goes to the gateway. AWS route tables follow the same rule: "we direct traffic using the most specific route that matches the traffic. This is known as the longest prefix match" ([AWS: route priority](https://docs.aws.amazon.com/vpc/latest/userguide/route-tables-priority.html)). ([S09](../s09-subnets-and-routes/))
+</Think>
+
+<Think id="pf-s15-recall-masq" prompt="S13: why couldn't 'app' (10.0.1.10) reach 'web' until gw masqueraded, even with forwarding on? And what did conntrack on gw hold?" revealLabel="Check">
+`web` had no route back to `10.0.1.0/24`, like every host on the internet. Masquerade rewrote the source to `gw`'s public address on the way out, and conntrack kept the original and translated pair so the replies could be rewritten back. Today that box is called a NAT gateway, and AWS bills it by the hour. ([S13](../s13-firewalls-and-nat/))
+</Think>
+
+## The problem
+
+Unless you chose otherwise in Dristi lesson 4, Dristi's server sits in the **default VPC** AWS created for your account, in a public subnet, with a public address. That's fine for one server. For a database that must never be reachable from the internet, or a group of app servers behind a load balancer, you design the network yourself. Every term in the AWS console maps to something you've already built in phase 2, and today you'll see that one to one, and then build the real thing.
+
+## Brick 1 · A VPC is what you built
+
+AWS's definition: "A virtual private cloud (VPC) is a virtual network dedicated to your AWS account. It is logically isolated from other virtual networks in the AWS Cloud" ([How Amazon VPC works](https://docs.aws.amazon.com/vpc/latest/userguide/how-it-works.html)). Inside it, every piece is one of yours:
+
+| AWS | What it is | You built it in |
+|---|---|---|
+| VPC, `10.20.0.0/16` | a private address space | S09: the `/24`s you carved |
+| subnet | "a range of IP addresses in your VPC", in **one** Availability Zone | S09 |
+| route table | which next hop for which destination, longest prefix wins | S09 `ip route` |
+| `local` route | every subnet in the VPC reaches every other | S09's connected routes |
+| internet gateway | the VPC's door to the internet, for things with public addresses | S13's `gw`, without the NAT |
+| NAT gateway | private addresses out, nothing in | S13 masquerade + conntrack |
+| security group | stateful filter on each instance's network interface | S13 `app.nft` input chain |
+| network ACL | stateless filter at the subnet's edge | S13, without `ct state` |
+| load balancer | ALB = layer 7, NLB = layer 4 | S14 |
+
+The words **public** and **private** don't come from a checkbox. They come from the route table:
+
+> "If a subnet is associated with a route table that has a route to an internet gateway, it's known as a public subnet. If a subnet is associated with a route table that does not have a route to an internet gateway, it's known as a private subnet."
+>
+> AWS, [Enable internet access for a VPC using an internet gateway](https://docs.aws.amazon.com/vpc/latest/userguide/VPC_Internet_Gateway.html)
+
+And the internet gateway alone isn't enough: it "enables resources in your public subnets (such as EC2 instances) to connect to the internet if the resource has a public IPv4 address or an IPv6 address" (same page). A server in a public subnet without a public address still can't reach out. That's the classic "my instance has no internet" puzzle: check the subnet's route table **and** the instance's public address.
+
+The NAT gateway does the S13 job: "instances in a private subnet can connect to services outside your VPC but external services can't initiate a connection with those instances" ([NAT gateways](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-nat-gateway.html)). It lives in a **public** subnet (it needs the door), and private subnets point their default route at it.
+
+## Brick 2 · Plan the addresses
+
+The plan for today, in Mumbai (`ap-south-1`), across two Availability Zones (separate data centres, so one can fail):
+
+```
+VPC  10.20.0.0/16                         65,536 addresses
+├── public-a   10.20.0.0/24    zone a     load balancer, NAT gateway
+├── public-b   10.20.1.0/24    zone b     load balancer
+├── private-a  10.20.10.0/24   zone a     app servers, database
+└── private-b  10.20.11.0/24   zone b     app servers, database replica
+```
+
+Why these choices:
+
+- **A `/16` from the private ranges, but not a common one.** `10.0.0.0/16` and `172.31.0.0/16` (the default VPC's) are what everyone picks. Peering two VPCs, or connecting a VPN to an office, only works if their ranges **don't overlap**; you can't renumber a VPC later.
+- **Every tier in both zones.** A subnet lives in exactly one zone. A load balancer needs subnets in at least two, and so does anything you want to survive a zone outage.
+- **Gaps between tiers** (`.0`, `.1`, then `.10`, `.11`): room to add a zone `c` or a third tier later without breaking the pattern.
+
+Each `/24` has 256 addresses, but you can't use all of them:
+
+> "The first four IP addresses and the last IP address in each subnet CIDR block are not available for your use, and they cannot be assigned to a resource, such as an EC2 instance."
+>
+> AWS, [Subnet CIDR blocks](https://docs.aws.amazon.com/vpc/latest/userguide/subnet-sizing.html)
+
+The network address, the VPC router (`.1`), one reserved for DNS (`.2`), one for future use, and the broadcast address: **251** usable per `/24`. The DNS server itself is at "the base of the VPC network range plus two", `10.20.0.2` here: the resolver an EC2 instance's `resolvectl status` shows (S11).
+
+<Think id="pf-s15-think-size" prompt="A team wants a /28 subnet per service 'to keep things tidy'. How many instances fit in each, and what goes wrong when a service runs 12 containers that each need an address (as on EKS)?" revealLabel="Check">
+A `/28` is 16 addresses, minus AWS's 5: 11 usable. Twelve containers with their own addresses won't fit, and deploys that start new copies before stopping old ones need even more. Subnets are cheap; addresses that run out at 2 a.m. are not. Size for the peak during a deploy, with room to spare.
+</Think>
+
+## Brick 3 · Build it from a script
+
+The whole VPC is one script, `vpc.sh`, using the AWS CLI. It follows S06's rule: look first, change only what's missing, print `changed:` for each change. On AWS "look first" means **tags**: everything it creates is tagged `Name=pf-s15-…` and `course=pf-s15`, and `lookup` finds things by that tag. (It's in full in the hands-on; read it before you run it.)
+
+Where to run it: **AWS CloudShell**, a shell in the browser. "The AWS credentials that you used to sign in to the console are automatically available in a new shell session", so no access keys on your laptop, and it's "available at no additional charge" ([CloudShell](https://docs.aws.amazon.com/cloudshell/latest/userguide/welcome.html)). It runs in Mumbai.
+
+<Aside type="note" title="What I could test">
+I can't (and shouldn't) create things in your AWS account, so I tested `vpc.sh` against **moto**, an open-source emulator of the AWS API, running in the practice machine. Every command, query and waiter below ran there, twice (to prove it changes nothing the second time), then `down` twice. Real AWS gives different IDs and takes longer (a NAT gateway takes minutes), and might disagree in some detail the emulator glosses over. If it does, paste it into the chat.
+</Aside>
+
+The first run (IDs from the emulator):
+
+```console
+$ ./vpc.sh up
+changed: vpc vpc-d06287d0f1128bc3f 10.20.0.0/16
+changed: subnet pf-s15-public-a subnet-a2f606c9073e80d74 10.20.0.0/24 ap-south-1a
+changed: subnet pf-s15-public-b subnet-2859d6e96f3f22c6c 10.20.1.0/24 ap-south-1b
+changed: subnet pf-s15-private-a subnet-118bfde67f03d79fa 10.20.10.0/24 ap-south-1a
+changed: subnet pf-s15-private-b subnet-e4a20b57afcd48252 10.20.11.0/24 ap-south-1b
+changed: internet gateway igw-da6704ea8c7e852c8 attached
+changed: route table pf-s15-public rtb-1e9cb1b90bf332e75, associated with pf-s15-public-a and pf-s15-public-b
+changed: route table pf-s15-private rtb-b842ed665fa41bb80, associated with pf-s15-private-a and pf-s15-private-b
+changed: route 0.0.0.0/0 -> igw-da6704ea8c7e852c8 in pf-s15-public
+changed: S3 gateway endpoint vpce-1bd10a5ddd142f7db on pf-s15-private
+changed: security group pf-s15-web sg-c30b68b8866ace492
+changed: security group pf-s15-app sg-fe92d9ae48a3e0980
+done
+$ ./vpc.sh up
+done
+```
+
+Read it with `show` (two `--query` expressions that boil the API's JSON down to tables):
+
+```console
+$ ./vpc.sh show
+--------------------------------------------------------------
+|                       DescribeSubnets                      |
++---------------+-------+--------------------+---------------+
+|     CIDR      | Free  |       Name         |     Zone      |
++---------------+-------+--------------------+---------------+
+|  10.20.0.0/24 |  251  |  pf-s15-public-a   |  ap-south-1a  |
+|  10.20.1.0/24 |  251  |  pf-s15-public-b   |  ap-south-1b  |
+|  10.20.10.0/24|  251  |  pf-s15-private-a  |  ap-south-1a  |
+|  10.20.11.0/24|  251  |  pf-s15-private-b  |  ap-south-1b  |
++---------------+-------+--------------------+---------------+
+-------------------------------------------------------------------------------------------
+|                                   DescribeRouteTables                                   |
++-----------------------------------------------------------------------+-----------------+
+|                                Routes                                 |      Table      |
++-----------------------------------------------------------------------+-----------------+
+|  10.20.0.0/16-> local                                                 |  None           |
+|  10.20.0.0/16-> local, 0.0.0.0/0-> igw-da6704ea8c7e852c8              |  pf-s15-public  |
+|  10.20.0.0/16-> local, pl-d03343d3163958ca7-> vpce-1bd10a5ddd142f7db  |  pf-s15-private |
++-----------------------------------------------------------------------+-----------------+
+```
+
+251 free in each: the five reserved addresses. Three route tables:
+
+- **`None`** is the **main route table**, the one with no name tag: "The route table that automatically comes with your VPC. It controls the routing for all subnets that are not explicitly associated with any other route table" ([route tables](https://docs.aws.amazon.com/vpc/latest/userguide/RouteTables.html)). Only `local`. A subnet you forget to associate lands here, and is private by accident, which is the safe way round.
+- **`pf-s15-public`**: `local`, and everything else to the internet gateway. Public, by definition.
+- **`pf-s15-private`**: `local`, and a route to `pl-…` via the endpoint. No default route: instances here can reach the VPC and S3, and **nothing else**. No updates, no container images, no external APIs. That's brick 4's problem.
+
+The two security groups show the other S13 idea, at cloud scale. `pf-s15-web` allows 80 and 443 from anywhere. `pf-s15-app` allows 8080 only from **`pf-s15-web`**, the group, not an address: any instance in the web group may connect, whatever its IP, and nothing else may. When load balancers come and go with new addresses, the rule stays right.
+
+## Brick 4 · The NAT gateway's bill, and endpoints
+
+`./vpc.sh nat` adds a NAT gateway in `public-a`, with an Elastic IP, and points the private table's default route at it. Afterwards (emulator again):
+
+```
+|  10.20.0.0/24 |  250  |  pf-s15-public-a   |  ap-south-1a  |
+…
+|  10.20.0.0/16-> local, pl-bc5bcc877b50e94f5-> vpce-c969abbc07c97b878, 0.0.0.0/0-> nat-4412abef5b68544c2  |  pf-s15-private |
+```
+
+`public-a` lost an address to the NAT gateway's network interface, and the private subnets now have a way out. What does that cost? AWS: "you are charged for each hour that your NAT gateway is available and each gigabyte of data that it processes" ([NAT gateway pricing](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-pricing.html)). From AWS's published price list for Mumbai (effective 1 December 2026, read on 7 December):
+
+| Item | Price in `ap-south-1` |
+|---|---|
+| NAT gateway | $0.056 per hour |
+| data processed by it | $0.056 per GB |
+| its public IPv4 address | $0.005 per hour |
+| interface endpoint (PrivateLink) | $0.013 per hour, plus $0.01 per GB |
+| S3 or DynamoDB **gateway** endpoint | free |
+
+One NAT gateway left running for a 730-hour month: 730 × ($0.056 + $0.005) = **$44.53** before a single byte. Two app servers pulling 100 GB of container images and updates through it: another **$5.60**. That's more than Dristi's whole server. And a NAT gateway lives in one zone; one per zone for resilience doubles the hourly part.
+
+Ways to pay less, all real choices teams make:
+
+- **Gateway endpoints for S3** (and DynamoDB): traffic to S3 from the private subnets goes through the endpoint, not the NAT gateway, and "There is no additional charge for using gateway endpoints" ([gateway endpoints for S3](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-endpoints-s3.html)). That's why `vpc.sh up` adds one even without NAT: backups and images in S3 cost nothing extra to reach.
+- **Interface endpoints** for other AWS services (container registry, Systems Manager): $0.013 an hour each. Cheaper than NAT only if you need a few of them and little else.
+- **No private subnets**: servers in public subnets with tight security groups, like Dristi today. Simpler and cheaper; the cost is that one wrong security group rule exposes a server directly.
+- **Only when needed**: create the NAT gateway for patching windows, delete it after. Phase 6's OpenTofu makes that a one-line change.
+
+For this course, the rule is the plan's: AWS in short bursts. Run `nat` only if you want to see it, and `nat-down` within the hour (about 6 US cents).
+
+<Think id="pf-s15-think-bill" prompt="The monthly bill shows 900 GB of 'NAT Gateway data processed'. The app's servers are private and read and write S3 all day. What's the likely fix, and what would it save at Mumbai prices?" revealLabel="Check">
+The S3 traffic is going through the NAT gateway. Add an S3 gateway endpoint to the private subnets' route table (free), and S3 traffic stops counting as NAT data. If most of the 900 GB is S3, that's up to 900 × $0.056 ≈ $50 a month saved.
+</Think>
+
+## 📖 Primary source
+
+[How Amazon VPC works](https://docs.aws.amazon.com/vpc/latest/userguide/how-it-works.html), and from its links, the pages on subnets, route tables and NAT gateways (about 30 minutes). Read them with the table from brick 1 open: each AWS term should land on something you built in S09–S14.
+
+## Hands-on
+
+<Steps>
+
+1. Sign in to the AWS console as your **admin** user (not the `dristi-app` key from Dristi lesson 12), switch the region to **Asia Pacific (Mumbai)**, and open **CloudShell** (the terminal icon at the top). Check who you are: `aws sts get-caller-identity --query Arn --output text`. (Don't paste your account number into the chat.)
+
+2. Create `vpc.sh` there (`nano vpc.sh`, paste, save; or **Actions → Upload file**), then `chmod +x vpc.sh`. Read it first. Every resource it creates is tagged, and `down` deletes only what's tagged `pf-s15`.
+
+   ```bash
+   #!/bin/bash
+   # vpc.sh up|nat|nat-down|show|down : a two-zone VPC with public and private subnets.
+   # Everything is tagged course=pf-s15, so it can be found (and deleted) again.
+   # The backticks in --query strings are JMESPath literals, not shell, hence:
+   # shellcheck disable=SC2016
+   set -euo pipefail
+   export AWS_REGION="${AWS_REGION:-ap-south-1}" AWS_PAGER=""
+   N=pf-s15
+
+   # lookup TYPE NAME: the id of the resource tagged Name=NAME, or "None"
+   lookup() {
+     local f="Name=tag:Name,Values=$2"
+     case $1 in
+       vpc)    aws ec2 describe-vpcs --filters "$f" --query 'Vpcs[0].VpcId' --output text ;;
+       subnet) aws ec2 describe-subnets --filters "$f" --query 'Subnets[0].SubnetId' --output text ;;
+       igw)    aws ec2 describe-internet-gateways --filters "$f" --query 'InternetGateways[0].InternetGatewayId' --output text ;;
+       rt)     aws ec2 describe-route-tables --filters "$f" --query 'RouteTables[0].RouteTableId' --output text ;;
+       sg)     aws ec2 describe-security-groups --filters "$f" --query 'SecurityGroups[0].GroupId' --output text ;;
+       vpce)   aws ec2 describe-vpc-endpoints --filters "$f" "Name=vpc-endpoint-state,Values=available,pending" \
+                 --query 'VpcEndpoints[0].VpcEndpointId' --output text ;;
+       nat)    aws ec2 describe-nat-gateways --filter "$f" "Name=state,Values=pending,available" \
+                 --query 'NatGateways[0].NatGatewayId' --output text ;;
+       eip)    aws ec2 describe-addresses --filters "$f" --query 'Addresses[0].AllocationId' --output text ;;
+     esac
+   }
+   tags() { echo "ResourceType=$1,Tags=[{Key=Name,Value=$2},{Key=course,Value=$N}]"; }
+   say() { echo "changed: $*"; }
+
+   up() {
+     local vpc igw pub priv sn az web app vpce
+     vpc=$(lookup vpc "$N")
+     if [[ $vpc == None ]]; then
+       vpc=$(aws ec2 create-vpc --cidr-block 10.20.0.0/16 --tag-specifications "$(tags vpc "$N")" \
+         --query Vpc.VpcId --output text)
+       aws ec2 wait vpc-available --vpc-ids "$vpc"
+       say "vpc $vpc 10.20.0.0/16"
+     fi
+
+     read -r -a zones <<< "$(aws ec2 describe-availability-zones --query 'AvailabilityZones[0:2].ZoneName' --output text)"
+     # name:cidr:zone-index
+     for s in public-a:10.20.0.0/24:0 public-b:10.20.1.0/24:1 private-a:10.20.10.0/24:0 private-b:10.20.11.0/24:1; do
+       IFS=: read -r name cidr z <<< "$s"
+       [[ $(lookup subnet "$N-$name") == None ]] || continue
+       az=${zones[$z]}
+       sn=$(aws ec2 create-subnet --vpc-id "$vpc" --cidr-block "$cidr" --availability-zone "$az" \
+         --tag-specifications "$(tags subnet "$N-$name")" --query Subnet.SubnetId --output text)
+       say "subnet $N-$name $sn $cidr $az"
+     done
+
+     igw=$(lookup igw "$N")
+     if [[ $igw == None ]]; then
+       igw=$(aws ec2 create-internet-gateway --tag-specifications "$(tags internet-gateway "$N")" \
+         --query InternetGateway.InternetGatewayId --output text)
+       aws ec2 attach-internet-gateway --internet-gateway-id "$igw" --vpc-id "$vpc"
+       say "internet gateway $igw attached"
+     fi
+
+     for rt in public private; do
+       [[ $(lookup rt "$N-$rt") == None ]] || continue
+       t=$(aws ec2 create-route-table --vpc-id "$vpc" --tag-specifications "$(tags route-table "$N-$rt")" \
+         --query RouteTable.RouteTableId --output text)
+       for z in a b; do
+         aws ec2 associate-route-table --route-table-id "$t" --subnet-id "$(lookup subnet "$N-$rt-$z")" >/dev/null
+       done
+       say "route table $N-$rt $t, associated with $N-$rt-a and $N-$rt-b"
+     done
+     pub=$(lookup rt "$N-public"); priv=$(lookup rt "$N-private")
+     if ! aws ec2 describe-route-tables --route-table-ids "$pub" \
+         --query 'RouteTables[0].Routes[?DestinationCidrBlock==`0.0.0.0/0`]' --output text | grep -q .; then
+       aws ec2 create-route --route-table-id "$pub" --destination-cidr-block 0.0.0.0/0 --gateway-id "$igw" >/dev/null
+       say "route 0.0.0.0/0 -> $igw in $N-public"
+     fi
+
+     vpce=$(lookup vpce "$N-s3")
+     if [[ $vpce == None ]]; then
+       vpce=$(aws ec2 create-vpc-endpoint --vpc-id "$vpc" --vpc-endpoint-type Gateway \
+         --service-name "com.amazonaws.$AWS_REGION.s3" --route-table-ids "$priv" \
+         --tag-specifications "$(tags vpc-endpoint "$N-s3")" --query VpcEndpoint.VpcEndpointId --output text)
+       say "S3 gateway endpoint $vpce on $N-private"
+     fi
+
+     web=$(lookup sg "$N-web")
+     if [[ $web == None ]]; then
+       web=$(aws ec2 create-security-group --vpc-id "$vpc" --group-name "$N-web" --description "load balancer: 80 and 443 from anywhere" \
+         --tag-specifications "$(tags security-group "$N-web")" --query GroupId --output text)
+       aws ec2 authorize-security-group-ingress --group-id "$web" --ip-permissions \
+         'IpProtocol=tcp,FromPort=80,ToPort=80,IpRanges=[{CidrIp=0.0.0.0/0}]' \
+         'IpProtocol=tcp,FromPort=443,ToPort=443,IpRanges=[{CidrIp=0.0.0.0/0}]' >/dev/null
+       say "security group $N-web $web"
+     fi
+     app=$(lookup sg "$N-app")
+     if [[ $app == None ]]; then
+       app=$(aws ec2 create-security-group --vpc-id "$vpc" --group-name "$N-app" --description "app servers: 8080 from the load balancer only" \
+         --tag-specifications "$(tags security-group "$N-app")" --query GroupId --output text)
+       aws ec2 authorize-security-group-ingress --group-id "$app" --ip-permissions \
+         "IpProtocol=tcp,FromPort=8080,ToPort=8080,UserIdGroupPairs=[{GroupId=$web}]" >/dev/null
+       say "security group $N-app $app"
+     fi
+   }
+
+   nat() {  # costs money every hour it exists: run nat-down when you're finished
+     local eip natgw priv
+     eip=$(lookup eip "$N-nat")
+     if [[ $eip == None ]]; then
+       eip=$(aws ec2 allocate-address --domain vpc --tag-specifications "$(tags elastic-ip "$N-nat")" \
+         --query AllocationId --output text)
+       say "elastic IP $eip"
+     fi
+     natgw=$(lookup nat "$N")
+     if [[ $natgw == None ]]; then
+       natgw=$(aws ec2 create-nat-gateway --subnet-id "$(lookup subnet "$N-public-a")" --allocation-id "$eip" \
+         --tag-specifications "$(tags natgateway "$N")" --query NatGateway.NatGatewayId --output text)
+       echo "waiting for $natgw (a few minutes)..."
+       aws ec2 wait nat-gateway-available --nat-gateway-ids "$natgw"
+       say "NAT gateway $natgw in $N-public-a"
+     fi
+     priv=$(lookup rt "$N-private")
+     if ! aws ec2 describe-route-tables --route-table-ids "$priv" \
+         --query 'RouteTables[0].Routes[?DestinationCidrBlock==`0.0.0.0/0`]' --output text | grep -q .; then
+       aws ec2 create-route --route-table-id "$priv" --destination-cidr-block 0.0.0.0/0 --nat-gateway-id "$natgw" >/dev/null
+       say "route 0.0.0.0/0 -> $natgw in $N-private"
+     fi
+   }
+
+   nat_down() {
+     local priv natgw eip
+     priv=$(lookup rt "$N-private")
+     if [[ $priv != None ]]; then
+       aws ec2 delete-route --route-table-id "$priv" --destination-cidr-block 0.0.0.0/0 2>/dev/null && say "route 0.0.0.0/0 removed from $N-private"
+     fi
+     natgw=$(lookup nat "$N")
+     if [[ $natgw != None ]]; then
+       aws ec2 delete-nat-gateway --nat-gateway-id "$natgw" >/dev/null
+       echo "waiting for $natgw to be deleted..."
+       aws ec2 wait nat-gateway-deleted --nat-gateway-ids "$natgw"
+       say "NAT gateway $natgw deleted"
+     fi
+     eip=$(lookup eip "$N-nat")
+     if [[ $eip != None ]]; then
+       aws ec2 release-address --allocation-id "$eip"
+       say "elastic IP $eip released"
+     fi
+   }
+
+   show() {
+     local vpc; vpc=$(lookup vpc "$N")
+     [[ $vpc != None ]] || { echo "no VPC tagged $N"; return; }
+     aws ec2 describe-subnets --filters "Name=vpc-id,Values=$vpc" --output table \
+       --query 'sort_by(Subnets,&CidrBlock)[].{Name:Tags[?Key==`Name`]|[0].Value,CIDR:CidrBlock,Zone:AvailabilityZone,Free:AvailableIpAddressCount}'
+     aws ec2 describe-route-tables --filters "Name=vpc-id,Values=$vpc" --output table \
+       --query 'RouteTables[].{Table:Tags[?Key==`Name`]|[0].Value,Routes:join(`, `,Routes[].join(` -> `,[DestinationCidrBlock||DestinationPrefixListId,GatewayId||NatGatewayId]))}'
+   }
+
+   down() {
+     local vpc; vpc=$(lookup vpc "$N")
+     [[ $vpc != None ]] || return 0
+     nat_down
+     local x
+     x=$(lookup vpce "$N-s3")
+     if [[ $x != None ]]; then
+       aws ec2 delete-vpc-endpoints --vpc-endpoint-ids "$x" >/dev/null
+       # no waiter for endpoints: poll until it's gone, or its route can block the route table
+       while [[ $(aws ec2 describe-vpc-endpoints --vpc-endpoint-ids "$x" \
+           --query 'VpcEndpoints[0].State' --output text 2>/dev/null || true) =~ ^(deleting|available|pending)$ ]]; do
+         sleep 5
+       done
+       say "endpoint $x deleted"
+     fi
+     for g in app web; do
+       x=$(lookup sg "$N-$g"); [[ $x == None ]] || { aws ec2 delete-security-group --group-id "$x"; say "security group $x deleted"; }
+     done
+     for rt in public private; do
+       x=$(lookup rt "$N-$rt"); [[ $x != None ]] || continue
+       for a in $(aws ec2 describe-route-tables --route-table-ids "$x" \
+           --query 'RouteTables[0].Associations[?!Main].RouteTableAssociationId' --output text); do
+         aws ec2 disassociate-route-table --association-id "$a"
+       done
+       aws ec2 delete-route-table --route-table-id "$x"; say "route table $x deleted"
+     done
+     x=$(lookup igw "$N")
+     if [[ $x != None ]]; then
+       aws ec2 detach-internet-gateway --internet-gateway-id "$x" --vpc-id "$vpc"
+       aws ec2 delete-internet-gateway --internet-gateway-id "$x"; say "internet gateway $x deleted"
+     fi
+     for s in public-a public-b private-a private-b; do
+       x=$(lookup subnet "$N-$s"); [[ $x == None ]] || { aws ec2 delete-subnet --subnet-id "$x"; say "subnet $x deleted"; }
+     done
+     aws ec2 delete-vpc --vpc-id "$vpc"; say "vpc $vpc deleted"
+   }
+
+   case "${1:-}" in
+     up) up ;;
+     nat) nat ;;
+     nat-down) nat_down ;;
+     show) show ;;
+     down) down ;;
+     *) echo "usage: $0 up|nat|nat-down|show|down" >&2; exit 2 ;;
+   esac
+   echo "done"
+   ```
+
+3. `./vpc.sh up`, then `./vpc.sh up` again (only `done`). Then `./vpc.sh show`. In the console, open **VPC → Your VPCs → pf-s15 → Resource map**: the same subnets, route tables and gateway as a picture.
+
+4. Answer from the `show` output alone: which subnets are public, which are private, and how can a private instance reach S3?
+
+5. Optional, ≈6 cents: `./vpc.sh nat` (it waits a few minutes), `./vpc.sh show`, then `./vpc.sh nat-down` straight away. Note the times.
+
+6. `./vpc.sh down`, then `./vpc.sh show` should print `no VPC tagged pf-s15`. Check **VPC → NAT gateways** shows nothing `Available` and **EC2 → Elastic IPs** has nothing tagged `pf-s15`.
+
+7. The next day, look at **Billing → Bills** for the day: VPC itself should be $0.00; the NAT gateway, if you ran step 5, a few cents.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you. (Leave out account IDs and anything secret; resource IDs like `vpc-…` are fine.)
+
+<Aside type="caution" title="Before you close the tab">
+Run `./vpc.sh show` one last time. If it prints anything but `no VPC tagged pf-s15`, run `down` again. A forgotten NAT gateway costs about $44 a month.
+</Aside>
+
+## Check yourself
+
+<Quiz
+  question="An instance in a subnet whose route table has 0.0.0.0/0 to an internet gateway can't reach the internet. Its security group allows all outbound. Most likely?"
+  options={[
+    'The instance has no public IPv4 address',
+    'The internet gateway is in another zone',
+    'The subnet needs a NAT gateway as well',
+  ]}
+  answer={0}
+>
+The internet gateway only connects resources that have a public IPv4 (or IPv6) address. Fix: assign one (or an Elastic IP), or put it in a private subnet behind a NAT gateway.
+</Quiz>
+
+<Quiz
+  question="What makes a subnet 'private' in AWS?"
+  options={[
+    'A checkbox set when the subnet is created',
+    'Its route table has no route to an internet gateway',
+    'Its network ACL denies all inbound traffic',
+  ]}
+  answer={1}
+>
+Public and private are just names for what the subnet's route table says. Change the table and the subnet changes with it.
+</Quiz>
+
+<Quiz
+  question="Why allow 8080 on the app security group from the web security group, instead of from 10.20.0.0/23?"
+  options={[
+    'Security groups cannot contain address ranges',
+    'Rules naming groups are evaluated faster',
+    'Only members of that group get in, whatever their address',
+  ]}
+  answer={2}
+>
+An address range lets in anything that ever lands in those subnets. A group reference lets in exactly the instances in the group, and keeps working as their addresses change.
+</Quiz>
+
+<Quiz
+  question="Your private servers only talk to S3 and to each other. Which do they need?"
+  options={[
+    'A NAT gateway in each Availability Zone',
+    'An S3 gateway endpoint on their route table',
+    'An internet gateway and public addresses',
+  ]}
+  answer={1}
+>
+`local` covers each other; a gateway endpoint covers S3, for free. Nothing else needs a way out.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s15-teachback" prompt="Explain to a friend, in 4–5 sentences, how a request from the internet reaches an app server in a private subnet, and how that app server downloads an update, naming each AWS piece and what it corresponds to on a single Linux box." revealLabel="Compare with a model answer">
+*Model answer:* The request comes in through the internet gateway to a load balancer in a public subnet, whose security group allows 443 from anywhere. The load balancer opens a new connection to an app server in a private subnet, allowed because the app's security group accepts 8080 from the load balancer's group; the VPC's `local` route carries it, like a connected route on one box. The app server has no public address and its subnet has no route to the internet gateway, so nothing from outside can start a connection to it. To download an update it sends to `0.0.0.0/0`, which its route table points at a NAT gateway in a public subnet; the NAT gateway rewrites the source to its own public address, like masquerade, and translates the replies back. Traffic to S3 skips the NAT gateway through a free gateway endpoint.
+</Think>
+
+**Next:** S16, review #2 and the phase 2 gate: recall across S09–S15, the networks sheet, your first blog post, and the gate itself, a two-tier network with a load balancer, where you kill a server mid-request and explain every packet.
