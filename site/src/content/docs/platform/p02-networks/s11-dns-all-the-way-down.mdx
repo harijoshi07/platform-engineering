@@ -1,0 +1,621 @@
+---
+title: 'S11 · DNS all the way down'
+description: How a name becomes an address. Your machine's resolver chain, the record types you'll meet, a private DNS hierarchy built on one machine (root, a top-level domain, a zone) walked referral by referral, and how caching, TTLs and failures look from the outside.
+sidebar:
+  label: 'S11 · DNS all the way down'
+  order: 11
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2½ h">
+**how a program asks** → **records** → **all the way down** → **caching and failure**. Win: you build a working copy of the DNS hierarchy on one machine, follow a name from the root to its answer, and can tell NXDOMAIN, SERVFAIL and a timeout apart and say where each came from.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s11-recall-refused" prompt="S10: a client gets 'connection refused' in 0.02 s from one server and 'timed out' after 15 s from another. What does each tell you?" revealLabel="Check">
+Refused: the machine is reachable and answered with a RST, but nothing listens on that port. Timed out: nothing answered at all, so something dropped the packets or the host is gone. You'll see both again today, from a DNS server. ([S10](../s10-tcp-you-can-see/))
+</Think>
+
+<Think id="pf-s11-recall-duckdns" prompt="Dristi lessons 2 and 6: what does a record's TTL control? And if dig +short <you>.duckdns.org printed an old address, why would asking @1.1.1.1 help?" revealLabel="Check">
+The TTL is how long a server that looked the record up may keep (cache) the answer before asking again. An old address usually means your resolver still holds a cached copy; `@1.1.1.1` asks a different resolver, which may not. Today you'll see the caches, watch the TTL count down, and meet the servers behind them. ([Dristi lesson 6](../../../lessons/0006-trust/))
+</Think>
+
+## The problem
+
+Every connection starts with a name: `api.example.com`, `db.internal`, a container called `redis`. If the name goes to the wrong address, or to no address, nothing after it matters. And DNS failures are confusing because there are so many places to break: a file on your machine, a local cache, a resolver somewhere else, and a chain of servers it asks. "It works on my laptop" is often a DNS story. Today you follow one name through every one of those places.
+
+## Brick 1 · How a program asks
+
+A program doesn't speak DNS itself. It calls the C library ("give me the address of `api.example.com`"), and the library reads **`/etc/nsswitch.conf`** to decide where to look, in order. On the practice machine:
+
+```console
+$ grep ^hosts /etc/nsswitch.conf
+hosts:      files myhostname resolve [!UNAVAIL=return] dns
+```
+
+Left to right: `files` is `/etc/hosts`; `myhostname` answers for the machine's own name; `resolve` asks **systemd-resolved**, a local caching service; `[!UNAVAIL=return]` means "if resolved is running, trust its answer and stop here"; `dns` is the old direct path, used only when resolved is down. The systemd docs ask for that exact `resolve [!UNAVAIL=return]` entry and suggest `dns` after it as a fallback ([nss-resolve(8)](https://www.freedesktop.org/software/systemd/man/latest/nss-resolve.html)).
+
+Programs that do speak DNS themselves (like `dig`) read `/etc/resolv.conf` instead. Here it's a symlink to a file that names resolved's local stub:
+
+```console
+$ readlink /etc/resolv.conf
+../run/systemd/resolve/stub-resolv.conf
+$ grep -v '^#' /etc/resolv.conf
+nameserver 127.0.0.53
+options edns0 trust-ad
+search .
+```
+
+So everything ends up at resolved, on `127.0.0.53`. Where does resolved send it?
+
+```console
+$ resolvectl status
+Global
+         Protocols: LLMNR=resolve +mDNS -DNSOverTLS DNSSEC=no/unsupported
+  resolv.conf mode: stub
+Link 2 (eth0)
+    Current Scopes: DNS LLMNR/IPv4 LLMNR/IPv6 mDNS/IPv4 mDNS/IPv6
+         Protocols: +DefaultRoute LLMNR=resolve +mDNS -DNSOverTLS
+                    DNSSEC=no/unsupported
+Current DNS Server: 192.168.5.2
+       DNS Servers: 192.168.5.2
+     Default Route: yes
+```
+
+To `192.168.5.2`, which the network handed out with the address (on the practice machine, that's Lima's own DNS on the Mac). On an EC2 instance the same command shows the VPC's resolver instead. The chain so far:
+
+```
+program → C library → nsswitch → /etc/hosts → resolved (127.0.0.53, cache) → 192.168.5.2 → …
+dig ──────────────────────────────────────────→ resolved (127.0.0.53)       → 192.168.5.2 → …
+```
+
+**The trap: two tools, two paths.** `getent hosts NAME` asks the way programs do (through nsswitch); `dig` asks a DNS server directly. They can disagree. Put a line in `/etc/hosts` and ask three ways (you'll build the `@127.0.0.153` server in brick 3):
+
+```console
+$ echo "10.0.2.77 api.dristi.lab" | sudo tee -a /etc/hosts
+$ getent hosts api.dristi.lab
+10.0.2.77       api.dristi.lab
+$ dig +short api.dristi.lab
+10.0.2.77
+$ dig +short @127.0.0.153 api.dristi.lab
+10.0.2.11
+```
+
+Your app and `getent` get `10.0.2.77` from the file. Plain `dig` asks resolved, which reads `/etc/hosts` too, so it agrees. `dig @server` goes past all of it and gets the real DNS answer. When "DNS says X but the app goes to Y", check `/etc/hosts` first, and always say which path you tested.
+
+```console
+$ sudo sed -i '/api.dristi.lab/d' /etc/hosts
+```
+
+<Think id="pf-s11-think-path" prompt="A container can't reach 'db' but dig db @10.0.0.2 from the same container answers fine. Name two places along the program's path that could differ from dig's path." revealLabel="Check">
+`/etc/hosts` inside the container (a stale or wrong line wins before DNS is asked), and the container's own `/etc/resolv.conf` (it may point at a different server, or have `search` domains that turn `db` into `db.something.else`). `getent hosts db` inside the container shows what the app really gets.
+</Think>
+
+## Brick 2 · Records
+
+DNS is a distributed database of **resource records**. Each one has a name, a TTL, a class (always `IN`, for internet), a type, and data. The types you'll meet weekly, looked up on the real internet:
+
+<Aside type="note" title="Why +https">
+Many networks, including the one these lessons were written on, block port 53 (plain DNS) to anything but their own resolver. `dig +https @1.1.1.1` sends the same question as DNS over HTTPS, on port 443, to Cloudflare's public resolver. If plain `dig @1.1.1.1 example.com` works for you, use that. Today you'll see a plain DNS timeout in brick 4.
+</Aside>
+
+```console
+$ dig +https @1.1.1.1 +noall +answer example.com
+example.com.		120	IN	A	104.20.23.154
+example.com.		120	IN	A	172.66.147.243
+$ dig +https @1.1.1.1 +noall +answer example.com AAAA
+example.com.		123	IN	AAAA	2606:4700:10::6814:179a
+example.com.		123	IN	AAAA	2606:4700:10::ac42:93f3
+$ dig +https @1.1.1.1 +noall +answer www.github.com
+www.github.com.		414	IN	CNAME	github.com.
+github.com.		23	IN	A	20.205.243.166
+$ dig +https @1.1.1.1 +noall +answer gmail.com MX
+gmail.com.		1734	IN	MX	40 alt4.gmail-smtp-in.l.google.com.
+gmail.com.		1734	IN	MX	20 alt2.gmail-smtp-in.l.google.com.
+gmail.com.		1734	IN	MX	30 alt3.gmail-smtp-in.l.google.com.
+gmail.com.		1734	IN	MX	5 gmail-smtp-in.l.google.com.
+gmail.com.		1734	IN	MX	10 alt1.gmail-smtp-in.l.google.com.
+$ dig +https @1.1.1.1 +noall +answer example.com TXT
+example.com.		300	IN	TXT	"v=spf1 -all"
+example.com.		300	IN	TXT	"_k2n1y4vw3qtb4skdx9e7dxt97qrmmq9"
+$ dig +https @1.1.1.1 +noall +answer example.com NS
+example.com.		85850	IN	NS	hera.ns.cloudflare.com.
+example.com.		85850	IN	NS	elliott.ns.cloudflare.com.
+```
+
+| Type | Holds | You'll use it for |
+|---|---|---|
+| `A` | an IPv4 address | almost everything |
+| `AAAA` | an IPv6 address | the same, for IPv6 |
+| `CNAME` | another name ("look that up instead") | `www` → the apex, a load balancer's name |
+| `MX` | a priority and a mail server (lowest number first) | where email for the domain goes |
+| `TXT` | free text | mail rules (SPF), proving you own a domain |
+| `NS` | the servers that hold this zone | delegation (brick 3) |
+| `SOA` | the zone's admin data (brick 3) | serial number, negative-cache time |
+
+Two names, two answers for `example.com`: several records of the same type form a **set**, and clients pick from it. `www.github.com` shows a CNAME being followed: one question, two records back.
+
+Now the TTL. Ask again a few seconds later:
+
+```console
+$ dig +https @1.1.1.1 +noall +answer example.com
+example.com.		110	IN	A	104.20.23.154
+example.com.		110	IN	A	172.66.147.243
+```
+
+120 became 110. You didn't get this from the source; you got it from 1.1.1.1's **cache**, which is counting down how long it may still keep it. The TTL is set by whoever runs the zone, and RFC 1034 defines it as exactly that:
+
+> "The meaning of the TTL field is a time limit on how long an RR can be kept in a cache."
+>
+> RFC 1034 §3.6, [Resource Records](https://www.rfc-editor.org/rfc/rfc1034#section-3.6)
+
+## Brick 3 · All the way down
+
+Who holds the real answer? Nobody holds all of it. The name space is a tree: the **root** (`.`) knows who runs each top-level domain (`com.`, `org.`, `np.`); `com.`'s servers know who runs `example.com.`; `example.com.`'s servers hold its records. Each piece one organisation runs is a **zone**, and pointing to another organisation's servers for a child is a **delegation**.
+
+The real root servers are reachable only on port 53, which may be blocked for you (it is for me). So you'll build a private copy of the whole tree on the practice machine, on loopback addresses:
+
+```
+            .            root            127.0.1.1   (named)
+            │ delegates lab. to
+            lab.         a "TLD"         127.0.2.1   (named)
+            │ delegates dristi.lab. to
+            dristi.lab.  your zone       127.0.3.1   (named)
+
+            resolver     does the walking, caches     127.0.0.153 (unbound)
+```
+
+Three **authoritative** servers (`named`, from the `bind` package), each holding one zone, and one **recursive resolver** (`unbound`) that knows nothing but where the root is. The hands-on has one script that builds it all. Here is the part worth reading, the zone files. Your zone:
+
+```
+$TTL 300
+@      IN SOA ns1 admin 1 3600 600 604800 60
+@      IN NS  ns1
+ns1    IN A   127.0.3.1
+@      IN A   10.0.2.10
+api    IN A   10.0.2.11
+www    IN CNAME @
+@      IN MX  10 mail
+mail   IN A   10.0.2.20
+@      IN TXT "v=spf1 -all"
+```
+
+`@` means the zone's own name (`dristi.lab.`); a name without a trailing dot gets the zone added (`api` = `api.dristi.lab.`); `$TTL 300` is the default TTL. The SOA's numbers are the serial (`1`; bump it on every change), three timers for secondary servers that you can ignore today, and the last one, `60`, which brick 4 needs. The parent zone, `lab.`, holds the delegation:
+
+```
+dristi           IN NS  ns1.dristi
+ns1.dristi       IN A   127.0.3.1
+```
+
+"`dristi.lab.` is served by `ns1.dristi.lab.`, and here is that server's address." That second line solves a chicken-and-egg problem: to find `ns1.dristi.lab` you'd have to ask `ns1.dristi.lab`. RFC 1034 calls these address records **glue**:
+
+> "To fix this problem, a zone contains "glue" RRs which are not part of the authoritative data, and are address RRs for the servers."
+>
+> RFC 1034 §4.2.1, [Technical considerations](https://www.rfc-editor.org/rfc/rfc1034#section-4.2.1)
+
+**Walk it by hand.** Be the resolver: ask each server, starting at the root, with `+norecurse` ("answer only from what you hold", [dig(1)](https://bind9.readthedocs.io/en/latest/manpages.html#dig-dns-lookup-utility)). I trimmed each output to the header and sections:
+
+```console
+$ dig @127.0.1.1 api.dristi.lab +norecurse
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 23184
+;; flags: qr; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 2
+;; AUTHORITY SECTION:
+lab.			86400	IN	NS	ns1.nic.lab.
+;; ADDITIONAL SECTION:
+ns1.nic.lab.		86400	IN	A	127.0.2.1
+```
+
+No answer. The root says "I don't know `api.dristi.lab`, but `lab.` is run by `ns1.nic.lab`, and it's at `127.0.2.1`." That's a **referral**: NS records in AUTHORITY, glue in ADDITIONAL (the count says 2 because dig's own EDNS option record counts too). Follow it:
+
+```console
+$ dig @127.0.2.1 api.dristi.lab +norecurse
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 20564
+;; flags: qr; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 2
+;; AUTHORITY SECTION:
+dristi.lab.		86400	IN	NS	ns1.dristi.lab.
+;; ADDITIONAL SECTION:
+ns1.dristi.lab.		86400	IN	A	127.0.3.1
+$ dig @127.0.3.1 api.dristi.lab +norecurse
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 56149
+;; flags: qr aa; QUERY: 1, ANSWER: 1, AUTHORITY: 1, ADDITIONAL: 2
+;; ANSWER SECTION:
+api.dristi.lab.		300	IN	A	10.0.2.11
+;; AUTHORITY SECTION:
+dristi.lab.		300	IN	NS	ns1.dristi.lab.
+;; ADDITIONAL SECTION:
+ns1.dristi.lab.		300	IN	A	127.0.3.1
+```
+
+Another referral, then the answer, with a new flag: **`aa`**, authoritative answer. Only the server that holds the zone sets it. Any answer without `aa` came from a cache.
+
+That's the two modes in RFC 1034. Authoritative servers work **iteratively**: an error, the answer, or a referral. A resolver works **recursively** for its clients:
+
+> "The simplest mode for the client is recursive, since in this mode the name server acts in the role of a resolver and returns either an error or the answer, but never referrals."
+>
+> RFC 1034 §4.3.1, [Queries and responses](https://www.rfc-editor.org/rfc/rfc1034#section-4.3.1)
+
+**Watch the resolver do it.** Start a capture on loopback, then ask the resolver once (it was just restarted, so its cache is empty). I kept 10 of 28 lines; the rest were the resolver also looking up its servers' own addresses. Everything lives on one loopback here, so both sides of each exchange show the same address; read the port (`domain` = 53) to tell asker from answerer:
+
+```console
+$ sudo tcpdump -n -i lo 'udp port 53 and not host 127.0.0.53'
+127.0.0.1.53864 > 127.0.0.153.domain: 61203+ [1au] A? api.dristi.lab. (55)
+127.0.1.1.18515 > 127.0.1.1.domain: 55800% [1au] NS? . (28)
+127.0.1.1.domain > 127.0.1.1.18515: 55800*- 1/0/2 NS a.root-servers.lab. (75)
+127.0.1.1.54253 > 127.0.1.1.domain: 321% [1au] A? lab. (32)
+127.0.1.1.domain > 127.0.1.1.54253: 321- 0/1/2 (73)
+127.0.2.1.53368 > 127.0.2.1.domain: 32203% [1au] A? dristi.lab. (39)
+127.0.2.1.domain > 127.0.2.1.53368: 32203- 0/1/2 (73)
+127.0.3.1.12282 > 127.0.3.1.domain: 730% [1au] A? api.dristi.lab. (43)
+127.0.3.1.domain > 127.0.3.1.12282: 730*- 1/1/2 A 10.0.2.11 (93)
+127.0.0.153.domain > 127.0.0.1.53864: 61203 1/0/1 A 10.0.2.11 (59)
+```
+
+The tcpdump man page explains the format: `A?` is the question type, `+` is "recursion desired", `*` is the authoritative-answer bit, and `1/1/2` counts the answer, authority and additional records. Line by line:
+
+1. dig asks the resolver, recursion desired (`+`).
+2. The resolver asks the root for the root's own NS records (`NS? .`): its hints file only says where to start.
+3. It asks the root about **`lab.`**, not the full name, and gets `0/1/2`: a referral.
+4. It asks `lab.`'s server about `dristi.lab.`: another referral.
+5. It asks `dristi.lab.`'s server for the full name: `*`, one answer.
+6. It hands dig the answer, **without** the `*`: to dig, it's a cached copy.
+
+Step 3 is a privacy feature: each server is told only as much of the name as it needs. Unbound calls it `qname-minimisation`, on by default ([unbound.conf(5)](https://unbound.docs.nlnetlabs.nl/en/latest/manpages/unbound.conf.html#unbound-conf-qname-minimisation)). Now ask the same question again with the capture running: you'll see just two lines, dig to the resolver and back. Everything else came from the cache.
+
+**Make your machine use it.** So far you've pointed dig at `@127.0.0.153` by hand. `getent hosts api.dristi.lab` still fails (exit code 2, not found), because resolved sends everything to `192.168.5.2`, which has never heard of `.lab`. The fix is **split DNS**: send `.lab` names, and only those, to the lab resolver. The script's `split` step creates a dummy network link for it and tells resolved:
+
+```console
+$ sudo resolvectl dns lab0 127.0.0.153
+$ sudo resolvectl domain lab0 '~lab'
+$ sudo resolvectl default-route lab0 no
+$ getent hosts api.dristi.lab
+10.0.2.11       api.dristi.lab
+```
+
+`~lab` means "route `.lab` names here"; `default-route no` means "and nothing else". (My first try set the lab resolver globally instead, and a capture showed `wikipedia.org` going to it too.) This is the same idea as a VPC's private hosted zone, or a company VPN that resolves internal names. Now `dig +trace` can follow the chain from the top:
+
+```console
+$ dig +trace +nodnssec @127.0.0.153 api.dristi.lab
+.			86392	IN	NS	a.root-servers.lab.
+;; Received 75 bytes from 127.0.0.153#53(127.0.0.153) in 0 ms
+lab.			86400	IN	NS	ns1.nic.lab.
+;; Received 115 bytes from 127.0.1.1#53(a.root-servers.lab) in 0 ms
+dristi.lab.		86400	IN	NS	ns1.dristi.lab.
+;; Received 105 bytes from 127.0.2.1#53(ns1.nic.lab) in 0 ms
+api.dristi.lab.		300	IN	A	10.0.2.11
+dristi.lab.		300	IN	NS	ns1.dristi.lab.
+;; Received 121 bytes from 127.0.3.1#53(ns1.dristi.lab) in 0 ms
+```
+
+`@127.0.0.153` is used only for the first question (where is the root); after that dig walks the referrals itself, like you did by hand. It needs to look up each server's name as it goes, through your machine's normal path, which is why it only worked after the split. On the real internet, `dig +trace example.com` does the same against the real root, if port 53 is open for you.
+
+<Think id="pf-s11-think-glue" prompt="You run example.com and move its DNS to new servers ns1.example.com and ns2.example.com. What must the .com registry have for example.com, besides the NS records, and why?" revealLabel="Check">
+Glue: A (and AAAA) records for `ns1.example.com` and `ns2.example.com` in the `com.` zone. The name servers' names are inside the zone they serve, so without glue a resolver would have to ask `example.com`'s servers where `example.com`'s servers are. Your registrar's "register name server" or "host records" page sets them.
+</Think>
+
+## Brick 4 · Caching and failure
+
+**Changes "take time" because of caches.** Ask the resolver for `api`, then change the record on the authoritative server (bump the serial too) and tell `named` to reload (`SIGHUP`):
+
+```console
+$ dig @127.0.0.153 api.dristi.lab +noall +answer
+api.dristi.lab.		297	IN	A	10.0.2.11
+$ sudo sed -i -E 's/^(api +IN A +)10\.0\.2\.11/\110.0.2.99/; s/^(@ +IN SOA ns1 admin )1 /\12 /' /var/named/lab/dristi.lab.zone
+$ sudo systemctl kill -s HUP dns-dristi
+$ dig @127.0.3.1 api.dristi.lab +noall +answer
+api.dristi.lab.		300	IN	A	10.0.2.99
+$ dig @127.0.0.153 api.dristi.lab +noall +answer
+api.dristi.lab.		296	IN	A	10.0.2.11
+```
+
+The source says `.99`; the resolver keeps saying `.11` for 296 more seconds. Nothing is "propagating": every resolver in the world that asked recently holds the old answer until its TTL runs out, then asks again. With a TTL of 86400, that's a day. The fix is planning, and RFC 1034 already said so in 1987:
+
+> "If a change can be anticipated, the TTL can be reduced prior to the change to minimize inconsistency during the change, and then increased back to its former value following the change."
+>
+> RFC 1034 §3.6, [Resource Records](https://www.rfc-editor.org/rfc/rfc1034#section-3.6)
+
+So: lower the TTL to 60 at least one old-TTL before a migration, migrate, then raise it again.
+
+**NXDOMAIN: the name doesn't exist.** And "doesn't exist" is cached too:
+
+```console
+$ dig @127.0.0.153 nope.dristi.lab
+;; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 56676
+;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1
+;; QUESTION SECTION:
+;nope.dristi.lab.		IN	A
+;; AUTHORITY SECTION:
+dristi.lab.		60	IN	SOA	ns1.dristi.lab. admin.dristi.lab. 1 3600 600 604800 60
+```
+
+The SOA comes back in AUTHORITY, and its TTL (60, from the SOA's last field) is how long the "no" may be cached ([RFC 2308 §5](https://www.rfc-editor.org/rfc/rfc2308#section-5)). That's why creating a record just after someone looked it up can look broken for a while.
+
+**SERVFAIL: a server couldn't do its job.** Break the zone file with an address that can't exist, and restart that server:
+
+```console
+$ echo 'mail2  IN A   10.0.2.300' | sudo tee -a /var/named/lab/dristi.lab.zone
+$ sudo systemctl restart dns-dristi
+$ sudo journalctl -u dns-dristi -o cat --since -1min | grep dristi.lab | cut -d' ' -f3-
+dns_rdata_fromtext: dristi.lab.zone:11: near '10.0.2.300': bad dotted quad
+zone dristi.lab/IN: loading from master file dristi.lab.zone failed: bad dotted quad
+zone dristi.lab/IN: not loaded due to errors.
+$ dig @127.0.0.153 mail.dristi.lab
+;; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 55626
+;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 1
+```
+
+The authoritative server answers SERVFAIL for a zone it failed to load, and the resolver passes that on. Two things I found while testing: a **reload** (`SIGHUP`) with the same broken file logs the same error but keeps serving the old copy of the zone, so the mistake hides until the next restart. And after fixing the file, the first question still got SERVFAIL; a few seconds later it worked. Resolvers cache failures briefly too (RFC 2308 caps it at five minutes). Lesson: check a zone file **before** reloading:
+
+```console
+$ sudo sed -i '/^mail2 /d' /var/named/lab/dristi.lab.zone
+$ sudo named-checkzone dristi.lab /var/named/lab/dristi.lab.zone
+zone dristi.lab/IN: loaded serial 2
+OK
+```
+
+**Dead servers and dead resolvers** look like S10. Stop the `dristi.lab.` server and ask for a name not in the cache: dig gives up after 15 seconds (its defaults are 3 tries of 5 seconds each), with no answer at all. The resolver hasn't given up; its log shows it retrying `127.0.3.1` with growing gaps, because RFC 2308 lets it wait up to 120 seconds before it calls a server dead. A name already in the cache still answers instantly, which is why a dead DNS server can go unnoticed until TTLs expire. Then stop the resolver itself, and ask a resolver address where nothing exists at all:
+
+```console
+$ sudo systemctl stop dns-resolver
+$ time dig @127.0.0.153 api.dristi.lab
+;; communications error to 127.0.0.153#53: connection refused
+;; communications error to 127.0.0.153#53: connection refused
+;; communications error to 127.0.0.153#53: connection refused
+;; no servers could be reached
+
+real	0m0.019s
+$ time dig @192.0.2.53 api.dristi.lab
+;; communications error to 192.0.2.53#53: timed out
+;; communications error to 192.0.2.53#53: timed out
+;; communications error to 192.0.2.53#53: timed out
+;; no servers could be reached
+
+real	0m15.048s
+```
+
+(I removed dig's banner lines and `time`'s `user` and `sys` lines.) Refused at once: the machine is there, nothing listens on 53. DNS uses UDP, which has no RST; the "refusal" is an ICMP "port unreachable" message, which RFC 2308 §7.2 lists among the signs that a server is dead or unreachable. Timed out: nothing answers, like plain `dig @1.1.1.1` on a network that blocks port 53. (`192.0.2.0/24` is reserved for documentation, so nothing there ever answers.)
+
+| You see | It means | Look at |
+|---|---|---|
+| `NXDOMAIN` | the zone says the name doesn't exist | typo? record missing? cached "no" (SOA last field) |
+| `NOERROR`, no answer | the name exists, not with that type | asked `AAAA` and only `A` exists? |
+| `SERVFAIL` | a server along the way failed | the zone's servers: logs, `named-checkzone`, reachability |
+| refused, instantly | no DNS server on that address | is the resolver running? right address? |
+| timed out | nothing answered | firewall, port 53 blocked, server down |
+| right answer, old data | a cache | the TTL; wait it out or flush (`resolvectl flush-caches` for resolved) |
+
+## 📖 Primary source
+
+[RFC 1034, *Domain Names: Concepts and Facilities*](https://www.rfc-editor.org/rfc/rfc1034), sections 2.3 (recursive vs iterative), 3.6 (records and TTL), 4.2.1 (delegation and glue) and 4.3.1 (queries and responses). It's from 1987 and still the clearest account of how the pieces fit. Read §4.3.1 with today's tcpdump next to it.
+
+## Hands-on
+
+<Steps>
+
+1. Install the servers (`bind-utils` and `tcpdump` you have from earlier sessions):
+
+   ```console
+   $ sudo dnf install -y bind unbound bind-utils tcpdump
+   ```
+
+2. Brick 1 on your machine: `grep ^hosts /etc/nsswitch.conf`, `readlink /etc/resolv.conf`, `resolvectl status`. Which DNS server does `eth0` use?
+
+3. Brick 2: look up the A, AAAA, MX, TXT and NS records of a domain you use. First try plain `dig @1.1.1.1 example.com`; if it times out, port 53 is blocked for you, so add `+https`. Ask the same A record twice, 10 seconds apart, and watch the TTL.
+
+4. Save this script in the VM as `~/s11/dns-lab.sh` (or write it on the Mac and `limactl copy` it in), then `chmod +x ~/s11/dns-lab.sh`. Read it before you run it: every file it writes is one you've seen above.
+
+   ```bash
+   #!/bin/bash
+   # dns-lab.sh up|split|down : a private DNS hierarchy (root, lab., dristi.lab.) and a resolver, all on loopback
+   set -euo pipefail
+   [[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 2; }
+
+   servers=(root:127.0.1.1:. lab:127.0.2.1:lab dristi:127.0.3.1:dristi.lab)
+   dir=/var/named/lab
+
+   up() {
+     mkdir -p "$dir"
+     cat > "$dir/root.zone" <<'EOF'
+   $TTL 86400
+   .                   IN SOA a.root-servers.lab. admin.root-servers.lab. 1 3600 600 604800 300
+   .                   IN NS  a.root-servers.lab.
+   a.root-servers.lab. IN A   127.0.1.1
+   ; delegation: "lab." is answered by another server
+   lab.                IN NS  ns1.nic.lab.
+   ns1.nic.lab.        IN A   127.0.2.1
+   EOF
+     cat > "$dir/lab.zone" <<'EOF'
+   $TTL 86400
+   @                IN SOA ns1.nic.lab. admin.nic.lab. 1 3600 600 604800 300
+   @                IN NS  ns1.nic.lab.
+   ns1.nic          IN A   127.0.2.1
+   a.root-servers   IN A   127.0.1.1
+   ; delegation: "dristi.lab." is answered by another server
+   dristi           IN NS  ns1.dristi
+   ns1.dristi       IN A   127.0.3.1
+   EOF
+     cat > "$dir/dristi.lab.zone" <<'EOF'
+   $TTL 300
+   @      IN SOA ns1 admin 1 3600 600 604800 60
+   @      IN NS  ns1
+   ns1    IN A   127.0.3.1
+   @      IN A   10.0.2.10
+   api    IN A   10.0.2.11
+   www    IN CNAME @
+   @      IN MX  10 mail
+   mail   IN A   10.0.2.20
+   @      IN TXT "v=spf1 -all"
+   EOF
+     chown -R named:named "$dir"
+
+     for s in "${servers[@]}"; do
+       IFS=: read -r name addr zone <<< "$s"
+       file="$zone.zone"; [[ $zone == . ]] && file=root.zone
+       cat > "/etc/named-$name.conf" <<EOF
+   options {
+       directory "$dir";
+       listen-on port 53 { $addr; };
+       listen-on-v6 { none; };
+       recursion no;
+       dnssec-validation no;
+       pid-file none;
+       session-keyfile none;
+   };
+   zone "$zone" { type primary; file "$file"; };
+   EOF
+       named-checkzone -q "$zone" "$dir/$file" || { echo "bad zone: $file" >&2; exit 1; }
+       ip addr show dev lo | grep -q "inet $addr/" || ip addr add "$addr/32" dev lo
+       systemctl is-active -q "dns-$name" ||
+         systemd-run -q --unit="dns-$name" /usr/sbin/named -g -u named -c "/etc/named-$name.conf"
+     done
+
+     cat > /etc/unbound/lab-root.hints <<'EOF'
+   .                    3600000  NS  A.ROOT-SERVERS.LAB.
+   A.ROOT-SERVERS.LAB.  3600000  A   127.0.1.1
+   EOF
+     cat > /etc/unbound/unbound-lab.conf <<'EOF'
+   server:
+       interface: 127.0.0.153
+       access-control: 127.0.0.0/8 allow
+       do-not-query-localhost: no
+       root-hints: "/etc/unbound/lab-root.hints"
+       module-config: "iterator"
+       chroot: ""
+       pidfile: ""
+       use-syslog: no
+       logfile: ""
+       verbosity: 1
+   remote-control:
+       control-enable: no
+   EOF
+     systemctl is-active -q dns-resolver ||
+       systemd-run -q --unit=dns-resolver /usr/sbin/unbound -d -c /etc/unbound/unbound-lab.conf
+     sleep 1
+     systemctl is-active dns-root dns-lab dns-dristi dns-resolver | paste -sd' '
+   }
+
+   split() {
+     # send *.lab lookups (and only those) to the lab resolver
+     if ! ip link show lab0 &>/dev/null; then
+       ip link add lab0 type dummy
+       ip link set lab0 up
+       ip addr add 10.53.53.1/32 dev lab0
+     fi
+     resolvectl dns lab0 127.0.0.153
+     resolvectl domain lab0 '~lab'
+     resolvectl default-route lab0 no
+     resolvectl status lab0 | grep -E 'DNS Servers|DNS Domain|Default Route'
+   }
+
+   down() {
+     systemctl stop dns-resolver dns-root dns-lab dns-dristi 2>/dev/null || true
+     for s in "${servers[@]}"; do
+       IFS=: read -r name addr _ <<< "$s"
+       ip addr del "$addr/32" dev lo 2>/dev/null || true
+       rm -f "/etc/named-$name.conf"
+     done
+     rm -rf "$dir" /etc/unbound/unbound-lab.conf /etc/unbound/lab-root.hints
+     if ip link show lab0 &>/dev/null; then ip link del lab0; fi
+     echo "removed"
+   }
+
+   case "${1:-}" in
+     up) up ;;
+     split) split ;;
+     down) down ;;
+     *) echo "usage: $0 up|split|down" >&2; exit 2 ;;
+   esac
+   ```
+
+   A few choices worth knowing: `named` only listens on addresses that exist on an interface, hence the `/32`s added to `lo`; `do-not-query-localhost: no` lets unbound ask servers on loopback, which it normally refuses; `module-config: "iterator"` turns off DNSSEC checking, since nothing in this lab is signed. The servers are `systemd-run` units, so a reboot clears them; run `up` again.
+
+5. Start it, twice (it's idempotent), and check it shellchecks:
+
+   ```console
+   $ shellcheck ~/s11/dns-lab.sh
+   $ sudo ~/s11/dns-lab.sh up
+   active active active active
+   $ dig @127.0.0.153 www.dristi.lab +short
+   dristi.lab.
+   10.0.2.10
+   ```
+
+6. Brick 3: walk `api.dristi.lab` by hand with `+norecurse` from `127.0.1.1` down. Then `sudo systemctl restart dns-resolver` (empties its cache), start the tcpdump in a second terminal, and ask the resolver twice. Count the lines each time.
+
+7. Show `getent hosts api.dristi.lab` failing, run `sudo ~/s11/dns-lab.sh split`, show it working, then `dig +trace +nodnssec @127.0.0.153 api.dristi.lab`.
+
+8. Brick 4: change `api` to `10.0.2.99`, see the resolver keep the old answer, and watch it change when the TTL runs out (up to 5 minutes; `watch -n 10 dig @127.0.0.153 api.dristi.lab +noall +answer`). Then NXDOMAIN, then the broken zone (try a reload first, then a restart), then `named-checkzone`.
+
+9. Failures: `sudo systemctl stop dns-dristi`, ask for `mail.dristi.lab` (not cached) and `api.dristi.lab` (cached). Then stop the resolver and ask it again. Time each with `time`.
+
+10. Clean up when you're done:
+
+    ```console
+    $ sudo ~/s11/dns-lab.sh down
+    removed
+    ```
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="dig shows 'flags: qr rd ra' and an answer with TTL 212. What do you know about where it came from?"
+  options={[
+    'It came straight from the authoritative server for the zone',
+    'It came from a cache, since the aa flag is missing',
+    'The record was changed 212 seconds ago at the source',
+  ]}
+  answer={1}
+>
+Only the server that holds the zone sets `aa`. No `aa` means a resolver answered from its cache, and 212 is how many more seconds it may keep that copy.
+</Quiz>
+
+<Quiz
+  question="You moved a site to a new IP an hour ago. Some users still reach the old one. The A record's TTL is 86400. What happened?"
+  options={[
+    'The new record has not propagated to the root yet',
+    'The registrar needs a day to approve the new address',
+    'Resolvers cached the old answer for up to a day',
+  ]}
+  answer={2}
+>
+The root never holds your A record. Resolvers that asked before the change may keep the old answer for the full TTL. Lower the TTL a day before the next move.
+</Quiz>
+
+<Quiz
+  question="A resolver returns SERVFAIL for every name in one zone, and NXDOMAIN works for other zones. Where do you look first?"
+  options={[
+    "The zone's own servers: logs, zone file, reachability",
+    'The root servers, since they start every lookup',
+    "The client's /etc/hosts file and its nsswitch line",
+  ]}
+  answer={0}
+>
+One zone failing while others work points at that zone's servers: a zone that failed to load, or servers that don't answer. `dig +norecurse @each-server` tells you which.
+</Quiz>
+
+<Quiz
+  question="getent hosts db returns 10.0.0.9, but dig db returns 10.0.0.5. What is the most likely cause?"
+  options={[
+    'dig has a bug with names that have no dots',
+    'A line in /etc/hosts, which getent reads first',
+    'The resolver gave dig an answer from a stale cache',
+  ]}
+  answer={1}
+>
+`getent` follows nsswitch, and `files` (`/etc/hosts`) comes first. `dig` asks a DNS server directly. Your app sees what `getent` sees.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s11-teachback" prompt="Explain to a friend, in 4–5 sentences, what happens between typing api.example.com in a browser and getting an address, including what a cache does and why a DNS change can take hours to reach everyone." revealLabel="Compare with a model answer">
+*Model answer:* The browser asks the operating system, which checks `/etc/hosts` and then a local cache, and then asks a recursive resolver (your ISP's, your company's, or one like 1.1.1.1). If the resolver doesn't have it cached, it starts at the root, which refers it to the `.com` servers, which refer it to `example.com`'s own servers, and those give the authoritative answer. The resolver keeps that answer for as long as its TTL says and hands the same copy to everyone who asks in the meantime. So when the record changes, each resolver keeps serving the old answer until its copy expires: with a long TTL, that's hours. That's why you lower the TTL before a planned change.
+</Think>
+
+**Next:** S12, TLS and PKI: what a certificate really proves, how a chain of trust is checked, and your own certificate authority, issuing server and client certificates for mutual TLS.
