@@ -1,0 +1,365 @@
+---
+title: 'S05 · Bash for operators'
+description: Shell scripts that fail loudly instead of quietly. set -euo pipefail and its limits, quoting and word splitting, safe temporary files with trap, ShellCheck, and a small disk-check tool with real exit codes.
+sidebar:
+  label: 'S05 · Bash for operators'
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**a script that lies** → **strict mode, and where it stops working** → **quoting** → **clean up, check, ship**. Win: a backup script that can't leave a broken backup behind, and a `disk-check.sh` that a timer or monitoring system can trust, both passing ShellCheck.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s05-recall-codes" prompt="From S02: what do exit codes 0, 1, 127 and 137 mean? Who decides each one?" revealLabel="Check">
+`0` success and `1` a general failure: the program chooses those. `127` is "command not found", set by the shell. `137` is 128 + 9: killed by SIGKILL. Scripts are built out of these numbers, as you'll see today. ([S02](../s02-processes-from-the-inside/))
+</Think>
+
+<Think id="pf-s05-recall-postgres-init" prompt="Dristi lesson 9's postgres-init.sh had one line before the psql command. What was it, and what do you think it did?" revealLabel="Check">
+`set -eu`. `-e` stops the script at the first failing command; `-u` makes using an unset variable an error, so a missing `DRISTI_DB_PASSWORD` can't silently create a role with an empty password. Today explains both, and the one they're missing. ([Dristi lesson 9](../../../lessons/0009-state/))
+</Think>
+
+## The problem
+
+Platform work is full of small scripts: backups, deploys, cleanups, checks. They run at 2:30 a.m. with nobody watching (Dristi lesson 13's timer). A script that fails loudly gets fixed the next morning. A script that fails *quietly*, reporting success while doing nothing, gets found the day you need the backup. Bash's defaults are the quiet kind. Today you change that.
+
+## Brick 1 · A script that lies
+
+A pretend backup: compress a database dump into `backup.gz`. The dump file doesn't exist, as if the database had failed.
+
+```bash
+#!/bin/bash
+# Pretend backup: the "database dump" is a file that may not exist.
+cat /var/lib/nope/db.sql | gzip > backup.gz
+echo "backup done"
+```
+
+```console
+$ ./backup-v1.sh; echo "exit: $?"
+cat: /var/lib/nope/db.sql: No such file or directory
+backup done
+exit: 0
+$ ls -l backup.gz
+-rw-r--r--. 1 lima lima 20 Dec  7 16:29 backup.gz
+```
+
+Three lies at once: it printed `backup done`, it exited `0` (so systemd would mark the run as successful), and it left a 20-byte `backup.gz`, which is gzip's wrapping around nothing. By default bash just carries on after a failed command, and a pipeline's exit code is that of its **last** command, here `gzip`, which worked fine.
+
+The first line, `#!/bin/bash`, is the **shebang**: when you run `./backup-v1.sh`, the kernel reads it and runs `/bin/bash backup-v1.sh` for you. The file also needs the `x` bit (S04): without it you get `Permission denied` and exit code 126, because "If a command is found but is not executable, the return status is 126" ([Bash manual](https://www.gnu.org/software/bash/manual/bash.html)).
+
+## Brick 2 · Strict mode, and where it stops working
+
+Three settings, usually written together as `set -euo pipefail`. From the Bash manual's `set` builtin:
+
+| Setting | Manual says | Fixes |
+|---|---|---|
+| `-e` | "Exit immediately if a pipeline … returns a non-zero status." | carrying on after a failure |
+| `-u` | "Treat unset variables and parameters … as an error when performing parameter expansion." | typos and missing settings |
+| `-o pipefail` | "the return value of a pipeline is the value of the last (rightmost) command to exit with a non-zero status" | failures hidden inside a pipe |
+
+**`-e` alone doesn't fix brick 1.** I added `set -e` and ran it again: same `backup done`, same exit 0. The pipeline's status was still `gzip`'s. Only with `set -eo pipefail`:
+
+```console
+$ ./backup-v1.sh; echo "exit: $?"
+cat: /var/lib/nope/db.sql: No such file or directory
+exit: 1
+$ ls -l backup.gz
+-rw-r--r--. 1 lima lima 20 Dec  7 16:29 backup.gz
+```
+
+It stopped and exited 1. But look: the broken `backup.gz` is **still there**. Brick 4 fixes that.
+
+**`-u` and the most dangerous line in bash.** A cleanup script:
+
+```bash
+#!/bin/bash
+echo rm -rf "$CACHE_DIR/"*
+```
+
+(I put `echo` in front so it only prints what it *would* run.) With `CACHE_DIR` not set:
+
+```console
+$ ./clean.sh
+rm -rf /afs /bin /boot /config.partids /dev /etc /home /lib /lib64 /media /mnt /…
+```
+
+An unset variable is silently empty, so `"$CACHE_DIR/"*` became `/*`: every directory on the machine. Real outages have started exactly like this. With `set -u` added:
+
+```console
+$ ./clean.sh
+./clean.sh: line 3: CACHE_DIR: unbound variable
+$ CACHE_DIR=/tmp/cache ./clean.sh
+rm -rf /tmp/cache/*
+```
+
+For a value that *must* be given, `${name:?message}` is even clearer: "If parameter is null or unset, the shell writes the expansion of word … to the standard error and, if it is not interactive, exits with a non-zero status". It catches empty values too, which `-u` doesn't. `${name:-default}` supplies a default instead.
+
+**Where `-e` stops working.** `-e` has exceptions, and they surprise everyone: "The shell does not exit if the command that fails is part of the command list immediately following a while or until reserved word, part of the test in an if statement, part of any command executed in a && or || list except the command following the final && or ||, any command in a pipeline but the last …, or if the command's return status is being inverted with !". Worse, the exception spreads into functions:
+
+```console
+$ bash -c 'set -e; check() { false; echo "still ran"; }; if check; then echo ok; fi; check; echo never'; echo "exit: $?"
+still ran
+ok
+exit: 1
+```
+
+Inside `if check`, the `false` in the function was ignored, `still ran` printed and the `if` saw success. Called on its own, the same function stopped the script. **Strict mode is a safety net, not a proof.** For anything that matters, check it yourself: `if ! command; then echo "…" >&2; exit 1; fi`.
+
+## Brick 3 · Quoting: say what you mean
+
+Bash cuts unquoted text into words on spaces, then treats `*` and `?` as filename patterns: "The shell scans the results of parameter expansion, command substitution, and arithmetic expansion that did not occur within double quotes for word splitting". A file with a space in its name:
+
+```console
+$ f="my notes.txt"
+$ ls -l $f
+ls: cannot access 'my': No such file or directory
+ls: cannot access 'notes.txt': No such file or directory
+$ ls -l "$f"
+-rw-r--r--. 1 lima lima 0 Dec  7 16:29 'my notes.txt'
+```
+
+Unquoted, `$f` became two arguments. The rules that cover nearly everything:
+
+- **Double-quote every expansion**: `"$var"`, `"$(command)"`, `"$@"` (all the script's arguments, each kept whole). Double quotes keep everything literal "with the exception of '$', '`', '\'" (Bash manual), so variables still expand inside them.
+- **Single quotes** for text that must stay exactly as written: `trap 'rm -f "$tmp"' EXIT` stores the command unexpanded and runs it later.
+- **Never loop over `ls` output.** `for f in *.txt` gives you each file name whole; `for f in $(ls *.txt)` splits names with spaces.
+- **Use `[[ … ]]`** for tests in bash: `[[ -f "$path" ]]`, `[[ "$a" == "$b" ]]`, `[[ "$x" =~ ^[0-9]+$ ]]` (a regular expression).
+
+## Brick 4 · Clean up, check, ship
+
+**A backup that can't lie.** The fixed version:
+
+```bash
+#!/bin/bash
+set -euo pipefail
+
+src="${1:?usage: backup.sh SOURCE_FILE}"
+out="backup-$(date -u +%Y%m%dT%H%M%SZ).gz"
+tmp="$(mktemp "$out.XXXXXX")"   # same folder, so mv is a rename
+trap 'rm -f "$tmp"' EXIT
+
+gzip < "$src" > "$tmp"
+mv "$tmp" "$out"
+echo "wrote $out ($(stat -c %s "$out") bytes)"
+```
+
+Three ideas:
+
+1. **Write to a temporary file, then rename.** `mktemp` makes a new file with a random name (and permissions `600`, only you can read it, right for backups). Only when `gzip` has succeeded does `mv` give it the real name. Within one filesystem `mv` is a rename, and "If newpath already exists, it will be atomically replaced, so that there is no point at which another process attempting to access newpath will find it missing" ([rename(2)](https://man7.org/linux/man-pages/man2/rename.2.html)). Across filesystems it's a copy, which is why the temporary file sits in the same folder.
+2. **Clean up on every exit.** `trap '…' EXIT`: "If a sigspec is 0 or EXIT, action is executed when the shell exits" (Bash manual), whether it finished, failed under `-e`, or was stopped with SIGTERM (S02; I tested it: the trap ran and the exit code was still 143). If the script dies halfway, the half-written temporary file is removed.
+3. **Read input once, check it at the top.** `${1:?usage…}` refuses to start without an argument.
+
+```console
+$ ./backup.sh; echo "exit: $?"
+./backup.sh: line 4: 1: usage: backup.sh SOURCE_FILE
+exit: 1
+$ ./backup.sh /var/lib/nope/db.sql; echo "exit: $?"
+./backup.sh: line 9: /var/lib/nope/db.sql: No such file or directory
+exit: 1
+$ ls backup-2*
+ls: cannot access 'backup-2*': No such file or directory
+$ ./backup.sh /etc/os-release; echo "exit: $?"
+wrote backup-20261207T104524Z.gz (354 bytes)
+exit: 0
+```
+
+Failure: a message, exit 1, and **no file**. Success: a file and exit 0. Now the exit code tells the truth, and a systemd timer running it will show `failed` when it fails.
+
+**ShellCheck** is "a static analysis tool for shell scripts" ([ShellCheck](https://github.com/koalaman/shellcheck)): it reads a script and points at bugs before you run it. On a classic beginner's loop:
+
+```console
+$ cat copy.sh
+#!/bin/bash
+for f in $(ls *.txt); do
+  cp $f /tmp/
+done
+$ shellcheck copy.sh
+
+In copy.sh line 2:
+for f in $(ls *.txt); do
+         ^---------^ SC2045 (error): Iterating over ls output is fragile. Use globs.
+              ^-- SC2035 (info): Use ./*glob* or -- *glob* so names with dashes won't become options.
+
+In copy.sh line 3:
+  cp $f /tmp/
+     ^-- SC2086 (info): Double quote to prevent globbing and word splitting.
+
+Did you mean:
+  cp "$f" /tmp/
+```
+
+Every warning has a page (`https://www.shellcheck.net/wiki/SC2086`) explaining why. Both scripts in this session pass with no warnings. Run it on every script you write, and in CI (phase 5).
+
+**A tool with an exit code.** Last, a real tool that uses everything above and S03's lesson that disks fill up two ways:
+
+```bash
+#!/bin/bash
+# Warn about filesystems that are fuller than a limit, in space or inodes.
+# Usage: disk-check.sh [LIMIT_PERCENT]   (default 80)
+# Exit code: 0 all fine, 1 at least one is over the limit, 2 bad usage.
+set -euo pipefail
+
+limit="${1:-80}"
+if [[ ! "$limit" =~ ^[0-9]+$ ]] || (( limit > 100 )); then
+  echo "usage: disk-check.sh [LIMIT_PERCENT]" >&2
+  exit 2
+fi
+
+over=0
+while read -r target pcent ipcent; do
+  pcent="${pcent%\%}"
+  ipcent="${ipcent%\%}"
+  [[ "$ipcent" == "-" ]] && ipcent=0
+  if (( pcent > limit || ipcent > limit )); then
+    echo "OVER  $target  space ${pcent}%  inodes ${ipcent}%"
+    over=1
+  fi
+done < <(df --local --output=target,pcent,ipcent -x tmpfs -x devtmpfs -x efivarfs -x iso9660 -x overlay -x virtiofs | tail -n +2)
+
+if (( over == 0 )); then
+  echo "OK    every filesystem is under ${limit}%"
+fi
+exit "$over"
+```
+
+- `df --output=` picks exactly the columns needed; `-x` skips filesystems that aren't real disks (memory, Lima's Mac folder, Docker's container layers). `tail -n +2` drops the header line.
+- `while read -r … done < <(…)` reads the output line by line, split into three variables. `< <(…)` feeds the loop from a command without a pipe, so `over=1` set inside the loop survives after it (a piped loop runs in a separate process).
+- `${pcent%\%}` cuts the trailing `%`. btrfs reports inodes as `-` (it has no fixed number of them to run out of), so that becomes 0.
+- `(( … ))` is arithmetic. Usage errors go to stderr (`>&2`) with their own exit code, 2.
+
+```console
+$ ./disk-check.sh; echo "exit: $?"
+OK    every filesystem is under 80%
+exit: 0
+$ ./disk-check.sh 6; echo "exit: $?"
+OVER  /  space 7%  inodes 0%
+OVER  /boot  space 7%  inodes 0%
+OVER  /var  space 7%  inodes 0%
+OVER  /home  space 7%  inodes 0%
+OVER  /boot/efi  space 15%  inodes 0%
+exit: 1
+$ ./disk-check.sh abc; echo "exit: $?"
+usage: disk-check.sh [LIMIT_PERCENT]
+exit: 2
+```
+
+`/`, `/home` and `/var` show the same 7%: they're subvolumes of one btrfs filesystem (S03).
+
+**When to stop using bash.** Bash is right for gluing commands together in a few dozen lines. When a script needs data structures, real error handling, tests, or runs past about a hundred lines, write a program instead. That's why phase 3 teaches Go.
+
+> 📖 **Primary source:** the Bash manual's [The Set Builtin](https://www.gnu.org/software/bash/manual/html_node/The-Set-Builtin.html) (read `-e`, `-u` and `pipefail`, 10 min) and [Shell Parameter Expansion](https://www.gnu.org/software/bash/manual/html_node/Shell-Parameter-Expansion.html) (the `:-`, `:?`, `%` and `#` forms).
+
+## Hands-on
+
+Inside the practice machine. `mkdir ~/s05 && cd ~/s05`, and write each script with `nano`.
+
+<Steps>
+
+1. **Install ShellCheck**: `sudo dnf install -y ShellCheck` (capital S and C).
+
+2. **Watch it lie.** Write brick 1's `backup-v1.sh`, `chmod +x`, run it with `echo "exit: $?"`, `ls -l backup.gz`. Then remove the `x` bit (`chmod -x backup-v1.sh`), run it again, and put it back.
+
+3. **Strict mode, step by step.** Add `set -e` as line 2, run, check. Change it to `set -eo pipefail`, run, check `ls -l backup.gz`. Then run `shellcheck backup-v1.sh`.
+
+   <Think id="pf-s05-pipefail" prompt="What exit codes did you get with set -e, and with set -eo pipefail? Why did -e alone not stop the script? Was backup.gz left behind in either case?" revealLabel="Compare">
+   With `-e` alone: `backup done`, exit 0. The pipeline's status is the last command's, `gzip`, which succeeded, so `-e` saw nothing wrong. With `pipefail`: exit 1, no `backup done`. In both cases a 20-byte `backup.gz` was left behind: the shell creates the `> backup.gz` file as it starts the pipeline, before `cat` has had a chance to fail. Exiting correctly doesn't clean up; that's what brick 4's temporary file and `trap` are for.
+   </Think>
+
+4. **The dangerous line.** Write `clean.sh` with the `echo rm -rf` line (keep the `echo`!). Run it without `CACHE_DIR`, then add `set -u` and run again, then `CACHE_DIR=/tmp/cache ./clean.sh`. Finally change the line to use `"${CACHE_DIR:?must be set}/"*`, drop `set -u`, and try `CACHE_DIR= ./clean.sh` (set but empty).
+
+   <Think id="pf-s05-unset" prompt="Which caught CACHE_DIR= (set, but empty): set -u or ${CACHE_DIR:?}? Why does the difference matter?" revealLabel="Compare">
+   Only `${CACHE_DIR:?…}`. `set -u` only complains about variables that aren't set at all; an empty one is set. A line like `CACHE_DIR=$(find_cache)` where the command prints nothing gives you exactly that. For paths you're about to delete, use `:?`.
+   </Think>
+
+5. **The `-e` trap.** Run brick 2's `bash -c 'set -e; check() …'` line. Then rewrite it so `check` fails properly inside the `if` too: make the function `check() { false || return 1; echo "still ran"; }` and run it again.
+
+6. **Quoting.** `touch "my notes.txt"`, then `f="my notes.txt"; ls -l $f; ls -l "$f"`. Write brick 4's `copy.sh` and run `shellcheck copy.sh`. Fix every warning until ShellCheck is silent.
+
+   <Think id="pf-s05-copy" prompt="Paste your fixed copy.sh (it's harmless, no secrets). Does it handle 'my notes.txt' and a file called '-n.txt'?" revealLabel="Compare">
+   One clean version:
+   ```bash
+   #!/bin/bash
+   set -euo pipefail
+   for f in ./*.txt; do
+     cp -- "$f" /tmp/
+   done
+   ```
+   The glob gives each name whole, `"$f"` keeps it whole, and `./` (or `--`) stops a name starting with `-` from being read as an option. If no `.txt` file exists, the loop runs once with the literal `./*.txt` and `cp` fails; `shopt -s nullglob` makes an unmatched glob expand to nothing instead.
+   </Think>
+
+7. **The honest backup.** Write brick 4's `backup.sh`. Run it with no argument, with `/var/lib/nope/db.sql`, and with `/etc/os-release`. After each, `ls -la` and `echo $?`. Then `zcat backup-*.gz | head -2`, and `shellcheck backup.sh`.
+
+8. **disk-check.** Write `disk-check.sh`, run it with no argument, with `6`, with `abc` and with `150`, each followed by `echo "exit: $?"`. `shellcheck` it.
+
+   <Think id="pf-s05-diskcheck" prompt="Why does disk-check.sh use three different exit codes? Name one thing that would read them." revealLabel="Compare">
+   So a machine can tell "all fine" (0), "a problem on the server" (1) and "you called me wrong" (2) apart without reading the text. A systemd timer marks the run `failed` on anything but 0, CI fails the step, and a monitoring check can alert on 1 but page a human about the script itself on 2. Phase 9 replaces checks like this with metrics, but the exit-code habit stays.
+   </Think>
+
+9. **Keep them.** Leave `~/s05` in place: S07 uses `disk-check.sh`, and S06 turns it into a timer.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="With set -e but no pipefail, what does mysqldump db | gzip > out.gz return if mysqldump fails?"
+  options={[
+    '0, because the pipe reports gzip\'s status',
+    '1, because set -e catches any failure',
+    '2, because both commands are counted',
+  ]}
+  answer={0}
+>
+A pipeline's status is its last command's. `gzip` succeeded, so the script carries on. `pipefail` makes the pipeline report the failure.
+</Quiz>
+
+<Quiz
+  question="Why put the temporary file in the same folder as the final file?"
+  options={[
+    'mktemp only works in the current folder',
+    'So that mv is an atomic rename, not a copy',
+    'So the trap can find it after the script ends',
+  ]}
+  answer={1}
+>
+`rename` is atomic within one filesystem: the final name either doesn't exist yet or points at the complete file. Across filesystems, `mv` copies, and a reader could see half a file.
+</Quiz>
+
+<Quiz
+  question="DIR is set but empty. Which line refuses to run rm?"
+  options={[
+    'set -u, then rm -rf "$DIR/"*',
+    'rm -rf "${DIR:-/tmp}/"*',
+    'rm -rf "${DIR:?DIR is empty}/"*',
+  ]}
+  answer={2}
+>
+`:?` fails on unset **or** empty. `set -u` only catches unset, and `:-` would quietly use `/tmp`.
+</Quiz>
+
+<Quiz
+  question="A function with set -e is called as if myfunc; then … A command inside it fails. What happens?"
+  options={[
+    'The script stops at once, as set -e promises',
+    'The failure is ignored and the function goes on',
+    'The if takes the else branch immediately',
+  ]}
+  answer={1}
+>
+Inside an `if` test, `-e` is switched off for everything the test runs, functions included. Return explicitly (`|| return 1`) when it matters.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s05-teachback" prompt="A teammate's nightly script is pg_dump mydb | gzip > /backups/db.gz and it has been 'succeeding' for months. In 4–5 sentences, explain what could be wrong and what you'd change." revealLabel="Compare with a model answer">
+*Model answer:* Without `pipefail`, the script's success only means `gzip` worked; if `pg_dump` failed (wrong password, database down), `gzip` happily wrote a tiny empty archive and the script exited 0, so nobody noticed. And since it writes straight to `db.gz`, a failed run also destroys last night's good backup. I'd add `set -euo pipefail`, write to a temporary file in `/backups` and `mv` it into place only after the pipeline succeeded, with a `trap` to remove the temporary file on exit. Then I'd test it by breaking it on purpose (wrong database name) and checking the exit code and that the old backup survived. Finally I'd run ShellCheck on it and do a test restore, because a backup isn't proven until it's restored (Dristi lesson 10).
+</Think>
+
+**Next:** S06, packages and updates: what `dnf` really does, repositories and signing keys, what's in a package, keeping a server patched without surprises, and turning `disk-check.sh` into a systemd timer.
