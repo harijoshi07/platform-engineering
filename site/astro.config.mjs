@@ -77,6 +77,7 @@ export default defineConfig({
         },
         { label: 'Lessons', items: [{ autogenerate: { directory: 'lessons' } }] },
         { label: 'Reference', items: [{ autogenerate: { directory: 'reference' } }] },
+        { label: 'Junior to senior (draft)', items: [{ autogenerate: { directory: 'road' } }] },
       ],
     }),
   ],

@@ -26,3 +26,11 @@ Put Dristi (the library-management app: a Kotlin/Spring Boot backend with the Re
 ## Out of scope
 - Kubernetes, Terraform, multi-region.
 - Anything Dristi's admin-only launch does not need.
+
+# Next mission (draft, 2026-12-07): platform engineering, junior to senior
+
+Hari finished reading the Dristi course end to end and asked for the full path: "if we had to learn platform engineering and grow within it from junior to mid to senior, what'd be the map, books, resources, videos, blogs ... prep a course plan ... platform from first principles", like the backend course.
+
+- Draft plan v0.1 on the site under "Junior to senior (draft)": `site/src/content/docs/road/` (ladder, plan, library).
+- 96 sessions, 4 parts, 14 phases with gates; flagship = grow Dristi's one server into a small internal platform (OpenTofu, self-built Kubernetes, Argo CD, observability, SLOs, OIDC/no static keys, policies, golden path, portal, cost).
+- Locks as v1.0 after Hari answers the six open questions at the end of the plan page.

@@ -1,0 +1,245 @@
+---
+title: 'The plan: 96 sessions'
+description: Platform engineering from first principles, junior to senior. Fourteen phases with mastery gates, one flagship platform, built after Dristi's deploy and the backend course.
+sidebar:
+  label: 'The plan'
+  order: 2
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Draft v0.1, 2026-12-07">
+96 sessions in 4 parts and 14 phases, about 8 months at three sessions a week. Nothing here is locked until the [open questions](#open-questions) are answered.
+</Aside>
+
+## The idea in three lines
+
+1. **Earn every abstraction.** Build the crude version first, then use the real tool, like the backend course: a hand-made container before Docker, a bash script before Terraform, your own reconcile loop before Kubernetes, `kubectl apply` from a laptop before GitOps, a hand-written exporter before Prometheus, `.env` before a secrets manager.
+2. **Grow one platform.** Today Dristi runs on one server you built by hand. By the end, a small internal platform runs Dristi, your backend course's wallet, and any new service someone starts from a template, with code-defined infrastructure, a cluster, GitOps, dashboards, SLO alerts, secrets, policies, backups and a portal.
+3. **Plan for forgetting, prove with gates.** Every 7th session is review. Each phase ends in a gate: something you show working, or a drill you run, not a quiz you pass.
+
+## Where it starts
+
+| Already from | You have | So this course |
+|---|---|---|
+| Dristi lessons 1–13 | one server by hand: addresses, DNS, security groups, SSH, TLS, Caddy, Docker, Compose, CI to a registry, backups, `.env`, IAM, systemd timers | starts from *why it's built that way*, and replaces each manual step with a system |
+| Backend course (S85–S93) | VPS, observability basics, GitHub Actions, Kubernetes basics in k3d, from the app developer's side | goes to the operator's side: how those tools work inside, and how to run them for others |
+
+## The flagship: from one server to a platform
+
+```text
+ today (Dristi lesson 13)                     end of Part II                          end of Part III
+ ┌──────────────────────┐        ┌───────────────────────────────┐      ┌──────────────────────────────────────┐
+ │ 1 server, by hand    │        │ infra as code (OpenTofu)      │      │ + golden path: new service in <30 min │
+ │ Compose: caddy, app, │  ───▶  │ k8s cluster you built         │ ───▶ │ + SLOs, burn-rate alerts, game days   │
+ │ postgres, redis      │        │ GitOps (Argo CD), canaries    │      │ + no long-lived keys (OIDC, roles)    │
+ │ .env, 1 IAM key      │        │ metrics, logs, traces         │      │ + policies, signed images, SBOMs      │
+ └──────────────────────┘        │ Dristi + wallet on it         │      │ + portal, DORA metrics, cost report   │
+                                 └───────────────────────────────┘      └──────────────────────────────────────┘
+```
+
+**Budget: local first.** Clusters and practice networks run as virtual machines on your Mac (free). AWS is used in short bursts, with every lab ending in `tofu destroy`, plus the one t4g server you already pay for. No managed Kubernetes by default: its control plane costs money every hour, and building your own teaches more.
+
+## Part I · Junior, made deep: the machine and the wire (34 sessions)
+
+### Phase 1 · Linux, properly (8)
+Goal: any Linux box is readable to you, not just the one you built.
+
+| # | Session | Work |
+|---|---|---|
+| 1 | Boot and systemd | firmware → kernel → systemd; units, targets, dependencies; write a service with restart and limits |
+| 2 | Processes from the inside | `/proc`, signals, file descriptors, `strace`; why PID 1 is special (and why containers care) |
+| 3 | Disks and filesystems | block devices, partitions, LVM, mounts, inodes; grow an EBS volume live |
+| 4 | Users, permissions, capabilities | sudo, setuid, capabilities (you used `setcap` in lesson 6), SSH hardening |
+| 5 | Bash for operators | strict mode, traps, idempotency, `shellcheck`; a script that's safe to run twice |
+| 6 | Packages and updates | dnf, repositories, signatures, unattended security updates, reboots |
+| 7 | Performance, first look | the USE method; `vmstat`, `iostat`, `ss`, `sar`; read a sick machine |
+| 8 | Review #1 | cumulative quiz, teach-back, retro |
+
+**Gate:** rebuild Dristi's server from a bare instance with one idempotent script you can explain line by line, then diagnose three faults I inject (full disk, runaway process, broken unit).
+
+### Phase 2 · Networks for operators (8)
+Goal: you can follow a packet anywhere, and design a network instead of accepting a default one.
+
+| # | Session | Work |
+|---|---|---|
+| 9 | Subnets, routes, CIDR | routing tables, gateways; carve a network on paper, then in VMs |
+| 10 | TCP you can see | handshake, retransmits, TIME_WAIT, window; `tcpdump` on real traffic |
+| 11 | DNS all the way down | stub → recursive → authoritative; run your own resolver and zone |
+| 12 | TLS and PKI | run your own certificate authority; mutual TLS between two services |
+| 13 | Firewalls and NAT | nftables by hand; what security groups really are |
+| 14 | Load balancing | L4 vs L7, health checks, sticky sessions; HAProxy in front of two app servers |
+| 15 | Cloud networks | VPC, public and private subnets, NAT gateway (and its bill), endpoints |
+| 16 | Review #2 | review, blog #1 |
+
+**Gate:** a private two-tier network of VMs with a load balancer in front of two app servers; kill one mid-request and explain every packet in the `tcpdump`.
+
+### Phase 3 · Go for platform work (6)
+Goal: enough Go to read and write platform tools. Kubernetes, Terraform, OpenTofu, Prometheus, containerd, etcd, Argo CD and Caddy are all written in Go.
+
+| # | Session | Work |
+|---|---|---|
+| 17 | Go for a Kotlin developer | types, errors as values, packages, modules |
+| 18 | A real CLI | flags, config, exit codes, JSON output |
+| 19 | HTTP clients and servers | timeouts, contexts, graceful shutdown |
+| 20 | Concurrency | goroutines, channels, `select`, worker pools |
+| 21 | Testing and shipping | table tests, a static Arm binary, a release in CI |
+| 22 | Review #3 | build `pe-check`: a CLI that checks DNS, TLS expiry and health for a list of URLs |
+
+### Phase 4 · Containers from scratch (6)
+Goal: a container is a Linux process you could build yourself.
+
+| # | Session | Work |
+|---|---|---|
+| 23 | Namespaces | `unshare` by hand: PID, mount, network, UTS |
+| 24 | cgroups v2 | limit memory and CPU yourself; read an OOM kill |
+| 25 | Images are tarballs | layers, overlayfs, the OCI image spec; unpack one by hand |
+| 26 | A runtime in Go | ~200 lines: namespaces + cgroup + chroot that runs your Dristi image's rootfs |
+| 27 | Image hygiene | small bases, non-root, scanning; why your Dristi image is multi-stage |
+| 28 | Review #4 | teach-back: what `docker run` does, syscall by syscall |
+
+### Phase 5 · Delivery pipelines (6)
+Goal: change reaches production often, safely, and reversibly.
+
+| # | Session | Work |
+|---|---|---|
+| 29 | Branching and trunk-based development | small batches, feature flags, why long branches hurt |
+| 30 | CI design | stages, caching, artifacts, matrix builds, speed budgets |
+| 31 | Deploy strategies by hand | rolling, blue-green, canary with Caddy weights |
+| 32 | Database changes safely | expand/contract migrations that survive a rollback |
+| 33 | Automatic rollback | health-gated deploys; roll back without a human |
+| 34 | Review #5 | 🏁 **Milestone: junior, deep** |
+
+**Gate:** a zero-downtime Dristi deploy that rolls itself back when the new version fails its health check. *Optional certification: LFCS.*
+
+## Part II · Mid: infrastructure as software (30 sessions)
+
+### Phase 6 · Infrastructure as code (8)
+Goal: no click-ops. Every piece of Dristi's AWS from lessons 4–12 lives in code.
+
+| # | Session | Work |
+|---|---|---|
+| 35 | Why code, from a bash script | drift, review, repeatability; your own crude "apply" script first |
+| 36 | OpenTofu basics | providers, resources, plan/apply, the graph |
+| 37 | State | what state is, remote state in S3, locking, never edit by hand |
+| 38 | Import what you clicked | bring lessons 4–12's instance, EIP, security group, bucket and IAM under code |
+| 39 | Modules and environments | a network module, dev and prod from the same code |
+| 40 | IaC in CI | plan in the pull request, apply on merge, drift detection |
+| 41 | Testing and policy | `tofu test`, policy checks (no public buckets, required tags) |
+| 42 | Review #6 | review |
+
+**Gate:** destroy and recreate all of Dristi's AWS from code, restore last night's backup, and be live again in under an hour. *Optional certification: Terraform Associate (OpenTofu is a fork; the exam is Terraform).*
+
+### Phase 7 · Kubernetes from first principles (10)
+Goal: Kubernetes is a set of control loops you understand, not a black box you configure.
+
+| # | Session | Work |
+|---|---|---|
+| 43 | Desired state | write a reconcile loop in Go that keeps N processes running |
+| 44 | The architecture | API server, etcd, scheduler, controllers, kubelet; who does what |
+| 45 | The hard way, I | certificates, etcd, control plane on local Arm VMs |
+| 46 | The hard way, II | workers, container runtime, pod networking; first pod |
+| 47 | Workloads | pods, deployments, services, probes, resources, QoS |
+| 48 | Cluster networking | CNI, kube-proxy, cluster DNS, network policies |
+| 49 | State on Kubernetes | volumes, CSI, StatefulSets; should Postgres live here? |
+| 50 | Getting traffic in | Ingress vs Gateway API, cert-manager |
+| 51 | Packaging | Helm vs Kustomize; package Dristi |
+| 52 | Review #7 | review |
+
+**Gate:** Dristi and the wallet run on a cluster you built; drain and kill a node, and explain what every component did while traffic kept flowing. *Optional certification: CKA.*
+
+### Phase 8 · GitOps and progressive delivery (5)
+| # | Session | Work |
+|---|---|---|
+| 53 | GitOps from scratch | a cron job that applies a git repo; why that's not enough |
+| 54 | Argo CD | sync, health, drift, app-of-apps |
+| 55 | Environments and promotion | dev → staging → prod by pull request |
+| 56 | Canaries with metrics | Argo Rollouts: shift traffic, analyse, abort |
+| 57 | Review #8 | review |
+
+### Phase 9 · Observability (7)
+| # | Session | Work |
+|---|---|---|
+| 58 | Logs | structured logs, shipping and querying (Loki) |
+| 59 | Metrics, the model | counters, gauges, histograms; write an exporter in Go |
+| 60 | Prometheus and PromQL | scraping, labels, cardinality, rate vs increase |
+| 61 | Traces | OpenTelemetry collector, spans across Caddy → Dristi → Postgres |
+| 62 | Dashboards that answer questions | RED and USE dashboards, not walls of graphs |
+| 63 | SLOs and burn-rate alerts | pick SLIs for Dristi, set objectives, alert on budget burn |
+| 64 | Review #9 | 🏁 **Milestone: mid** |
+
+**Gate:** an injected fault fires a burn-rate alert, and you find the cause from the trace in under 10 minutes.
+
+## Part III · Senior: reliability, security, the product (26 sessions)
+
+### Phase 10 · Reliability engineering (7)
+| # | Session | Work |
+|---|---|---|
+| 65 | Incident response | roles, communication, severity; a mock incident |
+| 66 | On-call and runbooks | sustainable rotations, alert hygiene, toil budgets |
+| 67 | Postmortems | blameless format, contributing factors, follow-ups that happen |
+| 68 | Capacity and load | load tests, saturation points, headroom |
+| 69 | Failure modes | timeouts, retries, circuit breakers, bulkheads, from the platform side |
+| 70 | Disaster recovery | RPO and RTO, multi-AZ, a restore drill at platform scale |
+| 71 | Game day | break the platform on purpose; write the postmortem |
+
+### Phase 11 · Security and the supply chain (7)
+| # | Session | Work |
+|---|---|---|
+| 72 | Threat model the platform | what an attacker wants, where they'd start |
+| 73 | No long-lived keys | GitHub Actions → AWS by OIDC; replace lesson 12's static key with a role |
+| 74 | Workload identity | service accounts, pod identity, least privilege inside the cluster |
+| 75 | Secrets | SOPS, then a secrets operator; rotation without downtime |
+| 76 | Policy as code | admission policies: no root, no `:latest`, required limits |
+| 77 | Supply chain | SBOMs, signed images, provenance; verify before deploy |
+| 78 | Review #10 | review |
+
+### Phase 12 · The platform as a product (7)
+| # | Session | Work |
+|---|---|---|
+| 79 | What a platform is | CNCF white paper, Team Topologies, cognitive load |
+| 80 | Users and their journeys | interview a developer (your backend-course self); map the path to production |
+| 81 | A golden path | a service template: code, CI, deploy, dashboards, alerts, all wired |
+| 82 | Self-service | a CLI first, then a portal (Backstage) if it earns its place |
+| 83 | Platform APIs | Crossplane: a database or bucket from a Kubernetes object |
+| 84 | Measuring the platform | DORA metrics, adoption, a developer survey |
+| 85 | Review #11 | 🏁 **Milestone: senior, machine half** |
+
+**Gate:** a friend who has never seen the platform takes a new service from nothing to production, with a dashboard and an SLO alert, in under 30 minutes, following only your docs.
+
+### Phase 13 · Cost and scale (5)
+| # | Session | Work |
+|---|---|---|
+| 86 | Where the money goes | tagging, cost allocation, the bill per service |
+| 87 | Rightsizing and autoscaling | requests vs usage, horizontal and cluster autoscaling, spot |
+| 88 | Many teams, one platform | multi-tenancy, quotas, namespaces vs clusters |
+| 89 | Many accounts | AWS Organizations, guardrails, why one account doesn't scale |
+| 90 | Review #12 | review |
+
+## Part IV · Senior craft (6 sessions)
+
+| # | Session | Work |
+|---|---|---|
+| 91 | Design docs | write an RFC for a real platform change; get it reviewed |
+| 92 | Migrations | move live traffic between systems without a big bang |
+| 93 | Influence | getting teams to adopt, deprecating what they love |
+| 94 | Mentoring and review | reviewing infra changes; teaching what you know |
+| 95 | Strategy | build vs buy vs retire; a one-page platform roadmap |
+| 96 | Capstone | present the platform: architecture, SLOs, a postmortem, the roadmap. 🏁 **Course complete** |
+
+*Optional certification at the end: CNPA (Certified Cloud Native Platform Engineering Associate).*
+
+## How a session works
+
+Same as the Dristi lessons, which you've followed end to end: read the lesson, then do the hands-on, then Think boxes, quiz and teach-back, with real commands and real output, cited sources, one primary source per lesson, and a reference sheet. From the backend course: spaced recall at the start of each session, a review every 7th, and a gate at the end of each phase.
+
+## Open questions
+
+These decide the final plan. Answer them in chat and the plan gets locked as v1.0.
+
+1. **Time:** three ~2-hour sessions a week (about 8 months), or fewer and longer?
+2. **Money:** how much a month for cloud labs after the credit? "Local first" costs only the server you already run.
+3. **Go:** include Phase 3, or write platform tools in Kotlin instead? (Go is what the ecosystem is written in; Kotlin is what you know.)
+4. **Certifications:** take any (LFCS, Terraform Associate, CKA, CNPA) as milestones, or skip them?
+5. **Order with the backend course:** finish backend first, interleave, or start this now?
+6. **Format:** keep "read ahead, then do", or switch to the backend course's live Socratic sessions?

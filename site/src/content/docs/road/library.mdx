@@ -1,0 +1,122 @@
+---
+title: 'The library'
+description: Books, free courses, labs, blogs, newsletters, podcasts, conferences and certifications for platform engineering, junior to senior, each checked against its official page.
+sidebar:
+  label: 'The library'
+  order: 3
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Checked on 2026-12-07">
+Every edition, year and link below was checked against its publisher's or author's page. 🆓 = free to read or watch. Not everything is needed: each phase in the [plan](../plan/) names one primary source; the rest is for depth.
+</Aside>
+
+## Read in this order (the spine)
+
+If you read nothing else, these seven carry you from junior to senior:
+
+| When | Book | Why |
+|---|---|---|
+| Part I | *How Linux Works*, 3rd ed., Brian Ward (No Starch, 2021) | the whole machine, boot to network, in one readable book |
+| Part I | *Computer Networks: A Systems Approach*, Peterson & Davie 🆓 [book.systemsapproach.org](https://book.systemsapproach.org) | networks from first principles, free |
+| Part II | *Infrastructure as Code*, 3rd ed., Kief Morris (O'Reilly, 2025) | the why and the patterns behind any IaC tool |
+| Part II | *Kubernetes: Up and Running*, 3rd ed., Burns, Beda, Hightower, Evenson (O'Reilly, 2022) | by people who built Kubernetes |
+| Part III | *The Site Reliability Workbook* 🆓 [sre.google](https://sre.google/books/) | SLOs, alerting, on-call, postmortems, worked through |
+| Part III | *Platform Engineering*, Camille Fournier & Ian Nowland (O'Reilly, 2024) | the product half: what makes a platform worth using |
+| Part IV | *The Staff Engineer's Path*, Tanya Reilly (O'Reilly, 2022) | the senior-to-staff craft: scope, strategy, influence |
+
+## By topic
+
+### Linux and systems
+- *The Linux Command Line*, William Shotts 🆓 [linuxcommand.org](https://linuxcommand.org/tlcl.php.html) (free PDF; print edition from No Starch).
+- *How Linux Works*, 3rd ed., Brian Ward (No Starch, 2021). [No Starch](https://nostarch.com/howlinuxworks3)
+- *Systems Performance: Enterprise and the Cloud*, 2nd ed., Brendan Gregg (Addison-Wesley, 2020). [Book site](https://www.brendangregg.com/systems-performance-2nd-edition-book.html). Start with his free [USE Method](https://www.brendangregg.com/usemethod.html) page.
+- *Learning eBPF*, Liz Rice (O'Reilly, 2023): for senior-level debugging and observability.
+
+### Networks
+- *Computer Networks: A Systems Approach*, Peterson & Davie 🆓 [book.systemsapproach.org](https://book.systemsapproach.org).
+- *Computer Networking: A Top-Down Approach*, 9th ed., Kurose & Ross (Pearson, 2025), with the authors' 🆓 [video lectures](https://gaia.cs.umass.edu/kurose_ross/lectures.php).
+- *Beej's Guide to Network Programming* 🆓 [beej.us](https://beej.us/guide/bgnet/): sockets, for when you write Go network code.
+
+### Containers and Kubernetes
+- *Container Security*, 2nd ed., Liz Rice (O'Reilly, 2025): namespaces, cgroups and images, explained from the kernel up.
+- *Kubernetes: Up and Running*, 3rd ed. (O'Reilly, 2022).
+- *Kubernetes The Hard Way*, Kelsey Hightower 🆓 [GitHub](https://github.com/kelseyhightower/kubernetes-the-hard-way): four ARM64 or AMD64 machines, every component by hand. Phase 7.
+- *The Kubebuilder Book* 🆓 [book.kubebuilder.io](https://book.kubebuilder.io): writing your own Kubernetes APIs and controllers.
+
+### Go
+- *Learning Go*, 2nd ed., Jon Bodner (O'Reilly, 2024).
+- 🆓 [Go by Example](https://gobyexample.com) and 🆓 [A Tour of Go](https://go.dev/tour).
+
+### Infrastructure as code and the cloud
+- *Infrastructure as Code*, 3rd ed., Kief Morris (O'Reilly, 2025).
+- *Terraform: Up & Running*, 3rd ed., Yevgeniy Brikman (O'Reilly, 2022). Written for Terraform; nearly all of it applies to 🆓 [OpenTofu](https://opentofu.org), the Linux Foundation fork the plan uses.
+- 🆓 [AWS Well-Architected Framework](https://aws.amazon.com/architecture/well-architected/): six pillars (operational excellence, security, reliability, performance efficiency, cost optimization, sustainability).
+- 🆓 [The Amazon Builders' Library](https://builder.aws.com/learn/topics/builders-library): "in-depth articles from the most senior engineers" at Amazon, on timeouts, retries, deploys and more. Gold for Part III.
+
+### Delivery
+- *Accelerate*, Forsgren, Humble & Kim (IT Revolution, 2018): the research behind the DORA metrics.
+- 🆓 [DORA research](https://dora.dev/research/): the yearly reports, latest 2025.
+
+### Reliability and observability
+- Google's SRE books 🆓 [sre.google/books](https://sre.google/books/): *Site Reliability Engineering* (1st ed. free online; a 2nd edition, O'Reilly 2026, is out), *The Site Reliability Workbook* (free), *Building Secure and Reliable Systems* (free).
+- *Implementing Service Level Objectives*, Alex Hidalgo (O'Reilly, 2020): SLOs in depth.
+- *Observability Engineering*, 2nd ed., Majors, Fong-Jones & Miranda (O'Reilly, 2026): nearly rewritten, now covering cost and open-source tooling.
+- *Release It!*, 2nd ed., Michael Nygard (Pragmatic Bookshelf, 2018): how production systems fail, and the patterns that stop it.
+- *Designing Data-Intensive Applications*, 2nd ed., Kleppmann & Riccomini (O'Reilly, 2026): for the senior platform engineer who runs other people's databases.
+
+### Platforms, teams and the product half
+- *Platform Engineering*, Fournier & Nowland (O'Reilly, 2024).
+- *Team Topologies*, 2nd ed., Skelton & Pais (2025). [teamtopologies.com](https://teamtopologies.com)
+- 🆓 [CNCF Platforms white paper](https://tag-app-delivery.cncf.io/whitepapers/platforms/) and 🆓 [Platform Engineering Maturity Model](https://tag-app-delivery.cncf.io/whitepapers/platform-eng-maturity-model/) (aspects: investment, adoption, interfaces, operations, measurement).
+- 🆓 Evan Bottcher, [What I Talk About When I Talk About Platforms](https://martinfowler.com/articles/talk-about-platforms.html) (2018). Ten minutes; read it first.
+
+### Senior and staff craft
+- *The Staff Engineer's Path*, Tanya Reilly (O'Reilly, 2022).
+- *Staff Engineer: Leadership beyond the management track*, Will Larson (2021). 🆓 much of it at [staffeng.com](https://staffeng.com).
+- 🆓 [Dropbox engineering career framework](https://dropbox.github.io/dbx-career-framework/), SRE track: what each level is expected to do.
+
+## Free courses and hands-on labs
+- 🆓 [The Missing Semester of Your CS Education](https://missing.csail.mit.edu) (MIT, 2026): shell, editors, git, the tools nobody teaches.
+- 🆓 [Linux Upskill Challenge](https://linuxupskillchallenge.org): 21 days, 1–2 hours a day, on a real server; restarts the first Monday of every month.
+- [iximiuz Labs](https://labs.iximiuz.com): Linux, containers, Kubernetes and networking challenges on real machines in the browser (free tier, paid plans).
+- 🆓 [roadmap.sh DevOps roadmap](https://roadmap.sh/devops): a checklist to see what you've covered. (roadmap.sh has no platform-engineering roadmap yet.)
+
+## Short and visual
+- [Julia Evans' zines](https://wizardzines.com). Free: *Networking! ACK!*, *Linux debugging tools you'll love*, *Let's learn tcpdump!*, *Spying on your programs with strace*, *Profiling & tracing with perf*. Paid: *How DNS Works*, *How Containers Work!*, *Bite Size Linux!*, *Bite Size Networking!*.
+
+## Blogs (all live as of 2026-12)
+- [Julia Evans, jvns.ca](https://jvns.ca): Linux, networking and debugging, explained plainly.
+- [Brendan Gregg](https://www.brendangregg.com): performance and tracing.
+- [Charity Majors, charity.wtf](https://charity.wtf): observability, on-call, engineering leadership.
+- [Dan Luu](https://danluu.com): long, evidence-heavy essays on systems and engineering.
+- [The Cloudflare blog](https://blog.cloudflare.com): networking and incident write-ups at scale.
+
+## Newsletters and podcasts
+- 🆓 [SRE Weekly](https://sreweekly.com): incidents and reliability reading, weekly (issue #546 on 6 Dec 2026).
+- 🆓 [Last Week in AWS](https://www.lastweekinaws.com): AWS news, with an eye on cost.
+- 🆓 [Kubernetes Podcast from Google](https://kubernetespodcast.com) (episode #273, Nov 2026).
+- 🆓 [Software Engineering Daily](https://softwareengineeringdaily.com).
+
+## Conferences (talks free online)
+- 🆓 [PlatformCon](https://platformcon.com): a conference just for platform engineering; talks streamed free, past ones on [YouTube](https://www.youtube.com/@PlatformEngineering).
+- 🆓 KubeCon talks on the [CNCF YouTube channel](https://www.youtube.com/c/cloudnativefdn).
+- 🆓 [SREcon](https://www.usenix.org/srecon) (USENIX, whose materials are "free to publish and free to read"). Next: SREcon27 Americas, April 2027.
+
+## Certifications (optional milestones)
+
+| Cert | Body | Format | Fits after |
+|---|---|---|---|
+| LFCS | Linux Foundation | hands-on, 2 h | Part I |
+| Terraform Associate (004) | HashiCorp | multiple choice, 1 h, $70.50 | Phase 6 |
+| CKA | Linux Foundation / CNCF | hands-on, 2 h | Phase 7 |
+| CKS | Linux Foundation / CNCF | | Phase 11 |
+| [CNPA](https://training.linuxfoundation.org/certification/certified-cloud-native-platform-engineering-associate-cnpa/) | Linux Foundation / CNCF | multiple choice, 2 h | Part III |
+| CNPE | Linux Foundation / CNCF | announced as the next step after CNPA; details not confirmed | later |
+
+Prices change often (the Linux Foundation runs frequent sales); check before buying. Certificates open doors for interviews; the gates in the plan are what make you good.
+
+## Communities
+- [r/devops](https://www.reddit.com/r/devops/), [r/aws](https://www.reddit.com/r/aws/) (from the Dristi course), and [r/kubernetes](https://www.reddit.com/r/kubernetes/).
+- The [CNCF Slack](https://slack.cncf.io) and your local Kubernetes or cloud-native meetup.

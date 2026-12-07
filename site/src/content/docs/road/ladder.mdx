@@ -1,0 +1,53 @@
+---
+title: 'The ladder: junior to senior'
+description: What a platform engineer is, and what changes at each level from junior to staff, so the course plan aims at the right things.
+sidebar:
+  label: 'The ladder'
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Draft v0.1, 2026-12-07">
+This page and the [plan](../plan/) are a proposal. The open questions at the end of the plan decide the final shape.
+</Aside>
+
+## What the job is
+
+The Dristi course had you build every piece yourself. A platform engineer builds those pieces **for other engineers**, so they don't each have to.
+
+- Evan Bottcher's definition, the one most people quote: "A digital platform is a foundation of self-service APIs, tools, services, knowledge and support which are arranged as a compelling internal product" ([martinfowler.com, 2018](https://martinfowler.com/articles/talk-about-platforms.html)).
+- The CNCF calls a platform "an integrated collection of capabilities defined and presented according to the needs of the platform's users" ([CNCF Platforms white paper](https://tag-app-delivery.cncf.io/whitepapers/platforms/)). Platform engineering is "the practice of planning and providing such computing platforms to developers and users" ([CNCF maturity model](https://tag-app-delivery.cncf.io/whitepapers/platform-eng-maturity-model/)).
+- Team Topologies defines the platform team as one that provides "a compelling internal product to accelerate delivery by Stream-aligned teams" ([Team Topologies](https://teamtopologies.com/key-concepts)).
+
+Two halves, then:
+
+1. **The machine half:** Linux, networks, containers, Kubernetes, infrastructure as code, delivery, observability, reliability, security. This is the same ground as SRE and DevOps, and most of the course.
+2. **The product half:** treating other engineers as your users, and building golden paths, self-service and documentation that they choose to use. This is what makes it *platform* engineering, and what seniors are judged on.
+
+## The levels
+
+Companies name levels differently; what changes is **scope**. Dropbox's public career framework has an SRE track, and it says it plainly ([Dropbox engineering career framework](https://dropbox.github.io/dbx-career-framework/)):
+
+- Entry level (IC1): "I execute on defined tasks and contribute to solving problems with defined solutions."
+- Mid level (IC3): "I own and deliver projects in service of quarterly goals on the team", working "primarily with my direct team and cross-functional partners."
+
+Above that, scope grows to several teams, then the whole organisation. The table is my synthesis of those sources plus the books in the [library](../library/), so read it as a working definition, not a standard:
+
+| | **Junior** | **Mid** | **Senior** | **Staff+** |
+|---|---|---|---|---|
+| **Scope** | a task | a project, one component | several teams, a capability | the organisation |
+| **Machine half** | fluent on one Linux server: processes, networking, containers, CI. Changes IaC inside existing modules. Follows runbooks | designs IaC modules, runs Kubernetes workloads, builds pipelines with safe deploys, defines SLOs and alerts | designs the platform's architecture: clusters, accounts, networks, disaster recovery, capacity, security model | chooses what to build, buy or retire; sets standards across all of it |
+| **Incidents** | shadows on-call, fixes with a runbook | primary on-call, debugs unknown failures | runs the incident, writes the postmortem, fixes the class of problem | changes the system so whole classes stop happening |
+| **Product half** | automates their own toil | builds a tool other teams use | builds golden paths; measures adoption and delivery (DORA) | platform strategy and roadmap, funding, team shape |
+| **People** | learns in review | reviews others' work | mentors, writes design docs others follow | influences without authority |
+| **You already did** | most of it, in Dristi lessons 1–13 | | | |
+
+Staff+ comes in flavours. Will Larson names four: "Tech Lead, Architect, Solver, Right Hand" ([StaffEng](https://staffeng.com/guides/staff-archetypes)).
+
+## What this means for the course
+
+- **Junior is mostly done.** Dristi's 13 lessons, done by hand, put you at the junior line for one server. Part I makes it deep and general: any Linux machine, any network, containers from the inside.
+- **Mid is the bulk:** infrastructure as code, Kubernetes, GitOps, observability. Part II.
+- **Senior is half machine, half judgment:** reliability, security, the platform as a product, cost. Part III, then the senior craft (design docs, migrations, influence) in Part IV.
+- **Level comes from evidence, not hours.** Every phase ends in a gate you can show someone: a working system, a drill you ran, a document you wrote.
