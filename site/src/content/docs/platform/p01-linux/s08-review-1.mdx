@@ -1,0 +1,196 @@
+---
+title: 'S08 · Review #1 and the phase 1 gate'
+description: A cumulative check of sessions 1 to 7 from memory, a teach-back, a retro, and the phase 1 gate. Rebuild a server from bare with one idempotent script, then find three faults injected into it.
+sidebar:
+  label: 'S08 · Review #1 + gate'
+  order: 8
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: review + gate · ≈2 h, plus the gate in its own sitting">
+**recall without notes** → **mixed questions** → **teach-back and retro** → **the gate**. Win: proof, not a feeling, that phase 1 stuck. The [Linux sheet](../sheet-linux/) is the one page to keep from it.
+</Aside>
+
+<Aside type="note" title="How review works">
+Do the recall boxes **before** opening any session or the sheet. Struggling to remember is what makes it stick; looking it up first skips the part that works. Then check your answers, and reread only the parts you got wrong.
+</Aside>
+
+## Part 1 · Recall, from memory
+
+<Think id="pf-s08-recall-boot" prompt="S01: write the boot relay from power-on to multi-user.target, every runner in order, and what each hands to the next." revealLabel="Check">
+Firmware (minimal hardware setup) → boot loader (loads the kernel with a command line, `root=UUID=…`) → kernel → initrd (a small temporary root filesystem that finds and mounts the real root) → systemd as PID 1 → `default.target`, usually `multi-user.target` on a server, pulling in every unit it wants in `After=` order. `systemd-analyze` times the legs, `critical-chain` shows the slowest path.
+</Think>
+
+<Think id="pf-s08-recall-unit" prompt="S01 and S04: write a complete unit file, from memory, for a service that runs /usr/local/bin/web, restarts after crashes (not after a deliberate stop), can't use more than 200 MB, runs as a throwaway user, may bind port 80, and starts at boot." revealLabel="Check">
+```ini
+[Unit]
+Description=Web
+
+[Service]
+ExecStart=/usr/local/bin/web
+Restart=on-failure
+MemoryMax=200M
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+```
+Then `sudo systemctl daemon-reload` and `sudo systemctl enable --now web`. Missed one? Reread that brick: S01 brick 4 (restart, memory, user), S04 brick 4 (capability).
+</Think>
+
+<Think id="pf-s08-recall-exit" prompt="S02 and S05: what do exit codes 0, 1, 2, 126, 127, 130, 137 and 143 usually mean?" revealLabel="Check">
+0 success · 1 general failure · 2 misuse (by convention, like disk-check's bad argument, or `ls` on a missing file) · 126 found but not executable · 127 command not found · 130 = 128+2, SIGINT (Ctrl+C) · 137 = 128+9, SIGKILL (OOM killer, or a stop that timed out) · 143 = 128+15, SIGTERM.
+</Think>
+
+<Think id="pf-s08-recall-disk" prompt="S03: three different reasons a write can fail with 'No space left on device' or a disk can look full. One command each to confirm it." revealLabel="Check">
+Out of blocks: `df -h`. Out of inodes: `df -i`. Space held by a deleted-but-open file (`df` full, `du` can't find it): `sudo find /proc/[0-9]*/fd -lname '*(deleted)'`. (Bonus: ext4 keeps 5% for root, so a normal user hits the wall before root does.)
+</Think>
+
+<Think id="pf-s08-recall-perms" prompt="S04: a directory is drwx--x---, owner app, group web. Can a member of web list it? Open a file in it whose name they know? Delete a file in it? Can anyone else?" revealLabel="Check">
+Group `web` has only `x`: they can't list it (no `r`), they **can** open a file whose name they know, if the file's own permissions allow, and they can't delete (no `w`). Everyone else has `---`: they can't even pass through.
+</Think>
+
+<Think id="pf-s08-recall-strict" prompt="S05: what does each part of set -euo pipefail catch, and name one case where -e does NOT stop a script." revealLabel="Check">
+`-e`: exit when a command fails. `-u`: using an unset variable is an error. `-o pipefail`: a pipeline fails if any part fails, not just the last. `-e` is ignored inside an `if`/`while` test, in any command of a `&&`/`||` list except the last, after `!`, and in everything a function runs when that function is called from those places.
+</Think>
+
+<Think id="pf-s08-recall-patch" prompt="S06: 'dnf upgrade' finished without errors. Name two ways the server can still be running unpatched code, and the command that tells you." revealLabel="Check">
+Services started before the update still have the old code in memory (`sudo dnf needs-restarting -s`), and the running kernel is the old one until a reboot (`sudo dnf needs-restarting -r`, `uname -r` vs `rpm -q kernel-core`). On AL2023, also: the repositories are locked to a release, so `dnf check-release-update`.
+</Think>
+
+<Think id="pf-s08-recall-use" prompt="S07: draw the USE grid for CPU, memory and disk. In each cell, one metric and the tool that shows it." revealLabel="Check">
+| | Utilisation | Saturation | Errors |
+|---|---|---|---|
+| CPU | `us`+`sy` (`vmstat 1`, `mpstat`) | `r` > CPUs (`vmstat`), PSI cpu, pidstat `%wait` | rare |
+| Memory | `available` (`free -m`) | `si`/`so` (`vmstat`), PSI memory, `sar -B` | OOM kills (`journalctl -k`) |
+| Disk | `%util` (`iostat -xz 1`) | `aqu-sz`, `await` (`iostat`), `b`/`wa` (`vmstat`), PSI io | kernel log I/O errors |
+</Think>
+
+## Part 2 · Mixed questions
+
+<Quiz
+  question="You edit /usr/lib/systemd/system/sshd.service to add RestartSec=5. What's wrong with that?"
+  options={[
+    'The next package update can overwrite your change',
+    'systemd ignores units in /usr/lib after first boot',
+    'RestartSec is only allowed in a [Unit] section',
+  ]}
+  answer={0}
+>
+That directory belongs to the package manager. Use `sudo systemctl edit sshd`: a drop-in in `/etc/systemd/system/sshd.service.d/`, which updates never touch. (S01, and S06's `rpm -V` would also show the edit.)
+</Quiz>
+
+<Quiz
+  question="A container's PID 1 is a shell script that starts the app in the background and sleeps. docker stop takes 10 s. Why?"
+  options={[
+    'The app ignores SIGTERM because it runs as root',
+    'The shell, as PID 1, gets SIGTERM and has no handler',
+    'Docker waits for the sleep to finish on its own',
+  ]}
+  answer={1}
+>
+SIGTERM goes to PID 1 only. As namespace init, the shell ignores signals it has no handler for, so nothing stops until SIGKILL at 10 s. `exec` the app instead, or use `--init`. (S02)
+</Quiz>
+
+<Quiz
+  question="df shows / at 100%, du -sh / shows 40% of the disk. What's most likely?"
+  options={[
+    'The filesystem is out of inodes',
+    'A process holds a deleted file open',
+    'The disk is mounted read-only',
+  ]}
+  answer={1}
+>
+`du` adds up files it can reach by name; `df` counts used blocks. The gap is space with no name: a deleted file a process still has open. Restart that process. (S03)
+</Quiz>
+
+<Quiz
+  question="Which is the safest way to let a service you wrote listen on port 443?"
+  options={[
+    'Run it with sudo from a shell script',
+    'Set the setuid bit on its binary, owned by root',
+    'AmbientCapabilities=CAP_NET_BIND_SERVICE with a non-root user',
+  ]}
+  answer={2}
+>
+One capability, a non-root user, all visible in the unit file. setuid root and sudo hand over everything. (S04)
+</Quiz>
+
+<Quiz
+  question="Your baseline script appends to /etc/hosts with >>. What happens on the third run?"
+  options={[
+    'The line appears three times',
+    'bash refuses because the line exists',
+    'The file is rewritten with one line',
+  ]}
+  answer={0}
+>
+Appending isn't idempotent. Check first (`grep -qxF line file || echo line >> file`), or write the whole file and compare, like `put`. (S06)
+</Quiz>
+
+<Quiz
+  question="vmstat shows id 2, wa 90, b 6, r 0. Which resource is the problem?"
+  options={[
+    'CPU: only 2% idle means it is saturated',
+    'Memory: the kernel is busy swapping pages',
+    'Disk: processes are blocked waiting for I/O',
+  ]}
+  answer={2}
+>
+`r` 0 means nothing is waiting for a CPU; `wa` 90 means the CPUs are idle *because* they wait on I/O; `b` 6 processes are blocked on it. Next: `iostat -xz 1`. (S07)
+</Quiz>
+
+## Part 3 · Teach-back and retro
+
+<Think id="pf-s08-teachback" prompt="Explain, as if to a new teammate, what happens when you run sudo systemctl restart web, from your shell to the new process running. Use as many of these as fit: fork, exec, PID 1, unit file, SIGTERM, exit code, cgroup, journal, user, capability." revealLabel="Compare with a model answer">
+*Model answer:* My shell forks and execs `sudo`, which is setuid root, checks sudoers and execs `systemctl` as root. `systemctl` asks systemd (PID 1) to restart the unit. systemd sends SIGTERM to every process in the service's cgroup, waits for them to exit (SIGKILL if they don't, in time) and records the exit code. Then it reads the unit file, forks, sets up the new process (its user, perhaps a dynamic one, its capabilities, its memory limit, stdout and stderr connected to the journal) and execs `ExecStart`. The new process gets a new PID in the same cgroup, and anything it prints lands in `journalctl -u web`.
+</Think>
+
+<Think id="pf-s08-retro" prompt="Retro, honestly: which session was hardest, which idea are you least sure of, and which hands-on step did you skip? (I'll use this to shape the next reviews.)" revealLabel="Done">
+Write it, then say it in the chat too. Skipped hands-on is normal; name it, and do it before the gate. The ideas people most often find slippery here are the `-e` exceptions (S05), directory permissions (S04) and `%util` vs saturation (S07). If one of yours is on that list, reread just that brick.
+</Think>
+
+## Part 4 · The phase 1 gate
+
+The gate proves you can do the work, not just answer questions about it. Two parts, best done in a separate sitting.
+
+### Gate A · Rebuild from bare
+
+Create a **new** practice machine and bring it to a working "Dristi-ready" server with **one script** that you run twice.
+
+```console
+$ limactl create --name=gate1 --cpus=2 --memory=2 --disk=20 template:fedora
+$ limactl start gate1
+```
+
+Copy your script in (`limactl copy`, which drops the execute bit, so `chmod +x` again), run it, run it again. The script must:
+
+1. Refuse to run unless root (exit 2).
+2. Install packages: Docker Engine and Compose (`moby-engine` and `docker-compose` on Fedora 45; I checked they install and `docker compose version` works), plus `strace`, `ShellCheck`, `sysstat`.
+3. Enable Docker at boot and put your user in the `docker` group.
+4. Harden SSH with a drop-in, tested with `sshd -t` before reloading.
+5. Turn on automatic security updates, no automatic reboots.
+6. Install `disk-check` and its hourly timer, running as a dynamic user.
+7. Enable `sysstat` history.
+8. Print a `changed:` line for everything it changes, and **nothing but `done`** on a second run.
+9. Pass `shellcheck` with no warnings.
+
+**Pass when:** the second run prints only `done`; after `limactl stop gate1 && limactl start gate1`, `systemctl is-active docker disk-check.timer dnf5-automatic.timer sysstat` prints four `active`; `sudo sshd -T` shows your SSH settings; `docker run --rm hello-world` works **without** sudo; and you can explain every line to me in the chat. Stretch goal: add a 2 GiB swap file idempotently (on Fedora's btrfs that needs `btrfs filesystem mkswapfile`; look it up in its man page first).
+
+### Gate B · Three faults
+
+Tell me in the chat: **"gate 1 faults"**. I'll break `gate1` in three different ways (one at a time, without telling you what I did), from among: a full disk, a runaway process, a broken unit, a permissions mistake, a deleted-but-open file. For each one, you:
+
+1. Notice the symptom (a failed timer, a slow machine, a service that won't start).
+2. Diagnose it with S07's first-minute list and S01–S06's tools, and name the cause in one sentence.
+3. Fix it, and say how you'd stop it happening again.
+
+**Pass when:** all three are found and fixed, each in under 15 minutes, with the commands you used pasted into the chat.
+
+When both parts pass, phase 1 is done. `limactl delete gate1` afterwards; keep `lab`.
+
+**Next:** Phase 2, Networks for operators. S09, subnets, routes and CIDR: what an IP address and a netmask really say, how a packet finds its way, and the routing table of your practice machine.

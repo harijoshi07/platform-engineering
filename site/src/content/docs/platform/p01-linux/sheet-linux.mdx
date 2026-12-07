@@ -1,0 +1,119 @@
+---
+title: 'Sheet · Linux'
+description: "Phase 1 on one page: boot and systemd units, processes and signals, exit codes, disks and inodes, permissions and capabilities, strict bash, packages and updates, and the first minute on a sick server."
+sidebar:
+  label: 'Sheet · Linux'
+  order: 9
+---
+
+From sessions [S01](../s01-boot-and-systemd/) to [S07](../s07-performance-first-look/). Commands as tested on Fedora 45; they work on Amazon Linux 2023 unless noted.
+
+## Boot and systemd (S01)
+
+Firmware → boot loader → kernel → initrd → **systemd (PID 1)** → `default.target` (`multi-user.target`).
+
+| Do | Command |
+|---|---|
+| boot timing, slowest path | `systemd-analyze`, `systemd-analyze critical-chain`, `… blame` |
+| read a unit, where it lives | `systemctl cat x`, `systemctl show x -p FragmentPath` |
+| after editing a unit file | `sudo systemctl daemon-reload` |
+| start at boot and now | `sudo systemctl enable --now x` |
+| override a package's unit | `sudo systemctl edit x` (drop-in in `/etc/systemd/system/x.service.d/`) |
+| logs | `journalctl -u x -f`, `-b` this boot, `-b -1` last boot, `-p err`, `-k` kernel |
+| timers | `systemctl list-timers`, `systemd-analyze calendar 'hourly'` |
+| one-off unit | `sudo systemd-run --unit=name -p DynamicUser=yes cmd` |
+
+`Wants=` start it too · `Requires=` fail with it · `After=` order only. `/etc/systemd/system` beats `/usr/lib/systemd/system`.
+
+Service safety lines: `Restart=on-failure` · `MemoryMax=200M` · `User=` or `DynamicUser=yes` · `AmbientCapabilities=CAP_NET_BIND_SERVICE` · `UMask=0077`.
+
+## Processes (S02)
+
+| Look at | Where |
+|---|---|
+| state, parent, user, memory | `/proc/PID/status` (`State`, `PPid`, `Uid`, `VmRSS`) |
+| command, program, directory | `/proc/PID/cmdline`, `exe`, `cwd` |
+| open files | `ls -l /proc/PID/fd` |
+| tree | `pstree -p -s PID`, `ps -o pid,ppid,stat,comm --forest` |
+| system calls | `strace -f -e trace=execve,clone cmd` |
+
+States: `R` running · `S` sleeping · `D` waiting on disk (counted in load) · `Z` zombie (fix the parent).
+
+| Signal | No. | | Exit code | Means |
+|---|---|---|---|---|
+| SIGHUP | 1 | reload (convention) | 0 | success |
+| SIGINT | 2 | Ctrl+C | 1 | general failure |
+| SIGKILL | 9 | can't be caught | 126 | not executable |
+| SIGTERM | 15 | please stop | 127 | command not found |
+| SIGCHLD | 17 | a child changed state | 128+N | killed by signal N (130, 137, 143) |
+
+PID 1 ignores signals it has no handler for (containers: `exec` the app, or `--init`).
+
+## Disks and filesystems (S03)
+
+| Do | Command |
+|---|---|
+| disks, partitions, filesystems | `lsblk`, `lsblk -f`, `findmnt` |
+| space, inodes | `df -h`, `df -i` |
+| where the space went | `sudo du -xh --max-depth=1 / \| sort -h` |
+| space with no name | `sudo find /proc/[0-9]*/fd -lname '*(deleted)'` |
+| test fstab before reboot | `sudo mount -a` |
+
+fstab: `UUID=… /mnt/x ext4 defaults,nofail 0 2`. Without `nofail`, a failed mount stops the boot in an emergency shell. Hard link = another name for the same inode; symlink = a file holding a path.
+
+## Users and permissions (S04)
+
+`r`4 `w`2 `x`1 for owner, group, others: `644` file, `755` program or directory, `600` secret, `700` private directory. On a **directory**: `r` list names · `w` create and delete · `x` pass through. Deleting needs `w` on the directory.
+
+| Do | Command |
+|---|---|
+| who am I | `id`, `getent passwd user`, `getent group g` |
+| run as someone else | `sudo -u nobody cmd` |
+| what may I sudo | `sudo -l`; edit with `sudo visudo` |
+| capabilities of a process | `grep Cap /proc/PID/status`, `capsh --decode=HEX` |
+| on a file | `sudo setcap cap_net_bind_service=+ep FILE`, `getcap FILE` |
+
+## Bash (S05)
+
+```bash
+#!/bin/bash
+set -euo pipefail
+src="${1:?usage: script SOURCE}"        # required argument
+limit="${2:-80}"                        # default
+tmp="$(mktemp "$out.XXXXXX")"           # same folder as the result
+trap 'rm -f "$tmp"' EXIT                # clean up on any exit
+cmd > "$tmp" && mv "$tmp" "$out"        # atomic rename
+```
+
+Quote every expansion (`"$var"`, `"$@"`). `for f in ./*.txt`, never `$(ls)`. `-e` is off inside `if`, `while`, `&&`/`||` lists and `!`. Run `shellcheck` on every script.
+
+## Packages and updates (S06)
+
+| Do | Command |
+|---|---|
+| which package owns a file | `rpm -qf /path` |
+| info, files, requirements | `rpm -qi p`, `rpm -ql p`, `rpm -qR p` |
+| what changed since install | `sudo rpm -V p` (`S` size, `5` checksum, `T` time, `c` config) |
+| repos and keys | `dnf repolist`, `rpmkeys --list` |
+| what's waiting | `dnf check-upgrade` (exit 100 = updates), `dnf advisory summary` |
+| security only | `sudo dnf upgrade --security` |
+| restart or reboot needed | `sudo dnf needs-restarting -s`, `-r` |
+| history, undo | `dnf history list`, `dnf history undo N` |
+| AL2023 newer release | `dnf check-release-update`, `sudo dnf upgrade --releasever=latest` |
+| test SSH config | `sudo sshd -t` (then reload), `sudo sshd -T` (effective) |
+
+Idempotent: check, then change only what differs. sshd keeps the **first** value it reads; name drop-ins to sort early (`20-…`).
+
+## The first minute on a sick server (S07)
+
+1. `uptime`
+2. `sudo journalctl -k -p err -b | tail`
+3. `vmstat 1 5` (skip line 1): `r` > CPUs · `si`/`so` · `b`, `wa`
+4. `mpstat -P ALL 1 1`
+5. `pidstat 1 1` (`-d` for disk)
+6. `iostat -xz 1 3`: `aqu-sz` > 1, high `await`; `%util` alone isn't proof on SSDs
+7. `free -m`: read `available`; know what your swap is (zram = compressed RAM)
+8. `cat /proc/pressure/{cpu,memory,io}`
+9. `ip -s link`, `sar -n DEV,ETCP 1 1`
+
+History: `sudo systemctl enable --now sysstat`, then `sar -q`, `sar -B`, `sar -d`.
