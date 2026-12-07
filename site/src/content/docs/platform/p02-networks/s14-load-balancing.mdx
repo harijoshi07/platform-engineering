@@ -1,0 +1,434 @@
+---
+title: 'S14 · Load balancing'
+description: One address in front of several servers. HAProxy in front of two backends in a namespace lab, reading its logs and stats, health checks and what a client sees while a server dies, retries and redispatch, and layer 4 vs layer 7, including what the backends see.
+sidebar:
+  label: 'S14 · Load balancing'
+  order: 14
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**one address, many servers** → **HAProxy in front of two** → **when a server dies** → **layer 4 vs layer 7**. Win: you run a load balancer, kill a server behind it, and can say how many requests failed, why, for how long, and which setting would have hidden it.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s14-recall-dnat" prompt="S13: a DNAT port forward and a reverse proxy both put a server behind another address. What does the backend see as the client's address in each case, and why?" revealLabel="Check">
+DNAT rewrites only the destination of the same connection, so the backend sees the real client. A reverse proxy accepts the connection and opens a **new** one to the backend, so the backend sees the proxy's address. Today's HAProxy is a proxy, and you'll see it pass the client's address along in a header instead. ([S13](../s13-firewalls-and-nat/))
+</Think>
+
+<Think id="pf-s14-recall-refused" prompt="S10: a server process is stopped, the machine is still up. What does a new TCP connection to its port get, and how fast?" revealLabel="Check">
+A RST at once: "connection refused". Keep that in mind: it's what the load balancer gets when a backend dies, and you'll see how it reacts. ([S10](../s10-tcp-you-can-see/))
+</Think>
+
+## The problem
+
+One server is one failure away from an outage, and one deploy away from a restart that drops users. Put two behind a **load balancer** and you can lose one, or restart one, and keep serving, in theory. In practice, people find out during an incident that their health checks were too slow, their retries made things worse, or their app logs show the load balancer's address for every user. Today you run one and break it on purpose.
+
+## Brick 1 · One address, many servers
+
+A load balancer does four things for every connection or request: **accept** it on one address, **pick** a backend, **connect** to it, **relay** in both directions. Everything interesting is in "pick":
+
+- **Which ones are allowed?** Only backends that pass a **health check**, a small request the balancer sends on its own every few seconds.
+- **Which one of those?** The **algorithm**: `roundrobin` (take turns), `leastconn` (fewest open connections, good for long or uneven requests), `source` (hash the client's address, so a client keeps landing on the same server).
+
+And at which layer does it pick?
+
+| | Layer 4 (TCP) | Layer 7 (HTTP) |
+|---|---|---|
+| decides per | connection | request |
+| can read | addresses and ports | method, path, headers, cookies |
+| can route `/api` elsewhere | no | yes |
+| can add `X-Forwarded-For` | no | yes |
+| TLS | passes it through | usually ends it here |
+| AWS's version | Network Load Balancer | Application Load Balancer |
+
+We'll use **HAProxy**, an open-source load balancer that does both. Fedora's package is version 3.4, a long-term supported branch:
+
+```console
+$ sudo dnf install -y haproxy
+$ haproxy -v | head -2
+HAProxy version 3.4.8-1b15b69-1.fc45 2026/11/18 - https://haproxy.org/
+Status: long-term supported branch - will stop receiving fixes around Q2 2031.
+```
+
+## Brick 2 · HAProxy in front of two
+
+**The lab.** Four network namespaces, with `lb` in the middle as the only way between them:
+
+```
+                               ┌── 10.0.1.1 ──── 10.0.1.11  be1
+client 10.0.0.10 ──── 10.0.0.1  lb (HAProxy)
+                               └── 10.0.2.1 ──── 10.0.2.12  be2
+```
+
+Each backend runs a tiny server, `echo.py`, that answers with its name, the path you asked for, the address the connection came **from**, and the `X-Forwarded-For` header if there is one. The hands-on script builds all of it. The interesting file is HAProxy's config:
+
+```
+global
+    log stdout format raw local0
+    user haproxy
+    group haproxy
+
+defaults
+    mode http
+    log global
+    option httplog
+    timeout connect 2s
+    timeout client 30s
+    timeout server 30s
+
+frontend web
+    bind 10.0.0.1:80
+    stats enable
+    stats uri /haproxy-stats
+    default_backend app
+
+backend app
+    balance roundrobin
+    option httpchk GET /health
+    option forwardfor
+    server be1 10.0.1.11:80 check
+    server be2 10.0.2.12:80 check
+```
+
+Sections: **global** (process-wide: log to stdout, which systemd sends to the journal; drop root and run as the `haproxy` user after binding); **defaults** (HTTP mode, a log line per request, and timeouts, which you should always set); a **frontend** that listens and picks a backend; a **backend** with the algorithm, the health check (`GET /health`), and two servers, each with `check` so they get health-checked. With `httpchk`, "responses 2xx and 3xx are considered valid, while all other ones indicate a server failure, including the lack of any response". `haproxy -c -f FILE` checks a config before you load it.
+
+From the client:
+
+```console
+$ for i in 1 2 3 4; do sudo ip netns exec client curl -sS http://10.0.0.1/; done
+be2: / from 10.0.2.1:35202, X-Forwarded-For: 10.0.0.10
+be1: / from 10.0.1.1:51082, X-Forwarded-For: 10.0.0.10
+be2: / from 10.0.2.1:35208, X-Forwarded-For: 10.0.0.10
+be1: / from 10.0.1.1:51086, X-Forwarded-For: 10.0.0.10
+```
+
+Turns, as promised. And look at `from`: `be1` sees the connection coming from `10.0.1.1`, the load balancer's own address on that side, never `10.0.0.10`. The HAProxy manual says it plainly: "Since HAProxy works in reverse-proxy mode, the servers see its IP address as their client address" ([configuration manual, option forwardfor](https://docs.haproxy.org/3.4/configuration.html#4-option%20forwardfor)). `option forwardfor` adds the real client in `X-Forwarded-For`.
+
+**Its log line.** One line per request, in the journal (`sudo journalctl -u lb-haproxy -o cat`):
+
+```
+10.0.0.10:34728 [07/Dec/2026:17:51:28.235] web app/be1 0/0/0/1/1 200 188 - - ---- 1/1/0/0/0 0/0 "GET / HTTP/1.1"
+```
+
+Client; time; frontend; **backend/server** chosen; five timers in ms (`TR/Tw/Tc/Tr/Ta`: reading the request, waiting in a queue, **connecting** to the server, the server's **response** time, total); status; bytes; two cookie fields; the **termination state** (`----` = ended normally); connection counts ending in **retries**. When a request is slow, the timers tell you where: big `Tc` is the network or a struggling server's accept queue; big `Tr` is the app.
+
+**Its stats.** The `stats uri` line gives a status page; add `;csv` for something you can `cut`:
+
+```console
+$ sudo ip netns exec client curl -s "http://10.0.0.1/haproxy-stats;csv" | cut -d, -f1,2,18,37
+# pxname,svname,status,check_status
+web,FRONTEND,OPEN,
+app,be1,UP,L7OK
+app,be2,UP,L7OK
+app,BACKEND,UP,
+```
+
+(In real life, never put the stats page on the public frontend; give it its own address with access control.)
+
+## Brick 3 · When a server dies
+
+Stop `be2` and keep asking, every half second, timing each request:
+
+```console
+$ sudo systemctl stop lb-be2
+ 0.0 s  200 in 0.001449s  be1:
+ 0.6 s  503 in 3.016293s  <htm
+ 4.1 s  200 in 0.001584s  be1:
+ 4.7 s  503 in 3.011682s  <htm
+ 8.2 s  200 in 0.001662s  be1:
+ 8.7 s  200 in 0.001422s  be1:
+ 9.3 s  200 in 0.001547s  be1:
+ 9.8 s  200 in 0.001315s  be1:
+```
+
+(Each line: seconds since the stop, status, time taken, start of the body. The loop is in the hands-on.) Two requests got a **503 after 3 seconds**; then everything went to `be1`. HAProxy's log explains both phases:
+
+```
+10.0.0.10:36972 [07/Dec/2026:17:51:07.114] web app/be2 0/0/-1/-1/3015 503 0 - - SC-- 1/1/0/0/3 0/0 "GET / HTTP/1.1"
+Server app/be2 is DOWN, reason: Layer4 connection problem, info: "ECONNREFUSED returned by OS (Connection refused)", check duration: 0ms. 1 active and 0 backup servers left. 0 sessions active, 0 requeued, 0 remaining in queue.
+```
+
+**Before the health check noticed**, round robin still sent every second request to `be2`. Its connection was refused (`Tc` is `-1`: never connected; `SC`: the server side refused it, "the proxy received a TCP RST or an ICMP message in return", while waiting to **C**onnect). HAProxy retried on the same server (the last field: **3** retries), pausing between tries ("a turn-around timer of min("timeout connect", one second) is applied before a retry occurs on the same server"), then gave up with 503. So 3 seconds, then an error.
+
+**Then the check marked it DOWN.** How long that takes is set per server, and the defaults are in the manual: checks every 2 seconds ("If left unspecified, the delay defaults to 2000 ms"), and a server "will be considered as dead after `<count>` consecutive unsuccessful health checks. This value defaults to 3" ([`inter`](https://docs.haproxy.org/3.4/configuration.html#5.2-inter), [`fall`](https://docs.haproxy.org/3.4/configuration.html#5.2-fall)). Three failed checks two seconds apart, so roughly 4 to 6 seconds after the crash; here `be2` was out of rotation by 8.7 s at the latest. A server that **hangs** instead of refusing is worse: every check also waits for its timeout.
+
+The fix for the window: when a connection to one server fails, try **another**. That's `option redispatch`. Add it to the backend, under `option forwardfor`, check and restart, and repeat the experiment:
+
+```console
+$ sudo systemctl stop lb-be2
+ 0.0 s  200 in 0.002121s  be1:
+ 0.6 s  200 in 0.001237s  be1:
+ 1.1 s  200 in 0.001763s  be1:
+ 1.6 s  200 in 0.001522s  be1:
+```
+
+No errors at all, and no delay. The log shows why:
+
+```
+10.0.0.10:34736 [07/Dec/2026:17:51:28.773] web app/be1 0/0/0/0/0 200 188 - - ---- 1/1/0/0/+1 0/0 "GET / HTTP/1.1"
+```
+
+`+1` in the retries field. The manual: a `+` means "the session has experienced a redispatch", and then "the server name appearing in the log is the one the connection was redispatched to, and not the first one". Start `be2` again and two passing checks later (`rise`, default 2) it's back:
+
+```
+Server app/be2 is UP, reason: Layer7 check passed, code: 200, check duration: 1ms. 2 active and 0 backup servers online. 0 sessions requeued, 0 total in queue.
+```
+
+What this does **not** save: a request that was already **inside** `be2` when it died. A retry is only safe before the server got the request; afterwards HAProxy can't know whether it was handled (a payment, a booking), so it doesn't resend it. That's why apps need graceful shutdown (S02: finish what you started on SIGTERM), and why the phase 2 gate has you kill a server mid-request and explain what you see.
+
+<Think id="pf-s14-think-hang" prompt="be2 doesn't crash; it hangs: it accepts connections but never answers. Which of today's protections still work, and which setting now matters most?" revealLabel="Check">
+The connection succeeds, so there's no refusal to retry or redispatch on. Requests wait for `timeout server` (30 s here) and fail. The health check hangs too and only fails when the check times out, `fall` times in a row. What matters: a sensible `timeout server`, a check timeout (`timeout check`) shorter than the interval, and a health endpoint that really exercises the app (a `/health` that just returns `ok` from a separate thread can stay green while the app is stuck).
+</Think>
+
+## Brick 4 · Layer 4 vs layer 7
+
+At layer 7 HAProxy reads each request, so it can route on it. Send `/api` to `be2` only:
+
+```
+frontend web
+    ...
+    use_backend api if { path_beg /api }
+    default_backend app
+
+backend api
+    option httpchk GET /health
+    option forwardfor
+    server be2 10.0.2.12:80 check
+```
+
+```console
+$ for p in / / /api/books /api/books; do sudo ip netns exec client curl -sS http://10.0.0.1$p; done
+be1: / from 10.0.1.1:54550, X-Forwarded-For: 10.0.0.10
+be2: / from 10.0.2.1:45152, X-Forwarded-For: 10.0.0.10
+be2: /api/books from 10.0.2.1:45156, X-Forwarded-For: 10.0.0.10
+be2: /api/books from 10.0.2.1:45158, X-Forwarded-For: 10.0.0.10
+```
+
+Now the same at layer 4: `mode tcp` and `option tcplog` in `defaults`, no `forwardfor`, no stats, no path rule (`l4.cfg` in the hands-on):
+
+```console
+$ for p in / / /api/books /api/books; do sudo ip netns exec client curl -sS http://10.0.0.1$p; done
+be1: / from 10.0.1.1:54582, X-Forwarded-For: -
+be2: / from 10.0.2.1:45178, X-Forwarded-For: -
+be1: /api/books from 10.0.1.1:54598, X-Forwarded-For: -
+be2: /api/books from 10.0.2.1:45194, X-Forwarded-For: -
+```
+
+HAProxy no longer reads HTTP: paths go anywhere, nothing adds the header, and its log line shrinks to connection facts (`web app/be1 1/0/1 190 --`: timers, bytes, termination). The backend sees only the balancer's address. Layer 4 is simpler, faster and works for anything over TCP (databases, SSH, TLS you don't want to decrypt); layer 7 is what you want in front of web apps.
+
+**Trusting the header.** `X-Forwarded-For` is just a header; any client can send one. An app should believe it only when the connection comes from a proxy it trusts, and take the address that proxy added. That's exactly the "trusted proxies" setting from Dristi lesson 13, now with the reason visible: without it, the backend sees one address for every user.
+
+## 📖 Primary source
+
+The [HAProxy configuration manual](https://docs.haproxy.org/3.4/configuration.html) for 3.4: section 2.1 (the config file's structure), the entries for `balance`, `option httpchk`, `option forwardfor`, `option redispatch`, `retries`, and section 5.2's `check`, `inter`, `fall` and `rise`. Then section 8.2.3, the HTTP log format, with one of your own log lines next to it. The same file is on the practice machine at `/usr/share/doc/haproxy/configuration.txt`.
+
+## Hands-on
+
+<Steps>
+
+1. `sudo dnf install -y haproxy`, then make `~/s14` and save three files in it.
+
+   `echo.py`, the backend:
+
+   ```python
+   #!/usr/bin/env python3
+   """echo.py NAME PORT: a tiny backend that says who it is and who asked."""
+   import sys
+   import time
+   from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+   NAME, PORT = sys.argv[1], int(sys.argv[2])
+
+
+   class Handler(BaseHTTPRequestHandler):
+       def do_GET(self):
+           if self.path == "/health":
+               body = "ok\n"
+           else:
+               if self.path.startswith("/slow"):
+                   time.sleep(5)
+               ip, port = self.client_address
+               xff = self.headers.get("X-Forwarded-For", "-")
+               body = f"{NAME}: {self.path} from {ip}:{port}, X-Forwarded-For: {xff}\n"
+           data = body.encode()
+           self.send_response(200)
+           self.send_header("Content-Type", "text/plain")
+           self.send_header("Content-Length", str(len(data)))
+           self.end_headers()
+           self.wfile.write(data)
+
+       def log_message(self, fmt, *args):
+           if self.path != "/health":
+               sys.stderr.write(f"{self.client_address[0]} {fmt % args}\n")
+
+
+   ThreadingHTTPServer(("", PORT), Handler).serve_forever()
+   ```
+
+   `lab.cfg`: the HAProxy config from brick 2, exactly.
+
+   `lb-lab.sh`, which builds the namespaces, installs the two files and starts everything:
+
+   ```bash
+   #!/bin/bash
+   # lb-lab.sh up|down : client -- lb (HAProxy) -- be1, be2
+   set -euo pipefail
+   [[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 2; }
+
+   # namespace:address:lb-side-interface:lb-side-address
+   links=(client:10.0.0.10:fe0:10.0.0.1 be1:10.0.1.11:be1:10.0.1.1 be2:10.0.2.12:be2:10.0.2.1)
+
+   up() {
+     ip netns list | grep -qw lb || ip netns add lb
+     ip -n lb link set lo up
+     for l in "${links[@]}"; do
+       IFS=: read -r ns addr lbif lbaddr <<< "$l"
+       ip netns list | grep -qw "$ns" || ip netns add "$ns"
+       ip -n "$ns" link set lo up
+       if ! ip -n "$ns" link show eth0 &>/dev/null; then
+         ip link add "$ns-lb" type veth peer name "lb-$ns"
+         ip link set "$ns-lb" netns "$ns" name eth0
+         ip link set "lb-$ns" netns lb name "$lbif"
+         ip -n "$ns" addr add "$addr/24" dev eth0
+         ip -n lb addr add "$lbaddr/24" dev "$lbif"
+         ip -n "$ns" link set eth0 up
+         ip -n lb link set "$lbif" up
+         ip -n "$ns" route add default via "$lbaddr"
+       fi
+     done
+     install -D -m 0644 echo.py /srv/lb/echo.py
+     install -D -m 0644 lab.cfg /etc/haproxy/lab.cfg
+     haproxy -c -q -f /etc/haproxy/lab.cfg
+     for be in be1 be2; do
+       start "lb-$be" "$be" python3 /srv/lb/echo.py "$be" 80
+     done
+     # HAProxy starts as root and drops to the haproxy user itself (see "global")
+     if ! systemctl is-active -q lb-haproxy; then
+       systemctl reset-failed lb-haproxy 2>/dev/null || true
+       systemd-run -q --unit=lb-haproxy -p NetworkNamespacePath=/run/netns/lb \
+         haproxy -db -f /etc/haproxy/lab.cfg
+     fi
+     sleep 2
+     systemctl is-active lb-be1 lb-be2 lb-haproxy | paste -sd' '
+   }
+
+   start() {  # start UNIT NAMESPACE COMMAND...
+     local unit=$1 ns=$2; shift 2
+     systemctl is-active -q "$unit" && return 0
+     systemctl reset-failed "$unit" 2>/dev/null || true
+     systemd-run -q --unit="$unit" -p NetworkNamespacePath="/run/netns/$ns" -p DynamicUser=yes \
+       -p AmbientCapabilities=CAP_NET_BIND_SERVICE "$@"
+   }
+
+   down() {
+     for u in lb-haproxy lb-be1 lb-be2; do
+       systemctl stop "$u" 2>/dev/null || true
+       systemctl reset-failed "$u" 2>/dev/null || true
+     done
+     for ns in client lb be1 be2; do ip netns del "$ns" 2>/dev/null || true; done
+     rm -rf /srv/lb /etc/haproxy/lab.cfg
+     echo "removed"
+   }
+
+   cd "$(dirname "$0")"
+   case "${1:-}" in
+     up) up ;;
+     down) down ;;
+     *) echo "usage: $0 up|down" >&2; exit 2 ;;
+   esac
+   ```
+
+   Why HAProxy isn't a `DynamicUser` unit like the backends: on Fedora, SELinux confines HAProxy to its own rules, which worked here only when it started as root and dropped privileges itself, the way the packaged `haproxy.service` runs it.
+
+2. `chmod +x ~/s14/lb-lab.sh`, `shellcheck` it, `sudo ~/s14/lb-lab.sh up` (twice). Curl `10.0.0.1` four times from `client`, then try `10.0.1.11` directly from `client` (it should time out: `lb` doesn't forward).
+
+3. Read two log lines and the stats CSV. Name every field you can.
+
+4. Brick 3. In one terminal, `sudo journalctl -u lb-haproxy -o cat -f`. In another, start this loop, then stop `be2` from a third (`sudo systemctl stop lb-be2`):
+
+   ```bash
+   start=$(date +%s.%N)
+   for _ in $(seq 1 12); do
+     t=$(echo "$(date +%s.%N) - $start" | bc | xargs printf "%4.1f")
+     sudo ip netns exec client curl -s -m 10 -o /tmp/body -w "$t s  %{http_code} in %{time_total}s  " http://10.0.0.1/
+     head -c 4 /tmp/body; echo
+     sleep 0.5
+   done
+   ```
+
+   (`sudo dnf install -y bc` if it's missing.) Count the 503s. Bring `be2` back with `sudo ~/s14/lb-lab.sh up` and watch it come UP.
+
+5. Add `option redispatch` to `backend app` in `/etc/haproxy/lab.cfg`, `sudo haproxy -c -f /etc/haproxy/lab.cfg`, `sudo systemctl restart lb-haproxy`, and repeat step 4. Find a `+1` in the log.
+
+6. Brick 4: add the `/api` routing, then write `l4.cfg` (same as `lab.cfg` but `mode tcp`, `option tcplog`, and without the `stats` and `forwardfor` lines) and compare what `echo.py` reports. Install a config with `sudo install -m 0644 FILE /etc/haproxy/lab.cfg`, check it, restart.
+
+7. Stretch: switch to `balance leastconn`, start four `curl http://10.0.0.1/slow &` at once, then send a few fast requests. Where do they go, and where would round robin have sent them?
+
+8. Clean up: `sudo ~/s14/lb-lab.sh down`.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="An app behind HAProxy logs the same client IP for every user. What is the right fix?"
+  options={[
+    'Use option forwardfor and trust X-Forwarded-For from the proxy only',
+    'Switch HAProxy to mode tcp so it stops changing the source address',
+    'Read X-Forwarded-For from every request, whoever sent it',
+  ]}
+  answer={0}
+>
+A proxy opens its own connection, so the app sees the proxy. The header carries the real client, but only the proxy's copy can be believed. Mode tcp doesn't keep the client address either.
+</Quiz>
+
+<Quiz
+  question="A backend dies. With inter 2s and fall 3, which requests can still fail?"
+  options={[
+    'None, because health checks run every 2 seconds',
+    'Only requests that arrive after it is marked DOWN',
+    'Requests sent to it before the checks mark it DOWN',
+  ]}
+  answer={2}
+>
+Until enough checks fail, the server is still in rotation. `option redispatch` lets a failed connection try another server, which hides that window for connection failures.
+</Quiz>
+
+<Quiz
+  question="You need to route /api to one group of servers and / to another. Which do you need?"
+  options={[
+    'A layer 4 balancer with source hashing',
+    'A layer 7 balancer that reads the path',
+    'Two DNS names with a short TTL each',
+  ]}
+  answer={1}
+>
+Only something that parses HTTP can see the path. At layer 4 the balancer sees addresses and ports and nothing else.
+</Quiz>
+
+<Quiz
+  question="A HAProxy log line shows timers 0/0/0/4870/4871. Where did the time go?"
+  options={[
+    'Connecting to the backend server',
+    'Waiting in HAProxy\'s queue',
+    'The backend producing its response',
+  ]}
+  answer={2}
+>
+The fourth timer is `Tr`, the server's response time after the connection was made. `Tc` (third) is the connection, `Tw` (second) the queue; both are 0.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s14-teachback" prompt="Explain to a friend, in 4–5 sentences, what happens to users when one of two servers behind a load balancer crashes, from the crash to full recovery, and what you'd configure to make it invisible." revealLabel="Compare with a model answer">
+*Model answer:* Requests already inside the crashed server are lost; the balancer can't safely resend them. New requests sent to it get a refused connection; with retries alone the balancer keeps trying the same dead server and then returns an error, but with redispatch it tries the other server and the user never notices. Meanwhile the health checks fail a few times in a row (every 2 seconds, 3 failures by default) and the server is taken out of rotation, so everything goes to the healthy one. When it comes back, a couple of passing checks put it back in. To make it invisible: redispatch, health checks that really test the app, sensible timeouts, and apps that finish their work on SIGTERM so planned restarts lose nothing.
+</Think>
+
+**Next:** S15, cloud networks: everything in phase 2, rebuilt as an AWS VPC. Subnets and route tables, internet and NAT gateways, security groups and network ACLs, and how traffic finds its way, drawn and then built.
