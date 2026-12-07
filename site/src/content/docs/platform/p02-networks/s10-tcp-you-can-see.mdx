@@ -1,0 +1,295 @@
+---
+title: 'S10 · TCP you can see'
+description: Ports and sockets, the three-way handshake, data and acknowledgements, closing and TIME-WAIT, and the difference between "connection refused" and "timed out", all watched packet by packet with tcpdump and ss between two network namespaces.
+sidebar:
+  label: 'S10 · TCP you can see'
+  order: 10
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**ports and sockets** → **the handshake** → **data, then goodbye** → **refused vs timed out**. Win: you read a `tcpdump` of a whole HTTP request line by line, and you can tell from one error message, without guessing, whether a port is closed or a firewall is dropping you.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s10-recall-silence" prompt="S09: a ping fails with 100% loss and no error message. What does silence tell you, compared with 'Network is unreachable'?" revealLabel="Check">
+Silence means the packets left your machine and something later dropped them or their replies: a router not forwarding, no route back, a firewall. `Network is unreachable` comes from your own kernel at once: no route at all. Today TCP adds a third kind of answer: a refusal. ([S09](../s09-subnets-and-routes/))
+</Think>
+
+<Think id="pf-s10-recall-curl" prompt="Dristi lesson 4: you ran curl against the new server before any security group rules existed, and it timed out. Lesson 5 then opened port 80. Why a timeout, and not an error straight away?" revealLabel="Check">
+The security group dropped the connection attempt without replying, so curl kept waiting until it gave up. A closed port on a reachable machine would have refused at once instead. Today you'll see both on the wire and learn to tell them apart. ([Dristi lesson 4](../../../lessons/0004-renting-a-computer/))
+</Think>
+
+## The problem
+
+"Can't connect" is the second most common complaint after "slow". The fix depends entirely on *how* it failed: nothing listening, a firewall, a routing hole, an overloaded server. TCP tells you which, if you know how to listen. Today you watch every packet of a connection's life, from the first hello to the last goodbye.
+
+## Brick 1 · Ports and sockets
+
+IP (S09) gets a packet to a **machine**. TCP gets it to a **program** on that machine, using a 16-bit number, the **port**. A program that wants connections **listens** on a port; `ss` lists the listening ones (`-t` TCP, `-l` listening, `-n` numbers, `-p` process):
+
+```console
+$ sudo ip netns exec server ss -tlnp
+State  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess
+LISTEN 0      4096         0.0.0.0:8080      0.0.0.0:*    users:(("python3",pid=7467,fd=3))
+```
+
+`0.0.0.0:8080` means "port 8080 on every address this machine has".
+
+The side that connects doesn't pick a port; the kernel lends it a temporary one, an **ephemeral port**, from a range: "The default values are 32768 and 60999" ([kernel docs: ip-sysctl](https://docs.kernel.org/networking/ip-sysctl.html), `ip_local_port_range`). Each end of a connection, an address plus a port, is a **socket**, and "A connection is defined by a pair of sockets" ([RFC 9293](https://www.rfc-editor.org/rfc/rfc9293), the TCP standard). Four numbers, then: client address, client port, server address, server port. That's why one server port can hold thousands of connections at once: each has a different client side.
+
+To a program, a connection is just S02's file descriptor. Bash can open one with its built-in `/dev/tcp`:
+
+```console
+$ exec 3<>/dev/tcp/10.0.0.2/8080
+$ ss -tnp
+State Recv-Q Send-Q Local Address:Port  Peer Address:PortProcess
+ESTAB 0      0           10.0.0.1:47480     10.0.0.2:8080 users:(("bash",pid=7736,fd=3),…)
+$ ls -l /proc/$$/fd/3
+lrwx------. 1 root root 64 Dec  7 17:12 /proc/7736/fd/3 -> socket:[37041]
+```
+
+`ESTAB` (established), client port 47480 chosen by the kernel, and fd 3 is a `socket:[…]`, like the journal socket in S02.
+
+## Brick 2 · The handshake
+
+**The lab.** Two network namespaces joined by one veth cable (S09's trick, without the router): `client` at `10.0.0.1`, `server` at `10.0.0.2`, both in `10.0.0.0/24`. A tiny web server runs in `server` as a transient systemd unit; `NetworkNamespacePath=` puts it inside the namespace (S01's `systemd-run`, S04's `DynamicUser=`):
+
+```console
+$ sudo mkdir -p /srv/www; echo "hello from server" | sudo tee /srv/www/index.html
+$ sudo systemd-run --unit=web8080 -p NetworkNamespacePath=/run/netns/server -p DynamicUser=yes python3 -m http.server 8080 --directory /srv/www
+```
+
+I captured one `curl` from the client side. `-S` shows real sequence numbers, and I removed each line's `options […]` part to fit the page:
+
+```console
+$ sudo ip netns exec client tcpdump -nn -S -i c0 tcp
+1 17:11:09.377850 IP 10.0.0.1.57666 > 10.0.0.2.8080: Flags [S], seq 663453906, win 64240, length 0
+2 17:11:09.377879 IP 10.0.0.2.8080 > 10.0.0.1.57666: Flags [S.], seq 1329270515, ack 663453907, win 65160, length 0
+3 17:11:09.377891 IP 10.0.0.1.57666 > 10.0.0.2.8080: Flags [.], ack 1329270516, win 251, length 0
+```
+
+(Line numbers added by me.) Flags in `tcpdump` "are some combination of S (SYN), F (FIN), P (PSH), R (RST) … or `.' (ACK)" ([tcpdump(1)](https://man7.org/linux/man-pages/man1/tcpdump.1.html)).
+
+Every byte TCP sends is numbered, so the other side can say exactly what arrived. Each side starts from a random number, and must tell the other. RFC 9293 lays it out as four messages:
+
+> 1) A --> B SYN my sequence number is X
+> 2) A <-- B ACK your sequence number is X
+> 3) A <-- B SYN my sequence number is Y
+> 4) A --> B ACK your sequence number is Y
+>
+> Because steps 2 and 3 can be combined in a single message this is called the three-way (or three message) handshake
+
+Match it to the capture:
+
+1. **SYN**: client says "my sequence number is 663453906".
+2. **SYN-ACK** (`S.`): server says "got it, I expect 663453**907** next" (`ack` = the next byte it expects), and "mine is 1329270515".
+3. **ACK**: client says "I expect 1329270**516** next".
+
+Three packets before a single byte of data. That cost is one round trip, every new connection. It's why servers keep connections open and reuse them, and why `curl -w '%{time_connect}'` is worth measuring:
+
+```console
+$ curl -s -o /dev/null -w "connect %{time_connect}s  total %{time_total}s  code %{http_code}\n" http://10.0.0.2:8080/
+connect 0.000174s  total 0.001193s  code 200
+```
+
+Here 0.17 ms on a virtual cable; across the world, the same handshake costs 100–300 ms.
+
+## Brick 3 · Data, then goodbye
+
+The rest of the same capture:
+
+```console
+4 … 10.0.0.1.57666 > 10.0.0.2.8080: Flags [P.], seq 663453907:663453984, ack 1329270516, win 251, length 77: HTTP: GET / HTTP/1.1
+5 … 10.0.0.2.8080 > 10.0.0.1.57666: Flags [.], ack 663453984, win 255, length 0
+6 … 10.0.0.2.8080 > 10.0.0.1.57666: Flags [P.], seq 1329270516:1329270697, ack 663453984, win 255, length 181: HTTP: HTTP/1.0 200 OK
+7 … 10.0.0.1.57666 > 10.0.0.2.8080: Flags [.], ack 1329270697, win 251, length 0
+8 … 10.0.0.2.8080 > 10.0.0.1.57666: Flags [P.], seq 1329270697:1329270715, ack 663453984, win 255, length 18: HTTP
+9 … 10.0.0.1.57666 > 10.0.0.2.8080: Flags [.], ack 1329270715, win 251, length 0
+10 … 10.0.0.2.8080 > 10.0.0.1.57666: Flags [F.], seq 1329270715, ack 663453984, win 255, length 0
+11 … 10.0.0.1.57666 > 10.0.0.2.8080: Flags [F.], seq 663453984, ack 1329270716, win 251, length 0
+12 … 10.0.0.2.8080 > 10.0.0.1.57666: Flags [.], ack 663453985, win 255, length 0
+```
+
+- **4–5:** the client sends bytes 907 to 984, `length 77`: the HTTP request. The server acknowledges: "I have everything up to 984".
+- **6–9:** the server sends the 181-byte header and the 18-byte body (`hello from server` plus a newline); the client acknowledges each. Nothing is assumed delivered until it's acknowledged; a segment that isn't acknowledged in time is sent again (a **retransmission**).
+- `win` is the **window**: how much more the receiver can take right now. It's how a slow receiver stops a fast sender from drowning it.
+- **10–12: goodbye.** Each direction closes separately with a **FIN** (`F.`), and each FIN is acknowledged. The server closed first, because this old-style `HTTP/1.0` server closes after every response.
+
+**TIME-WAIT.** Right afterwards, on the server:
+
+```console
+$ sudo ip netns exec server ss -tan
+State     Recv-Q Send-Q Local Address:Port Peer Address:Port
+LISTEN    0      4096         0.0.0.0:8080      0.0.0.0:*
+TIME-WAIT 0      0           10.0.0.2:8080     10.0.0.1:57666
+```
+
+The side that closes first waits in `TIME-WAIT`: "waiting for enough time to pass to be sure the remote TCP peer received the acknowledgment of its connection termination request and to avoid new connections being impacted by delayed segments from previous connections" (RFC 9293). It's normal, and it's why a busy proxy that opens a new connection per request can show thousands of them, and even run short of ephemeral ports. Reusing connections fixes both.
+
+## Brick 4 · Refused vs timed out
+
+**Nothing listening.** `curl` to port 9000, where nothing listens:
+
+```console
+$ curl -sS http://10.0.0.2:9000/; echo "exit $?"
+curl: (7) Failed to connect to 10.0.0.2:9000 after 0 ms: Could not connect to server
+exit 7
+$ sudo ip netns exec client tcpdump -nn -i c0 tcp
+… IP 10.0.0.1.35216 > 10.0.0.2.9000: Flags [S], seq 2955344138, win 64240, length 0
+… IP 10.0.0.2.9000 > 10.0.0.1.35216: Flags [R.], seq 0, ack 2955344139, win 0, length 0
+```
+
+The server's kernel answered the SYN with a **RST** (reset) at once: "If the connection does not exist (CLOSED), then a reset is sent in response to any incoming segment except another reset" (RFC 9293). To the program it's `ECONNREFUSED`, "A connect() on a stream socket found no one listening on the remote address" ([connect(2)](https://man7.org/linux/man-pages/man2/connect.2.html)). **Refused is good news**: the machine is up and reachable; just nothing is on that port. Wrong port, or the service is down.
+
+**Dropped.** Then I added one firewall rule in the server that silently drops packets to port 8080 (S13 teaches `nft`; for now it's one line):
+
+```console
+$ sudo ip netns exec server nft add table inet lab
+$ sudo ip netns exec server nft add chain inet lab input '{ type filter hook input priority 0; }'
+$ sudo ip netns exec server nft add rule inet lab input tcp dport 8080 drop
+$ curl -sS --connect-timeout 20 http://10.0.0.2:8080/; echo "exit $?"
+curl: (28) Connection timed out after 20012 milliseconds
+exit 28
+```
+
+On the wire, the same SYN, over and over, and never an answer:
+
+```console
+17:11:19.356370 IP 10.0.0.1.42656 > 10.0.0.2.8080: Flags [S], seq 6890103, win 64240, length 0
+17:11:20.402223 IP 10.0.0.1.42656 > 10.0.0.2.8080: Flags [S], seq 6890103, win 64240, length 0
+17:11:21.434194 IP 10.0.0.1.42656 > 10.0.0.2.8080: Flags [S], seq 6890103, win 64240, length 0
+17:11:22.450278 IP 10.0.0.1.42656 > 10.0.0.2.8080: Flags [S], seq 6890103, win 64240, length 0
+17:11:23.481732 IP 10.0.0.1.42656 > 10.0.0.2.8080: Flags [S], seq 6890103, win 64240, length 0
+17:11:24.498343 IP 10.0.0.1.42656 > 10.0.0.2.8080: Flags [S], seq 6890103, win 64240, length 0
+17:11:26.547786 IP 10.0.0.1.42656 > 10.0.0.2.8080: Flags [S], seq 6890103, win 64240, length 0
+17:11:30.580658 IP 10.0.0.1.42656 > 10.0.0.2.8080: Flags [S], seq 6890103, win 64240, length 0
+17:11:39.098114 IP 10.0.0.1.42656 > 10.0.0.2.8080: Flags [S], seq 6890103, win 64240, length 0
+```
+
+The same sequence number each time: it's one connection attempt, retried. The gaps go 1, 1, 1, 1, 1, 2, 4, 8 seconds. That's exactly what the kernel docs describe for `tcp_syn_linear_timeouts` (default 4): "we would expect SYN RTOs to be: 1, 1, 1, 1, 1, 2, 4, ...", first a few quick retries, then doubling. Without curl's 20-second limit, the kernel would keep trying: with the default `tcp_syn_retries` of 6, "the final timeout for an active TCP connection attempt will happen after 131seconds" (ip-sysctl). A program with no connect timeout of its own can hang for over two minutes on one dropped connection. **Always set a connect timeout** in anything you write (phase 3).
+
+| You see | On the wire | Means | Look at |
+|---|---|---|---|
+| refused, at once (`curl: (7)`, `ECONNREFUSED`) | SYN → RST | host reachable, nothing on that port | `ss -tlnp` on the server: is it listening, on which address? |
+| timed out (`curl: (28)`, `ETIMEDOUT`) | SYN, SYN, SYN… no answer | something dropped it: firewall, security group, routing hole (S09) | firewall rules, security groups, routes both ways |
+| `No route to host` / `Network is unreachable` | nothing, or ICMP | routing (S09) | `ip route get` |
+
+A detail that bites: a service listening on `127.0.0.1:8080` accepts only connections from the same machine. From anywhere else it's "refused", even though `ss` shows it listening. Read the **address** column, not just the port.
+
+> 📖 **Primary source:** Julia Evans' free zine [*Networking! ACK!*](https://wizardzines.com/zines/networking/) for the picture (15 min), then RFC 9293's [section 3.5, Establishing a Connection](https://www.rfc-editor.org/rfc/rfc9293#section-3.5) for the real thing.
+
+## Hands-on
+
+Inside the practice machine, with `tcpdump` from S09. Use two terminals (`limactl shell lab` twice): one to watch, one to act.
+
+<Steps>
+
+1. **Build the pair.**
+
+   ```bash
+   sudo ip netns add client
+   sudo ip netns add server
+   sudo ip link add c0 type veth peer name s0
+   sudo ip link set c0 netns client
+   sudo ip link set s0 netns server
+   sudo ip -n client addr add 10.0.0.1/24 dev c0
+   sudo ip -n server addr add 10.0.0.2/24 dev s0
+   for ns in client server; do sudo ip -n $ns link set lo up; done
+   sudo ip -n client link set c0 up
+   sudo ip -n server link set s0 up
+   ```
+
+   Then start the web server with brick 2's two commands, and `sudo ip netns exec server ss -tlnp`.
+
+2. **Watch a request.** Terminal A: `sudo ip netns exec client tcpdump -nn -S -i c0 tcp`. Terminal B: `sudo ip netns exec client curl -s http://10.0.0.2:8080/`. Number the lines yourself and label each: SYN, SYN-ACK, ACK, request, response, FIN…
+
+   <Think id="pf-s10-seq" prompt="From your own capture: the client's first sequence number, the ack in the SYN-ACK, and the length of the GET. Show that seq + length = the server's next ack." revealLabel="Compare">
+   Mine: client SYN `seq 663453906`; SYN-ACK `ack 663453907` (the SYN itself counts as one); GET `seq 663453907:663453984, length 77`; server's next `ack 663453984`. 663453907 + 77 = 663453984. The ack is always "the next byte I expect", which is how each side knows exactly what arrived. Your numbers will differ: the starting points are random.
+   </Think>
+
+3. **TIME-WAIT.** Right after a request: `sudo ip netns exec server ss -tan` and `sudo ip netns exec client ss -tan`. Run three requests and look again.
+
+   <Think id="pf-s10-timewait" prompt="Which side had the TIME-WAIT entries, and why that side? What would happen on a proxy that opened 30,000 new connections a minute to the same backend?" revealLabel="Compare">
+   The server, because it closed first (it sent the first FIN; HTTP/1.0 servers close after each response). The proxy would pile up connections in TIME-WAIT on its side if *it* closed first, each one holding a client port for a while, and could run short of the ~28,000 ephemeral ports between two fixed addresses. Keep-alive (reusing connections) avoids it.
+   </Think>
+
+4. **Hold one open.** In terminal B: `sudo ip netns exec client bash`, then inside it `exec 3<>/dev/tcp/10.0.0.2/8080`, `ss -tnp`, `ls -l /proc/$$/fd/3`, `printf 'GET / HTTP/1.0\r\n\r\n' >&3`, `cat <&3`, `exit`.
+
+5. **Refused.** Terminal A watching as before; terminal B: `sudo ip netns exec client curl -sS http://10.0.0.2:9000/; echo "exit $?"`.
+
+6. **Dropped.** Add brick 4's three `nft` lines, then in terminal B `sudo ip netns exec client curl -sS --connect-timeout 20 http://10.0.0.2:8080/; echo "exit $?"`, with terminal A watching. Remove the rule: `sudo ip netns exec server nft delete table inet lab`.
+
+   <Think id="pf-s10-drop" prompt="Write down the time gaps between your SYNs. What exit codes did curl give for refused and for timed out? A teammate says 'the service is down, connection refused': what's the first thing you check?" revealLabel="Compare">
+   Mine: about 1, 1, 1, 1, 1, 2, 4, 8 seconds. curl exits 7 for refused and 28 for timeout. "Refused" means the machine answered, so I'd check on the server: `ss -tlnp | grep PORT`. Is anything listening, on the right port, on `0.0.0.0` and not only `127.0.0.1`? Then the service's status and logs (`systemctl status`, `journalctl -u`).
+   </Think>
+
+7. **Localhost only.** Stop the server (`sudo systemctl stop web8080`) and start it again with `--bind 127.0.0.1` added at the end. Check `ss -tlnp` in the server, then curl it from the client. Then stop it again.
+
+8. **Tidy.** `sudo systemctl stop web8080`, `sudo ip netns del client`, `sudo ip netns del server`.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A client sends SYN with seq 1000. What ack does the SYN-ACK carry?"
+  options={[
+    '1000, repeating the client\'s number',
+    '1001, the next sequence number expected',
+    '0, since no data has been sent yet',
+  ]}
+  answer={1}
+>
+The ack is always the next byte expected. The SYN consumes one sequence number, so the server expects 1001.
+</Quiz>
+
+<Quiz
+  question="curl to a server fails instantly with 'Connection refused'. What do you know?"
+  options={[
+    'A firewall in front of it dropped the packets',
+    'The server is switched off or unreachable',
+    'The server is reachable; nothing listens on that port',
+  ]}
+  answer={2}
+>
+A refusal is a RST, and only a reachable machine (or something that deliberately pretends to be one) sends it. Drops and dead hosts produce timeouts.
+</Quiz>
+
+<Quiz
+  question="ss shows a service LISTEN on 127.0.0.1:5432. Another machine can't connect. Why?"
+  options={[
+    'It accepts only connections from its own machine',
+    'Port 5432 is reserved for root processes only',
+    'The service needs a SYN-ACK from the client first',
+  ]}
+  answer={0}
+>
+The listening address decides who can reach it. `127.0.0.1` is loopback only; `0.0.0.0` (or the machine's real address) accepts from outside, subject to firewalls.
+</Quiz>
+
+<Quiz
+  question="A program has no connect timeout and the server's firewall drops its SYNs. How long can it hang on Linux by default?"
+  options={[
+    'About 1 second, the first retransmission',
+    'About 2 minutes, through every SYN retry',
+    'Forever, since TCP never gives up',
+  ]}
+  answer={1}
+>
+With the defaults, the kernel retries the SYN for about 131 seconds before giving up. Set your own connect timeout.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s10-teachback" prompt="Explain to a friend, in 4–5 sentences, what happens on the wire when a browser fetches a page over TCP, from the first packet to the last, and why 'connection refused' and 'timed out' mean different things." revealLabel="Compare with a model answer">
+*Model answer:* The client sends a SYN with its starting sequence number, the server answers with a SYN-ACK carrying its own and acknowledging the client's, and the client acknowledges that: three packets before any data. Then the request and response flow as numbered bytes, each side acknowledging what it received so lost pieces can be resent. When they're done, each side sends a FIN and acknowledges the other's, and whoever closed first waits in TIME-WAIT. "Connection refused" means the server's machine replied to the SYN with a RST, so it's reachable but nothing listens on that port. "Timed out" means nothing replied at all, so something in between, usually a firewall or a routing problem, dropped the packets.
+</Think>
+
+**Next:** S11, DNS all the way down: how a name becomes an address, from your machine's resolver to the root servers, followed hop by hop with `dig +trace`, plus caching, TTLs and why DNS changes "take time".
