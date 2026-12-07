@@ -1,0 +1,308 @@
+---
+title: 'S04 · Users, permissions, capabilities'
+description: Who a process runs as, what rwx means for files and for directories, how setuid and sudo turn you into root, and how capabilities hand out one piece of root's power, such as binding port 80, without the rest.
+sidebar:
+  label: 'S04 · Users, permissions, capabilities'
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**users and groups** → **rwx, for files and directories** → **setuid and sudo** → **capabilities: a slice of root**. Win: you can predict every "Permission denied" before it happens, and you serve a web page on port 80 three ways, picking the one that gives away the least power.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s04-recall-caddy" prompt="Dristi lesson 6: Caddy had to listen on ports 80 and 443 but you didn't run it as root. What command made that possible, and what did it grant?" revealLabel="Check">
+`sudo setcap cap_net_bind_service=+p /usr/local/bin/caddy`. It gave the Caddy binary one permission, binding ports below 1024, which Caddy "raises only when binding a privileged port". Today you'll see what `cap_`, `=` and `+p` mean. ([Dristi lesson 6](../../../lessons/0006-trust/))
+</Think>
+
+<Think id="pf-s04-recall-dynamic" prompt="S01: ps showed two sleep processes, one owned by root and one by whoami-+. Which service did each belong to, and why was one of them root?" revealLabel="Check">
+`whoami-+` was `whoami-demo`, run with `DynamicUser=yes`: systemd made a throwaway user for it. The root one was `tick`'s, because its unit didn't say who to run as, and system services run as root by default. ([S01](../s01-boot-and-systemd/))
+</Think>
+
+## The problem
+
+Every process runs as some user, and that decides what it can touch. Get it wrong one way and things fail with "Permission denied" at 3 a.m. Get it wrong the other way and a bug in a web server becomes control of the whole machine, because the web server was root. The skill is giving each process exactly what it needs. That needs four ideas.
+
+## Brick 1 · Users and groups are numbers
+
+To the kernel a user is a number, the **UID**, and a group is a **GID**. Names are for humans, looked up in two text files:
+
+```console
+$ id
+uid=502(lima) gid=1000(lima) groups=1000(lima),190(systemd-journal) context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023
+$ grep -E '^(root|nobody):' /etc/passwd
+root:x:0:0:Super User:/root:/bin/bash
+nobody:x:65534:65534:Kernel Overflow User:/:/usr/sbin/nologin
+$ grep '^wheel:' /etc/group
+wheel:x:10:
+```
+
+`/etc/passwd` "is a text file that describes user login accounts for the system" ([passwd(5)](https://man7.org/linux/man-pages/man5/passwd.5.html)): name, `x` (the password lives elsewhere, in `/etc/shadow`), UID, main GID, a description, home directory, login shell. `nologin` as the shell means "this account exists for running things, not for people". `/etc/group` lists groups and their extra members.
+
+My user is in the `systemd-journal` group, which is why S01's `journalctl` worked without `sudo`. (The `context=` part is SELinux, a second, separate permission system; phase 11.)
+
+**UID 0 is root**, and root is special: "traditional UNIX implementations distinguish two categories of processes: privileged processes (whose effective user ID is 0, referred to as superuser or root), and unprivileged processes" ([capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html)). The kernel skips most permission checks for root. That's the whole danger.
+
+A process has its user in its credentials, which you saw in S02's `/proc/<pid>/status` (`Uid:` line). The word that matters there is **effective**: the effective UID is the one the kernel checks.
+
+## Brick 2 · rwx, for files and for directories
+
+Every file has an owner, a group, and nine permission bits: read, write, execute for the **owner**, the **group**, and **everyone else**.
+
+```
+-rw-r--r--.  1 lima lima 7 Dec  7 16:25 notes.txt
+ └┬┘└┬┘└┬┘
+ owner group others
+```
+
+Each set of three is also a digit, adding `r`=4, `w`=2, `x`=1: `rw-r--r--` is **644**, `rwx------` is **700**. `chmod 600 file` sets them, `chown user:group file` changes the owner (root only).
+
+For a file the bits mean what they say. For a **directory** they mean something different, and this is where most surprises live. The coreutils manual ([Mode Structure](https://www.gnu.org/software/coreutils/manual/html_node/Mode-Structure.html)):
+
+| Bit | On a directory |
+|---|---|
+| `r` | "permission to list the contents of the directory" |
+| `w` | "permission to create and remove files in the directory" |
+| `x` | "permission to access files in the directory" |
+
+So deleting a file needs `w` on the **directory**, not on the file. And to reach any file, you need `x` on every directory on the way: "If the process does not have search permission on the current lookup directory, an EACCES error is returned ("Permission denied")" ([path_resolution(7)](https://man7.org/linux/man-pages/man7/path_resolution.7.html)).
+
+I tested it with a file in `/tmp/demo`, reading it as the user `nobody` (`sudo -u nobody` runs a command as another user):
+
+```console
+$ ls -l demo/notes.txt
+-rw-r--r--. 1 lima lima 7 Dec  7 16:25 demo/notes.txt
+$ sudo -u nobody cat demo/notes.txt
+secret
+$ chmod 600 demo/notes.txt
+$ sudo -u nobody cat demo/notes.txt
+cat: demo/notes.txt: Permission denied
+$ chmod 644 demo/notes.txt; chmod 700 demo
+$ sudo -u nobody cat demo/notes.txt
+cat: demo/notes.txt: Permission denied
+$ chmod 711 demo
+$ sudo -u nobody cat demo/notes.txt
+secret
+$ sudo -u nobody ls demo
+ls: cannot open directory 'demo': Permission denied
+$ chmod 744 demo
+$ sudo -u nobody ls demo
+notes.txt
+$ sudo -u nobody cat demo/notes.txt
+cat: demo/notes.txt: Permission denied
+```
+
+Read it slowly: with `711`, `nobody` can open a file whose name it knows but can't list the directory; with `744`, it can list the names but can't open anything. The file's own `644` was the same all along. (My home directory is `700`, which is why I used `/tmp`: nobody else can get into `~` at all.)
+
+**New files.** Programs usually ask for `666` (files) or `777` (directories), and the **umask** takes bits away: it is "used by open(2), mkdir(2), and other system calls that create files to modify the permissions placed on newly created files or directories" ([umask(2)](https://man7.org/linux/man-pages/man2/umask.2.html)). `umask` prints `0022`: remove `w` for group and others. That's why new files come out `644` and directories `755`.
+
+## Brick 3 · setuid and sudo: becoming root
+
+How does a normal user change their own password, when the password file belongs to root? Look at the program:
+
+```console
+$ ls -l /usr/bin/passwd /usr/bin/sudo
+-rwsr-xr-x. 1 root root 144680 Oct 15 05:45 /usr/bin/passwd
+---s--x--x. 1 root root 272568 Jul 22 05:45 /usr/bin/sudo
+```
+
+The `s` where the owner's `x` should be is the **setuid** bit: "If the set-user-ID bit is set on the program file referred to by path, then the effective user ID of the calling process is changed to that of the owner of the program file" ([execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html)). Owner root, so whoever runs it runs as root, for that program only. I made a setuid copy of `id` to watch it happen (then deleted it at once):
+
+```console
+$ cp /usr/bin/id ./myid; sudo chown root:root myid; sudo chmod u+s myid
+$ ls -l myid
+-rwsr-xr-x. 1 root root 69560 Dec  7 16:25 myid
+$ ./myid
+uid=502(lima) gid=1000(lima) euid=0(root) groups=1000(lima),190(systemd-journal) …
+$ sudo rm myid
+```
+
+`uid=502` (who I really am) but `euid=0`: the kernel now checks permissions as root. A setuid-root program must be written with great care, because any bug in it is a bug running as root. Never make one yourself on a real machine.
+
+**sudo** is the most important setuid program. It "allows a permitted user to execute a command as the superuser or another user, as specified by the security policy" ([sudo(8)](https://man7.org/linux/man-pages/man8/sudo.8.html)). The policy is `/etc/sudoers` plus files in `/etc/sudoers.d/`:
+
+```console
+$ sudo grep -E '^%wheel|^root' /etc/sudoers
+root	ALL=(ALL) 	ALL
+%wheel	ALL=(ALL)	ALL
+$ sudo -l | tail -2
+User lima may run the following commands on lima-lab:
+    (ALL) NOPASSWD: ALL
+```
+
+`%wheel ALL=(ALL) ALL`: members of the group `wheel` may run anything as anyone, after typing their own password. The practice machine gave my user `NOPASSWD: ALL` (from `/etc/sudoers.d/90-cloud-init-users`, written at first boot), like `ec2-user` on the Dristi server, which has no password yet can use `sudo` ("By default, password authentication and root login are disabled, and sudo is enabled", [AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/managing-users.html)). Convenient, and it means anything running as that user can become root without asking. Always edit sudoers with `sudo visudo`, which checks the syntax first: a broken sudoers file locks everyone out of `sudo`.
+
+## Brick 4 · Capabilities: one slice of root
+
+Root is all-or-nothing, and most programs need one small thing. So "Linux divides the privileges traditionally associated with superuser into distinct units, known as capabilities, which can be independently enabled and disabled" (capabilities(7)). There are 41 on this kernel. A few:
+
+| Capability | Lets you |
+|---|---|
+| `CAP_NET_BIND_SERVICE` | "Bind a socket to Internet domain privileged ports (port numbers less than 1024)" |
+| `CAP_NET_RAW` | "Use RAW and PACKET sockets": build network packets by hand (`getcap` shows `arping` has it) |
+| `CAP_CHOWN` | "Make arbitrary changes to file UIDs and GIDs" |
+| `CAP_SYS_ADMIN` | dozens of admin powers; the man page itself says "this capability is overloaded". Nearly root |
+
+A process's capabilities are in S02's `/proc/<pid>/status`, as hexadecimal bitmasks:
+
+```console
+$ grep -E '^Cap(Prm|Eff)' /proc/self/status
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+$ sudo grep -E '^Cap(Prm|Eff)' /proc/self/status
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+```
+
+Me: none. Root: all 41 bits set. `CapEff` (**effective**) is what the kernel checks now; `CapPrm` (**permitted**) is what the process is allowed to switch on.
+
+**Port 80 three ways.** Ports below 1024 are privileged. One catch first: the practice machine has that rule switched off. Lima ships `/etc/sysctl.d/99-lima.conf` with `net.ipv4.ip_unprivileged_port_start=0`, so its containers can use any port. The kernel's own default is 1024: "Privileged ports require root or CAP_NET_BIND_SERVICE in order to bind to them … Default: 1024" ([kernel docs: ip-sysctl](https://docs.kernel.org/networking/ip-sysctl.html)). I put it back to the default (until the next reboot), then tried:
+
+```console
+$ sudo sysctl -w net.ipv4.ip_unprivileged_port_start=1024
+net.ipv4.ip_unprivileged_port_start = 1024
+$ python3 -m http.server 80
+…
+PermissionError: [Errno 13] Permission denied
+```
+
+1. **As root:** `sudo python3 -m http.server 80` works, and the whole web server is root. Any bug is root's bug. The worst choice.
+2. **A capability on the file:** `setcap` writes capabilities into the program file, like a narrow setuid. `/usr/bin/python3` is a link to the real file, and I didn't want *every* Python program to have it, so I used a copy:
+
+   ```console
+   $ cp $(readlink -f $(command -v python3)) ./py-web
+   $ sudo setcap cap_net_bind_service=+ep ./py-web
+   $ getcap ./py-web
+   ./py-web cap_net_bind_service=ep
+   $ ./py-web -m http.server 80 &
+   $ ps -o user,pid,comm -p $!
+   USER         PID COMMAND
+   lima        2321 py-web
+   $ grep -E '^Cap(Prm|Eff)' /proc/$!/status
+   CapPrm:	0000000000000400
+   CapEff:	0000000000000400
+   $ capsh --decode=0000000000000400
+   0x0000000000000400=cap_net_bind_service
+   $ curl -s -o /dev/null -w "%{http_code}\n" http://localhost:80/
+   200
+   ```
+
+   Running as `lima`, with exactly one capability. `+ep` means: add it to the **p**ermitted set, and set the file's **e**ffective bit, so that "during an execve(2) all of the new permitted capabilities for the thread are also raised in the effective set" (capabilities(7)). Caddy's `+p` (lesson 6) only permits it; Caddy turns it on itself, just for the moment it binds the port. Python doesn't know how, so it needs `e`.
+3. **systemd hands it over:** no file changes at all. `AmbientCapabilities=` "Controls which capabilities to include in the ambient capability set for the executed process" ([systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)): capabilities passed to a program that isn't root.
+
+   ```console
+   $ sudo systemd-run --unit=web80 -p DynamicUser=yes -p AmbientCapabilities=CAP_NET_BIND_SERVICE -p WorkingDirectory=/tmp python3 -m http.server 80
+   Running as unit: web80.service; invocation ID: …
+   $ curl -s -o /dev/null -w "%{http_code}\n" http://localhost:80/
+   200
+   $ ps -o user,pid,comm -C python3
+   USER         PID COMMAND
+   web80       2338 python3
+   ```
+
+   A throwaway user, one capability, nothing changed on disk. For a service you write yourself, this is the best of the three: it's all in the unit file, where a reviewer can see it.
+
+The same idea runs through containers: "By default, Docker has a default list of capabilities that are kept" ([Docker: running containers](https://docs.docker.com/engine/containers/run/)), a short list rather than all 41, and Kubernetes lets you drop them per container. Phases 4 and 11 come back to it.
+
+> 📖 **Primary source:** [capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html): the "Description" section and the entries for `CAP_NET_BIND_SERVICE`, `CAP_CHOWN` and `CAP_SYS_ADMIN` in the list (20 min; skim the transformation rules, phase 4 returns to them).
+
+## Hands-on
+
+Inside the practice machine. Steps 4 and 5 need `capsh` and `setcap`; they're in the `libcap` package, already installed on Fedora.
+
+<Steps>
+
+1. **Who am I?** `id`, `getent passwd root nobody $USER`, `getent group wheel`, `grep -E '^Uid|^Gid' /proc/$$/status`.
+
+   <Think id="pf-s04-who" prompt="What's your UID, and which groups are you in? What login shell does nobody have, and why?" revealLabel="Compare">
+   Mine: UID 502, groups `lima` and `systemd-journal`. `nobody` has `/usr/sbin/nologin`: it's an account for running things with no rights, and nobody should log in as it. (Leave your full `passwd` line out of the box: its description field holds your name.)
+   </Think>
+
+2. **Predict, then test.** In `/tmp`: `mkdir demo; echo secret > demo/notes.txt`. Before each command below, write down whether `nobody` will succeed. Then run brick 2's sequence: `chmod 600` the file, `chmod 700` / `711` / `744` the directory, each time `sudo -u nobody cat demo/notes.txt` and `sudo -u nobody ls demo`. Finish with `rm -rf /tmp/demo`.
+
+   <Think id="pf-s04-predict" prompt="How many of your predictions were right? Explain the 711 and 744 results in one sentence each. What permission does nobody need to delete notes.txt?" revealLabel="Compare">
+   `711`: `x` on the directory lets you reach a file whose name you already know, but without `r` you can't list the names. `744`: `r` lets you read the list of names, but without `x` you can't get to any of them, so `cat` fails. To delete `notes.txt`, `nobody` needs `w` and `x` on `demo`; the file's own permissions don't matter. (`/tmp` itself has an extra `t` bit, the sticky bit, so there only a file's owner may delete it.)
+   </Think>
+
+3. **umask.** `umask`, then `touch /tmp/u1; mkdir /tmp/u2; ls -ld /tmp/u1 /tmp/u2`. Now `umask 077` and make `/tmp/u3` and `/tmp/u4` the same way, `ls -ld` again, then `umask 022` and `rm -r /tmp/u?`.
+
+   <Think id="pf-s04-umask" prompt="What permissions did u3 and u4 get under umask 077? When would a service want that umask?" revealLabel="Compare">
+   `u3` got `600` (`rw-------`) and `u4` got `700`: `077` removes everything for group and others. Anything that writes secrets or private data (a database, a backup script, a service storing keys) should create files that only its own user can read. systemd has `UMask=` for exactly that.
+   </Think>
+
+4. **setuid and sudo.** `ls -l /usr/bin/passwd /usr/bin/su /usr/bin/sudo`, `sudo -l`, `sudo ls /etc/sudoers.d`, then `sudo -u nobody id` and `sudo id`. Skip making your own setuid copy; reading mine is enough.
+
+5. **Port 80, three ways.** Run brick 4 in order: the `sysctl -w`, the failing `python3 -m http.server 80` (`Ctrl+C` if it somehow starts), the `py-web` copy with `setcap`, its `/proc/<pid>/status` and `capsh --decode`, `curl`, then `kill %1` and `rm py-web`. Then the `systemd-run` version, `curl`, `ps`, and `sudo systemctl stop web80`. Finally put Lima's setting back: `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0`.
+
+   <Think id="pf-s04-ports" prompt="Rank the three ways to serve port 80 from most to least power given away, and say what an attacker who found a bug in the web server would get in each case." revealLabel="Compare">
+   (1) `sudo python3`: full root, so the attacker owns the machine. (2) `setcap` on a file: the attacker is the user `lima` with one capability; but `lima` has `NOPASSWD` sudo here, so a real setup would use a user without sudo. And anyone who can run that file gets the capability. (3) systemd `DynamicUser` + `AmbientCapabilities`: a throwaway user with no files, no sudo and one capability, only for that service. Least power, and visible in the unit file.
+   </Think>
+
+6. **Count root's powers.** `capsh --decode=000001ffffffffff | tr , '\n'`. Pick three capabilities you don't recognise and look them up in capabilities(7).
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A directory is rwx--x--x (711). What can another user do with it?"
+  options={[
+    'List its contents, but open none of the files',
+    'Open a file in it whose name they already know',
+    'Create new files in it, but not delete any',
+  ]}
+  answer={1}
+>
+`x` on a directory lets you pass through it to a known name; without `r` you can't list names, and without `w` you can't create or delete.
+</Quiz>
+
+<Quiz
+  question="What does the s in -rwsr-xr-x root root mean when a normal user runs the file?"
+  options={[
+    'The program runs with root as its effective user',
+    'The program may only be run from a script',
+    'The program is shared between all users\' sessions',
+  ]}
+  answer={0}
+>
+The setuid bit: the process's effective UID becomes the file's owner, root. `passwd` and `sudo` work this way.
+</Quiz>
+
+<Quiz
+  question="To delete a file, which permission do you need?"
+  options={[
+    'Write permission on the file itself',
+    'Execute permission on the file itself',
+    'Write and execute on the directory holding it',
+  ]}
+  answer={2}
+>
+Deleting removes a name from the directory's list, so it's the directory's `w` (plus `x` to reach it). The file's own bits don't matter, unless the directory has the sticky bit, like `/tmp`.
+</Quiz>
+
+<Quiz
+  question="Your Go service must listen on port 443 and nothing else needs root. Best option?"
+  options={[
+    'Run the service as root with sudo',
+    'Make the binary setuid root',
+    'Give it CAP_NET_BIND_SERVICE via its unit',
+  ]}
+  answer={2}
+>
+`AmbientCapabilities=CAP_NET_BIND_SERVICE` with `User=` or `DynamicUser=`: one capability, a non-root user, and it's all written in the unit file.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s04-teachback" prompt="In 4–5 sentences, explain to a friend why Caddy in Dristi lesson 6 could listen on port 443 without being root, and why that's safer than sudo caddy. Use the words capability, permitted and effective." revealLabel="Compare with a model answer">
+*Model answer:* Linux splits root's power into about 40 separate capabilities, and binding ports below 1024 is just one of them, `CAP_NET_BIND_SERVICE`. `setcap cap_net_bind_service=+p` wrote that capability into the Caddy file as **permitted**, so when Caddy runs (as `ec2-user`) it may switch it on. Caddy makes it **effective** only for the moment it binds ports 80 and 443. If someone found a bug in Caddy, they'd get `ec2-user` with one network capability, not root. With `sudo caddy`, the same bug would give them the whole server.
+</Think>
+
+**Next:** S05, bash for operators: the scripts you'll write and read every week, written so they fail loudly instead of quietly, with `set -euo pipefail`, quoting, exit codes and `trap`.
