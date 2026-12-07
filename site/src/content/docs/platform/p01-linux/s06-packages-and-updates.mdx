@@ -1,0 +1,457 @@
+---
+title: 'S06 · Packages and updates'
+description: What a package is, where it comes from and how its signature is checked, how to patch a server without surprises (security updates, kernels, reboots), and an idempotent baseline script that hardens SSH and sets up timers, safe to run again and again.
+sidebar:
+  label: 'S06 · Packages and updates'
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**what a package is** → **where it comes from, and why you trust it** → **updates without surprises** → **a baseline that's safe to run twice**. Win: you patch the practice machine onto a new kernel, then write one script that hardens SSH, turns on automatic security updates and installs S05's `disk-check` as an hourly timer, and running it a second time changes nothing.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s06-recall-dnf" prompt="Dristi lesson 7 installed Docker with one dnf command. What does dnf install -y actually have to do before the program is on disk? Guess at least three steps." revealLabel="Check">
+Find the package in a repository, work out what else it needs (dependencies), download all of them, check each one's signature, unpack the files into place, and run the package's setup scripts (for Docker: create the `docker` group, install the systemd unit). Today you'll see each step. ([Dristi lesson 7](../../../lessons/0007-boxes/))
+</Think>
+
+<Think id="pf-s06-recall-fstab" prompt="S03's hands-on added a line to /etc/fstab with echo … | sudo tee -a. What would happen if you ran that same command twice?" revealLabel="Check">
+Two identical lines in fstab: `tee -a` appends every time. The mount would be listed twice. A command that changes something again each time you run it isn't **idempotent**, and that's today's brick 4. ([S03](../s03-disks-and-filesystems/))
+</Think>
+
+## The problem
+
+Every server you build drifts. Security fixes come out every week; skip them and you're running known holes. Apply them carelessly and a kernel update you didn't reboot for, or a config file you edited that an update now fights, surprises you months later. And the steps you did by hand (harden SSH, set up timers) are forgotten by the time you need a second server. Today: understand what updates change, keep up with them on a schedule, and write the setup down as a script you can run anywhere, any number of times.
+
+## Brick 1 · A package is an archive with a database entry
+
+A package (an **RPM** on Fedora and Amazon Linux) is an archive of files plus facts about them: name, version, what it depends on, scripts to run on install, and a signature. Once installed, its facts go into the **RPM database**, so the system can always answer "where did this file come from?":
+
+```console
+$ rpm -qf /usr/bin/ls /etc/ssh/sshd_config
+coreutils-9.11-6.fc45.aarch64
+openssh-server-10.5p1-1.fc45.aarch64
+$ rpm -qi coreutils | grep -E '^(Name|Version|Release|Architecture|URL)'
+Name         : coreutils
+Version      : 9.11
+Release      : 6.fc45
+Architecture : aarch64
+URL          : https://www.gnu.org/software/coreutils/
+$ rpm -ql coreutils | wc -l
+300
+$ rpm -qR openssh-server | head -4
+/bin/sh
+/bin/sh
+/bin/sh
+/bin/sh
+```
+
+The full name reads `name-version-release.arch`: coreutils version 9.11, Fedora's 6th build of it for Fedora 45 (`fc45`), for Arm. `-ql` lists its 300 files; `-qR` lists what it requires (`/bin/sh`, for its install scripts).
+
+The database also remembers each file's checksum, so you can ask what changed since installation. `rpm -V` does "Verify package(s), comparing information about the installed files in the package with information about the files taken from the package metadata" ([rpm(8)](https://man7.org/linux/man-pages/man8/rpm.8.html)). I appended a comment to `sshd_config` and asked:
+
+```console
+$ echo "# test" | sudo tee -a /etc/ssh/sshd_config > /dev/null
+$ sudo rpm -V openssh-server
+S.5....T.  c /etc/ssh/sshd_config
+```
+
+Each letter is one difference: **S** file Size differs, **5** digest (the checksum) differs, **T** mTime differs; `c` marks a configuration file. `sudo rpm -V coreutils` printed nothing: every one of its 300 files was exactly as shipped. That's a cheap way to spot tampering or forgotten hand-edits. (I put the original back.)
+
+Never edit a package's own config file when a drop-in directory exists. `sshd_config` includes everything in `/etc/ssh/sshd_config.d/`, exactly like S01's systemd drop-ins: your file is yours, and updates never touch it.
+
+## Brick 2 · Where packages come from, and why you trust them
+
+`dnf` is the tool that finds, downloads and installs packages and their dependencies. It reads **repository** definitions; Fedora 45 keeps its defaults in `/usr/share/dnf5/repos.d/` (yours go in `/etc/yum.repos.d/`):
+
+```console
+$ dnf repolist
+repo id               repo name
+fedora                Fedora 45 - aarch64
+fedora-cisco-openh264 Fedora 45 openh264 (From Cisco) - aarch64
+updates               Fedora 45 - aarch64 - Updates
+$ grep -vE '^#|^$' /usr/share/dnf5/repos.d/fedora.repo | head -10
+[fedora]
+name=Fedora $releasever - $basearch
+metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch
+enabled=1
+countme=1
+metadata_expire=7d
+repo_gpgcheck=0
+type=rpm
+gpgcheck=1
+gpgkey=file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch
+```
+
+- `metalink` points at a list of mirrors: the same files, copied around the world.
+- `fedora` is the release as it shipped; `updates` is everything fixed since. That's why you can't update without the network.
+- **`gpgcheck=1`** with **`gpgkey=`** is the trust: dnf checks every package's **OpenPGP signature** against Fedora's public key before installing ("Whether to perform OpenPGP signature check on packages found in this repository", [dnf5.conf(5)](https://dnf5.readthedocs.io/en/latest/dnf5.conf.5.html)). A mirror, or anyone between you and it, can't slip in a changed package: they don't have Fedora's private key.
+
+The key and the signature, side by side:
+
+```console
+$ rpmkeys --list
+4f50a6114cd5c6976a7f1179655a4b02f577861e Fedora (45) <fedora-45-primary@fedoraproject.org> public key
+$ rpm -qi coreutils | grep -A1 Signature
+Signature    :
+               RSA/SHA256, Mon 03 Aug 2026 01:41:53 PM +0545, Key ID 655a4b02f577861e
+```
+
+The package's Key ID is the last 16 characters of the installed key's fingerprint: Fedora signed it, and your machine trusts Fedora's key. A third-party repository (Docker's, for instance) adds its own `.repo` file and key, and from then on you trust them as much as Fedora. Add repositories rarely, and only from the vendor's own instructions.
+
+Every dnf run is recorded:
+
+```console
+$ dnf history list | head -4
+ID Command line                            Date and time       Action(s) Altered
+ 5 dnf install -y -q ShellCheck            2026-12-07 10:44:09                 1
+ 4 dnf install -y -q strace                2026-12-07 10:30:07                 2
+ 3 dnf install -y --setopt=install_weak_de 2026-12-07 10:23:15                 2
+```
+
+`dnf history info 5` shows exactly what changed; `dnf history undo 5` reverses it.
+
+## Brick 3 · Updates without surprises
+
+My practice machine was a few weeks old. Asking what's waiting:
+
+```console
+$ dnf check-upgrade -q | wc -l
+160
+$ dnf check-upgrade -q | grep -E '^(kernel-core|openssh-server|systemd)\.'
+kernel-core.aarch64                    7.3.8-300.fc45             updates
+openssh-server.aarch64                 10.6p1-1.fc45              updates
+systemd.aarch64                        262.2-1.fc45               updates
+$ dnf advisory summary
+Available advisory information summary:
+Security    : 28
+  Critical  : 0
+  Important : 11
+  Moderate  : 16
+…
+```
+
+160 packages behind, 28 of the fixes marked security. (`check-upgrade` also has a useful exit code: "DNF5 will exit with code 100 if updates are available and list them; 0 if no updates are available", [dnf5 docs](https://dnf5.readthedocs.io/en/latest/commands/check-upgrade.8.html).) `dnf advisory list --security` names each one.
+
+I applied only the security fixes, then asked what needed restarting:
+
+```console
+$ sudo dnf upgrade --security -y
+…
+Complete!
+$ sudo dnf needs-restarting -r
+Core libraries or services have been updated since boot-up:
+  * kernel-core
+  * kernel-modules-core
+
+Reboot is required to fully utilize these updates.
+$ sudo dnf needs-restarting -s
+NetworkManager.service
+auditd.service
+chronyd.service
+…
+```
+
+`needs-restarting` "determines whether the system should be rebooted to fully apply changes from package installations and upgrades" ([dnf5 docs](https://dnf5.readthedocs.io/en/latest/dnf5_plugins/needs_restarting.8.html)). The point to remember: **an update replaces files on disk, not the programs already running.** A running `sshd` still uses the old code in memory until it restarts; the running kernel is the old one until you reboot. Patched on disk isn't patched.
+
+Kernels are special:
+
+```console
+$ uname -r
+7.2.11-300.fc45.aarch64
+$ rpm -q kernel-core
+kernel-core-7.2.11-300.fc45.aarch64
+kernel-core-7.3.8-300.fc45.aarch64
+$ sudo reboot
+… (after the reboot)
+$ uname -r
+7.3.8-300.fc45.aarch64
+$ sudo dnf needs-restarting -r
+No core libraries or services have been updated since boot-up.
+Reboot should not be necessary.
+```
+
+The new kernel was **added next to** the old one, not swapped in. dnf treats kernels as "installonly": packages that "should only ever be installed, never upgraded", keeping up to `installonly_limit` of them, default 3 (dnf5.conf(5)). If the new kernel doesn't boot, you pick the old one from the boot menu. After the reboot, `uname -r` shows the new one.
+
+**Doing it on a schedule.** Fedora's `dnf5-plugin-automatic` installs a timer that runs every morning (`OnCalendar=*-*-* 6:00`, `RandomizedDelaySec=60m`, so a whole fleet doesn't hit the mirrors at once). Its settings, from the [dnf5 automatic docs](https://dnf5.readthedocs.io/en/latest/dnf5_plugins/automatic.8.html):
+
+| Setting | Values | Default |
+|---|---|---|
+| `upgrade_type` | `default`, `security`, `distro-sync` | `default` |
+| `apply_updates` | install them, or only download | `False` |
+| `reboot` | `never`, `when-changed`, `when-needed` | `never` |
+
+A sane server default: apply security updates automatically, never reboot automatically, and reboot yourself at a time you choose, after checking `needs-restarting -r`. (Phase 10 makes reboots boring by having more than one server.)
+
+**On Amazon Linux 2023 it works differently.** AL2023 locks each server to a fixed release of its repositories: "By default, the plugin for managing repository versions locks to the same version that was used to build the AMI" ([AWS](https://docs.aws.amazon.com/linux/al2023/ug/deterministic-upgrades.html)). A plain `dnf upgrade` there only sees fixes inside that release. `dnf check-release-update` tells you a newer release exists, and `dnf upgrade --releasever=latest` moves to it ([AWS](https://docs.aws.amazon.com/linux/al2023/ug/deterministic-upgrades-usage.html)). AWS also advises taking whole releases: "Picking just security updates, or only specific updates should be the exception rather than rule" ([AWS](https://docs.aws.amazon.com/linux/al2023/ug/managing-repos-os-updates.html)). Same ideas, different knobs: always check how *your* distribution ships fixes.
+
+## Brick 4 · A baseline that's safe to run twice
+
+Everything above, plus SSH hardening and S05's `disk-check`, belongs in a script, so the second server is set up the same as the first. That script must be **idempotent**: running it again changes nothing if everything is already right, and fixes only what drifted. S03's `tee -a` wasn't:
+
+```console
+$ for i in 1 2; do echo "/srv/data.img /mnt/data ext4 loop,nofail 0 2" >> f; done; wc -l < f
+2
+$ rm f; for i in 1 2; do grep -qxF "/srv/data.img /mnt/data ext4 loop,nofail 0 2" f 2>/dev/null || echo "/srv/data.img /mnt/data ext4 loop,nofail 0 2" >> f; done; wc -l < f
+1
+```
+
+The pattern is always the same: **check the current state, change only if it differs.** The whole script, `~/s06/baseline.sh`:
+
+```bash
+#!/bin/bash
+# baseline.sh: bring this server to our baseline.
+# Safe to run again and again: every step checks first, and changes only what differs.
+set -euo pipefail
+
+if [[ $EUID -ne 0 ]]; then
+  echo "run me as root: sudo ./baseline.sh" >&2
+  exit 2
+fi
+
+# put PATH MODE: write stdin to PATH only if the content differs.
+# Returns 0 if it wrote, 1 if the file was already right.
+put() {
+  local path="$1" mode="$2" tmp
+  tmp="$(mktemp)"
+  cat > "$tmp"
+  if [[ -f "$path" ]] && cmp -s "$tmp" "$path"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  install -m "$mode" "$tmp" "$path"
+  rm -f "$tmp"
+  echo "changed: $path"
+}
+
+# want_on UNIT: make sure UNIT is enabled at boot and running now.
+want_on() {
+  systemctl is-enabled --quiet "$1" || { systemctl enable "$1"; echo "changed: enabled $1"; }
+  systemctl is-active --quiet "$1" || { systemctl restart "$1"; echo "changed: started $1"; }
+}
+
+# 1. Packages
+missing=()
+for p in strace ShellCheck dnf5-plugin-automatic; do
+  rpm -q "$p" > /dev/null 2>&1 || missing+=("$p")
+done
+if (( ${#missing[@]} > 0 )); then
+  dnf install -y -q "${missing[@]}"
+  echo "changed: installed ${missing[*]}"
+fi
+
+# 2. SSH: keys only, no root, no X11. Must sort before 50-redhat.conf: sshd keeps the first value it reads.
+if put /etc/ssh/sshd_config.d/20-baseline.conf 600 <<'CONF'
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+X11Forwarding no
+CONF
+then
+  if ! sshd -t; then
+    rm -f /etc/ssh/sshd_config.d/20-baseline.conf
+    echo "sshd -t failed; removed the new file, sshd left as it was" >&2
+    exit 1
+  fi
+  systemctl reload sshd
+fi
+
+# 3. Security updates every morning, applied automatically, no automatic reboot
+put /etc/dnf/automatic.conf 644 <<'CONF' || true
+[commands]
+upgrade_type = security
+apply_updates = yes
+reboot = never
+CONF
+want_on dnf5-automatic.timer
+
+# 4. disk-check every hour
+units=0
+put /usr/local/bin/disk-check 755 < "$(dirname "$0")/../s05/disk-check.sh" && units=1
+put /etc/systemd/system/disk-check.service 644 <<'UNIT' && units=1
+[Unit]
+Description=Warn when a filesystem is over 80% full
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/disk-check 80
+DynamicUser=yes
+UNIT
+put /etc/systemd/system/disk-check.timer 644 <<'UNIT' && units=1
+[Unit]
+Description=Run disk-check every hour
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+if (( units == 1 )); then
+  systemctl daemon-reload
+fi
+want_on disk-check.timer
+
+echo "baseline: done"
+```
+
+What to notice:
+
+- **`put` is the idempotency engine.** It writes the wanted content to a temporary file, compares it with `cmp -s`, and installs it only if different, reporting `changed:`. Its return code tells the caller whether to reload anything. `install -m` copies and sets permissions in one step.
+- **Heredocs** (`<<'CONF'` … `CONF`) feed a block of text to a command's stdin. The quotes around `'CONF'` mean "no expansion inside", so `$` signs in a unit file stay as written.
+- **SSH: test before you reload.** `sshd -t` is "Test mode. Only check the validity of the configuration file and sanity of the keys" ([sshd(8)](https://man7.org/linux/man-pages/man8/sshd.8.html)). If the new file is broken, the script removes it and stops *before* reloading, so you can't lock yourself out of a remote server. The file is named `20-…` on purpose: "Unless noted otherwise, for each keyword, the first obtained value will be used" ([sshd_config(5)](https://man7.org/linux/man-pages/man5/sshd_config.5.html)), and Fedora's own `50-redhat.conf` sets `X11Forwarding yes`. Sorting first, ours wins.
+- **Units the S01 way**, with S04's `DynamicUser=` so the hourly check runs as nobody in particular, and a timer like Dristi's backup (lesson 13), here with `RandomizedDelaySec`.
+- **`want_on`** checks two things before acting: enabled at boot (`is-enabled`) and running now (`is-active`). My first version only checked the first; deleting the timer file in step 6 below left it `enabled` but `failed`, and the script didn't notice. An idempotent script must check every property you care about.
+
+Run once, then again:
+
+```console
+$ sudo ./baseline.sh
+changed: /etc/ssh/sshd_config.d/20-baseline.conf
+changed: /etc/dnf/automatic.conf
+Created symlink '/etc/systemd/system/timers.target.wants/dnf5-automatic.timer' → '/usr/lib/systemd/system/dnf5-automatic.timer'.
+changed: enabled dnf5-automatic.timer
+changed: /usr/local/bin/disk-check
+changed: /etc/systemd/system/disk-check.service
+changed: /etc/systemd/system/disk-check.timer
+Created symlink '/etc/systemd/system/timers.target.wants/disk-check.timer' → '/etc/systemd/system/disk-check.timer'.
+changed: enabled disk-check.timer
+changed: started disk-check.timer
+baseline: done
+$ sudo ./baseline.sh
+baseline: done
+```
+
+The second run touched nothing. And the result, checked from outside the script. `sshd -T` is "Extended test mode": it prints "the effective configuration", after every file is merged:
+
+```console
+$ sudo sshd -T | grep -iE '^(permitrootlogin|passwordauthentication|kbdinteractiveauthentication|x11forwarding) '
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+X11Forwarding no
+$ systemctl list-timers disk-check.timer dnf5-automatic.timer
+NEXT                           LEFT LAST PASSED UNIT                 ACTIVATES
+Mon 2026-12-07 17:01:12 +0545 21min -         - disk-check.timer     disk-check.service
+Tue 2026-12-08 06:31:18 +0545   13h -         - dnf5-automatic.timer dnf5-automatic.service
+$ sudo systemctl start disk-check.service
+$ journalctl -u disk-check.service -n 1
+Dec 07 16:39:41 lima-lab disk-check[2449]: OK    every filesystem is under 80%
+```
+
+S05's exit codes now pay off: when I temporarily set the limit to 5% with a drop-in, `systemctl start` printed `Job for disk-check.service failed because the control process exited with error code.` and `systemctl is-failed disk-check.service` printed `failed`. A failed unit is something a monitoring system can see. Phase 6 replaces this script with OpenTofu and phase 8 with GitOps, but the idea of *declaring the wanted state and converging on it* is the same idea, and you just built it by hand.
+
+> 📖 **Primary source:** AWS's [Manage package and operating system updates in AL2023](https://docs.aws.amazon.com/linux/al2023/ug/managing-repos-os-updates.html) (15 min): it's the distribution Dristi runs on, and it explains the release locking from brick 3.
+
+## Hands-on
+
+Inside the practice machine. You need S05's `~/s05/disk-check.sh`.
+
+<Steps>
+
+1. **Read packages.** `rpm -qf /usr/bin/ls /usr/bin/bash /etc/ssh/sshd_config`, `rpm -qi openssh-server`, `rpm -ql openssh-server | head`, `rpm -qR openssh-server`, `sudo rpm -V openssh-server`, `sudo rpm -V coreutils`.
+
+   <Think id="pf-s06-verify" prompt="Did rpm -V openssh-server print anything before you changed a thing? What do the letters mean, and who could have changed that file?" revealLabel="Compare">
+   Mine showed `.......T.  c /etc/ssh/sshd_config` even before my test edit: only the modification time differs (`T`), not the size or the checksum. Something rewrote the file with identical content at first boot (cloud-init setting up the machine is the likely one). After a real edit you'd see `S.5....T.`: size, checksum and time. `c` means it's a config file, where changes are expected; a `5` on a program in `/usr/bin` would be alarming.
+   </Think>
+
+2. **Repositories and trust.** `dnf repolist`, `grep -vE '^#|^$' /usr/share/dnf5/repos.d/fedora.repo | head -12`, `rpmkeys --list`, `rpm -qi coreutils | grep -A1 Signature`, `dnf history list`.
+
+3. **What's waiting?** `dnf check-upgrade -q | wc -l; echo "exit ${PIPESTATUS[0]}"`, then `dnf advisory summary` and `dnf advisory list --security | head`.
+
+4. **Patch and reboot.** `uname -r`, `sudo dnf upgrade --security -y`, `sudo dnf needs-restarting -r`, `sudo dnf needs-restarting -s | head`, `rpm -q kernel-core`. Then `sudo reboot`, log back in after ~20 s, and run `uname -r` and `sudo dnf needs-restarting -r` again.
+
+   <Think id="pf-s06-reboot" prompt="Paste your uname -r before and after, and rpm -q kernel-core. Why are there two kernel packages? If the new one didn't boot, what would you do?" revealLabel="Compare">
+   Kernels are installonly: dnf installs the new one beside the old (up to 3 by default) instead of replacing it, because you can't safely replace the kernel you're running on. Until the reboot, `uname -r` showed the old version. If the new one failed to boot, you'd pick the older entry in the boot menu (on a cloud server, through the provider's serial console) and then investigate. (Your versions may be newer than mine; there's no need to match them.)
+   </Think>
+
+5. **Idempotent or not?** Run the two `for i in 1 2` lines from brick 4 in `/tmp`, and see 2 lines, then 1.
+
+6. **The baseline.** `mkdir -p ~/s06`, write brick 4's `baseline.sh` there, `chmod +x`, `shellcheck baseline.sh`. Then `sudo ./baseline.sh` twice. Check the results with the `sshd -T`, `list-timers`, `systemctl start disk-check.service` and `journalctl` lines from brick 4.
+
+   <Think id="pf-s06-twice" prompt="What did the second run print? Now break something on purpose: sudo rm /etc/systemd/system/disk-check.timer and sudo systemctl daemon-reload. Run baseline.sh again. What did it change, and only that?" revealLabel="Compare">
+   The second run prints only `baseline: done`. After deleting the timer file, mine printed:
+   ```
+   changed: /etc/systemd/system/disk-check.timer
+   changed: started disk-check.timer
+   baseline: done
+   ```
+   The file came back, and the timer, which systemd had marked `failed` when its file vanished, was started again. The `enable` symlink had survived, so `want_on` left it alone. Everything else stayed silent. That's convergence: compare the machine with what it should be, repair only the difference. It's the core idea behind every infrastructure-as-code tool in phase 6.
+   </Think>
+
+7. **Try to lock yourself out (safely).** Write a broken drop-in and test it without reloading: `echo "PermitRootLogin maybe" | sudo tee /etc/ssh/sshd_config.d/99-bad.conf`, `sudo sshd -t; echo "exit $?"`, then `sudo rm /etc/ssh/sshd_config.d/99-bad.conf` and `sudo sshd -t && echo ok`.
+
+   <Think id="pf-s06-sshd" prompt="What did sshd -t say, and what exit code? Why must the test come before systemctl reload sshd on a remote server?" revealLabel="Compare">
+   `/etc/ssh/sshd_config.d/99-bad.conf line 1: unsupported option "maybe".` and exit 255. If `sshd` were reloaded or restarted with a config it can't parse, it could stop accepting new logins, and on a cloud server SSH is your only way in. Test first, then reload; and keep your current SSH session open until a *new* login works.
+   </Think>
+
+8. **Keep it.** Leave the baseline in place; S07 reads the machine it produced. The phase 1 gate asks for a script like this that rebuilds Dristi's server, so keep `~/s06/baseline.sh` somewhere safe.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="dnf upgrade just updated openssl. Which processes are using the fixed code?"
+  options={[
+    'Every process, as soon as dnf finishes',
+    'Only processes started after the update',
+    'Only processes that run as root',
+  ]}
+  answer={1}
+>
+An update replaces files on disk. Programs already running keep the old code in memory until they restart; `dnf needs-restarting -s` lists the services to restart, and `-r` says if a reboot is needed.
+</Quiz>
+
+<Quiz
+  question="Why does dnf refuse a package whose signature doesn't match the repository's key?"
+  options={[
+    'The download was probably cut off partway',
+    'The package is newer than the repository allows',
+    'Someone without the vendor\'s private key may have changed it',
+  ]}
+  answer={2}
+>
+Only the holder of the private key can produce a valid signature. A mismatch means the package isn't what the vendor published, whoever changed it along the way.
+</Quiz>
+
+<Quiz
+  question="Your hardening file sets X11Forwarding no, but sshd -T still says yes. Most likely why?"
+  options={[
+    'An earlier-sorted file already set it to yes',
+    'sshd needs a full reboot to read drop-ins',
+    'The option can only be set in sshd_config itself',
+  ]}
+  answer={0}
+>
+sshd keeps the first value it reads for each keyword, and drop-ins are read in name order. Name yours so it sorts first (like `20-…`).
+</Quiz>
+
+<Quiz
+  question="What makes a setup script idempotent?"
+  options={[
+    'It runs every command with sudo',
+    'It checks the state and changes only what differs',
+    'It deletes everything first, then recreates it',
+  ]}
+  answer={1}
+>
+Check, then converge. Deleting and recreating "works" twice but causes downtime and churn every run; appending blindly duplicates.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s06-teachback" prompt="Your manager asks: 'Are our servers patched?' In 4–5 sentences, explain why 'dnf says no updates' isn't a full answer, and what you'd check and set up." revealLabel="Compare with a model answer">
+*Model answer:* `dnf check-upgrade` only tells you that the newest packages are on disk. Running services keep the old code until they restart, and the kernel until a reboot, so I'd check `dnf needs-restarting -r` and `-s` on each server. On Amazon Linux 2023 I'd also check `dnf check-release-update`, because a plain upgrade stays inside the locked release. Going forward I'd apply security updates automatically on a timer, reboot on a schedule we choose (not automatically at random), and put all of it in an idempotent baseline script so every server is set up the same way. The honest answer is "patched on disk" and "running patched code" are two different questions.
+</Think>
+
+**Next:** S07, performance, first look: the USE method (utilisation, saturation, errors) for CPU, memory, disk and network, with `vmstat`, `iostat`, `ss` and `sar`, on a machine you make sick on purpose.

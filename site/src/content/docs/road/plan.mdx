@@ -50,9 +50,9 @@ Goal: any Linux box is readable to you, not just the one you built.
 | 1 | Boot and systemd | firmware → kernel → systemd; units, targets, dependencies; write a service with restart and limits |
 | 2 | Processes from the inside | `/proc`, signals, file descriptors, `strace`; why PID 1 is special (and why containers care) |
 | 3 | Disks and filesystems | block devices, partitions, LVM, mounts, inodes; grow an EBS volume live |
-| 4 | Users, permissions, capabilities | sudo, setuid, capabilities (you used `setcap` in lesson 6), SSH hardening |
-| 5 | Bash for operators | strict mode, traps, idempotency, `shellcheck`; a script that's safe to run twice |
-| 6 | Packages and updates | dnf, repositories, signatures, unattended security updates, reboots |
+| 4 | Users, permissions, capabilities | rwx for files and directories, sudo, setuid, capabilities (you used `setcap` in lesson 6) |
+| 5 | Bash for operators | strict mode and its limits, quoting, traps, `shellcheck`; a script that can't lie about failing |
+| 6 | Packages and updates | dnf, repositories, signatures, unattended security updates, reboots; an idempotent baseline script with SSH hardening |
 | 7 | Performance, first look | the USE method; `vmstat`, `iostat`, `ss`, `sar`; read a sick machine |
 | 8 | Review #1 | cumulative quiz, teach-back, retro |
 
