@@ -1,0 +1,814 @@
+---
+title: 'S32 · Database changes safely'
+description: "Schema migrations from first principles: a migration runner in 34 lines of bash, a one-step change that breaks the old version and makes rollback impossible, the same change as expand/contract with zero failed requests and a rollback at every step, and the instant ALTER TABLE that stopped every query for seven seconds."
+sidebar:
+  label: 'S32 · Database changes'
+  order: 32
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2.5 h">
+**migrations as files** → **one step: what breaks** → **expand, migrate, contract** → **locks**. Win: the same schema change done two ways under load. One way, 569 requests fail and the rollback fails on every request. The other way, none fail, and you roll back twice along the way.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s32-recall-two" prompt="S31: which deploy strategies have two versions of the app serving at the same time, and for how long?" revealLabel="Check">
+Rolling (for the whole roll: about five seconds in the lab, longer with real instance counts and startup times), blue-green (for a moment at the switch, and again if you roll back), and canary (on purpose, for as long as the canary runs). Only recreate never has two at once, and it pays with a gap. In all three, both versions use **one database**. ([S31](../s31-deploy-strategies/))
+</Think>
+
+<Think id="pf-s32-recall-tx" prompt="What does a database transaction promise about a group of statements, and what happens to them if one fails halfway?" revealLabel="Check">
+All or nothing: either every statement's effect is committed, or none is (atomicity), and other sessions don't see the half-done state in between. If one fails, the transaction is rolled back and the database is as it was before `BEGIN`. In PostgreSQL that includes most schema changes (`CREATE TABLE`, `ALTER TABLE`), which brick 1 relies on; MySQL, for one, commits schema changes immediately, transaction or not.
+</Think>
+
+## The problem
+
+S31 ended with a condition: for most of a deploy, the old and new versions of the app serve **at once**, against **one database**. Code you can replace instance by instance. The database you can't: it has one schema at a time, and both versions have to work with it. A rollback adds a second condition: once the new version has run, the *old* one must work with whatever the database looks like now.
+
+Dristi changes its schema often: its backend has 124 migration files, applied by Flyway (`backend/src/main/resources/db/migration/V1__create_users.sql` to `V167__…`). Today you find out which kinds of change are safe while two versions run, and how to make the others safe.
+
+## Brick 1 · Migrations as files
+
+A **migration** is a script that changes the schema from one version to the next. The rules every migration tool (Flyway, Liquibase, Rails, golang-migrate) follows are few:
+
+- Migrations are files in the repo, numbered: `V1__items.sql`, `V2__expand.sql`. They're code, reviewed and versioned with the app.
+- The database records which ones it has applied, in a table.
+- Applying means: run every file not yet in that table, in order, and record it.
+- An applied file is never edited. A change is a new file.
+
+That's small enough to write in bash. Postgres 18 runs in a container (`podman run … docker.io/library/postgres:18`, in `lab.sh` below), and `psql` reads the connection from `PGHOST`, `PGUSER`, `PGPASSWORD` and `PGDATABASE`:
+
+```bash title="migrate.sh"
+#!/bin/bash
+# migrate.sh DIR: apply DIR/V<n>__<name>.sql in version order, each one once.
+# Each file runs in one transaction with its schema_history row, unless its
+# first line is "-- migrate: no-transaction" (needed for COMMIT in a loop,
+# or CREATE INDEX CONCURRENTLY).
+set -euo pipefail
+dir=$1
+psql -q -v ON_ERROR_STOP=1 -c 'SET client_min_messages = warning' -c 'CREATE TABLE IF NOT EXISTS schema_history (
+  version integer PRIMARY KEY,
+  name text NOT NULL,
+  checksum text NOT NULL,
+  applied_at timestamptz NOT NULL DEFAULT now())'
+for f in $(printf '%s\n' "$dir"/V*__*.sql | sort -V); do
+  base=$(basename "$f" .sql)
+  version=${base%%__*}
+  version=${version#V}
+  sum=$(sha256sum "$f" | cut -c1-16)
+  applied=$(psql -tA -c "SELECT checksum FROM schema_history WHERE version = $version")
+  if [[ -n $applied ]]; then
+    if [[ $applied != "$sum" ]]; then
+      echo "migrate: $base was changed after it was applied" >&2
+      exit 1
+    fi
+    continue
+  fi
+  echo "migrate: applying $base"
+  record="INSERT INTO schema_history (version, name, checksum) VALUES ($version, '${base#*__}', '$sum');"
+  if [[ $(head -1 "$f") == "-- migrate: no-transaction" ]]; then
+    psql -q -v ON_ERROR_STOP=1 -f "$f"
+    psql -q -v ON_ERROR_STOP=1 -c "$record"
+  else
+    { cat "$f"; echo "$record"; } | psql -q -v ON_ERROR_STOP=1 --single-transaction
+  fi
+done
+```
+
+`--single-transaction` wraps the file and its history row in one transaction, so a migration is applied completely and recorded, or not at all. The checksum catches the last rule being broken. Run it twice, look at the table, then edit an applied file:
+
+```
+$ ./migrate.sh migrations
+migrate: applying V1__items
+migrate: applying V2__expand
+$ ./migrate.sh migrations
+$ psql -c "SELECT version, name, checksum FROM schema_history"
+ version |  name  |     checksum     
+---------+--------+------------------
+       1 | items  | ff25e8531f67c4ba
+       2 | expand | 1fa8aae1a4e5c323
+(2 rows)
+
+$ echo "-- a comment" >> migrations/V1__items.sql
+$ ./migrate.sh migrations; echo $?
+migrate: V1__items was changed after it was applied
+1
+```
+
+The second run did nothing: everything was applied. The edit made the runner refuse, because the database was built by the old V1, and a fresh database built from the new one would differ. Flyway does the same check with its `flyway_schema_history` table. And when a migration fails:
+
+```
+$ cat migrations/V3__specials.sql
+CREATE TABLE specials (item text NOT NULL);
+ALTER TABLE items ADD COLUMN price integer NOT NULL CHECK (price > 0);
+$ ./migrate.sh migrations
+migrate: applying V3__specials
+ERROR:  column "price" of relation "items" contains null values
+$ psql -c "\dt"
+               List of tables
+ Schema |      Name      | Type  |  Owner   
+--------+----------------+-------+----------
+ public | categories     | table | postgres
+ public | items          | table | postgres
+ public | schema_history | table | postgres
+(3 rows)
+```
+
+`specials` was created by the first statement, but it isn't there: the second statement failed (a new `NOT NULL` column has nothing to put in 200,000 existing rows), and the whole file rolled back. No half-applied migration to clean up by hand. That's PostgreSQL's transactional schema changes at work; on MySQL, `specials` would still exist.
+
+The service for today is S31's `app` with a database. Every request records an order for a menu item and returns the latest three. The change we'll make is the one Dristi's `V112__cafe_menu.sql` makes: an item's category moves from a text column to a row in a `categories` table, referenced by `category_id`. The three versions differ only in their SQL:
+
+```go title="app/main.go (excerpt)"
+var queries = map[string]struct{ insert, latest string }{
+	"v1": {
+		insert: `INSERT INTO items (name, category) VALUES ($1, $2)`,
+		latest: `SELECT name, category FROM items ORDER BY id DESC LIMIT 3`,
+	},
+	"v2": {
+		insert: `INSERT INTO items (name, category, category_id)
+		         VALUES ($1, $2, (SELECT id FROM categories WHERE name = $2))`,
+		latest: `SELECT i.name, coalesce(c.name, i.category) FROM items i
+		         LEFT JOIN categories c ON c.id = i.category_id ORDER BY i.id DESC LIMIT 3`,
+	},
+	"v3": {
+		insert: `INSERT INTO items (name, category_id) VALUES ($1, (SELECT id FROM categories WHERE name = $2))`,
+		latest: `SELECT i.name, c.name FROM items i
+		         JOIN categories c ON c.id = i.category_id ORDER BY i.id DESC LIMIT 3`,
+	},
+}
+```
+
+<details>
+<summary>app/main.go in full (125 lines)</summary>
+
+```go title="app/main.go"
+// app is S31's stand-in service with a database: every request records an
+// order for a menu item and returns the latest three. Three versions differ
+// only in how they store an item's category:
+//
+//	v1: items.category, a text column
+//	v2: both items.category and items.category_id (reads the id, falls back to the text)
+//	v3: items.category_id only
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+var menu = [][2]string{{"tea", "drinks"}, {"coffee", "drinks"}, {"samosa", "snacks"}, {"momo", "meals"}}
+
+var queries = map[string]struct{ insert, latest string }{
+	"v1": {
+		insert: `INSERT INTO items (name, category) VALUES ($1, $2)`,
+		latest: `SELECT name, category FROM items ORDER BY id DESC LIMIT 3`,
+	},
+	"v2": {
+		insert: `INSERT INTO items (name, category, category_id)
+		         VALUES ($1, $2, (SELECT id FROM categories WHERE name = $2))`,
+		latest: `SELECT i.name, coalesce(c.name, i.category) FROM items i
+		         LEFT JOIN categories c ON c.id = i.category_id ORDER BY i.id DESC LIMIT 3`,
+	},
+	"v3": {
+		insert: `INSERT INTO items (name, category_id) VALUES ($1, (SELECT id FROM categories WHERE name = $2))`,
+		latest: `SELECT i.name, c.name FROM items i
+		         JOIN categories c ON c.id = i.category_id ORDER BY i.id DESC LIMIT 3`,
+	},
+}
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:9001", "listen on `host:port`")
+	version := flag.String("version", "v1", "version: v1, v2 or v3")
+	drain := flag.Duration("drain", 0, "after SIGTERM, report unhealthy for this long before shutting down")
+	flag.Parse()
+	log.SetFlags(log.Ltime | log.Lmicroseconds)
+	log.SetPrefix(fmt.Sprintf("%s %s ", *version, *addr))
+	q, ok := queries[*version]
+	if !ok {
+		log.Fatalf("unknown version %q", *version)
+	}
+
+	// An empty connection string means: use PGHOST, PGUSER, PGPASSWORD, PGDATABASE.
+	db, err := pgxpool.New(context.Background(), "")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	var draining atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Version", *version)
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		item := menu[rand.IntN(len(menu))]
+		if _, err := db.Exec(ctx, q.insert, item[0], item[1]); err != nil {
+			log.Print("insert: ", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		rows, err := db.Query(ctx, q.latest)
+		if err != nil {
+			log.Print("select: ", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var name, category string
+			if err := rows.Scan(&name, &category); err != nil {
+				log.Print("scan: ", err)
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			out = append(out, name+" ("+category+")")
+		}
+		fmt.Fprintf(w, "%s latest: %s\n", *version, strings.Join(out, ", "))
+	})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if draining.Load() {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, "ok")
+	})
+	srv := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	go func() {
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+	log.Print("listening")
+	<-ctx.Done()
+
+	draining.Store(true)
+	time.Sleep(*drain)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Print(err)
+	}
+	log.Print("stopped")
+}
+```
+
+</details>
+
+`lab.sh` reuses S31's `deploy.sh` (start, stop, healthy, proxy), adds the database, and `roll`, the S31 rolling deploy with a 2 s drain:
+
+```bash title="lab.sh"
+#!/bin/bash
+# lab.sh: S32's helpers. Source it: . ~/s32/lab.sh
+# S31's deploy.sh, pointed at this session's app; plus the database and a rolling deploy.
+# shellcheck source=../s31/deploy.sh
+. ~/s31/deploy.sh
+S31=~/s32 # deploy.sh's functions read $S31 when they run
+mkdir -p "$S31/run" "$S31/logs"
+export PGHOST=127.0.0.1 PGUSER=postgres PGPASSWORD=lab PGDATABASE=menu PGTZ=UTC
+
+# db_reset: a fresh, empty Postgres 18 in a container.
+db_reset() {
+  podman rm -f -t 0 s32-db >/dev/null 2>&1 || true
+  podman run -d --name s32-db -p 127.0.0.1:5432:5432 \
+    -e POSTGRES_PASSWORD=lab -e POSTGRES_DB=menu docker.io/library/postgres:18 >/dev/null
+  until psql -c 'SELECT 1' >/dev/null 2>&1; do sleep 0.5; done
+}
+
+# roll VERSION: replace the instances on 9001-9003 one at a time (S31's rolling deploy, with drain).
+roll() {
+  local port
+  for port in 9001 9002 9003; do
+    stop "$port"
+    start "$1" "$port" -drain 2s
+    healthy "$port"
+  done
+}
+
+# serve VERSION: start three instances of VERSION behind Caddy.
+serve() {
+  local port
+  for port in 9001 9002 9003; do start "$1" "$port" -drain 2s; done
+  for port in 9001 9002 9003; do healthy "$port"; done
+  proxy 9001 9002 9003
+}
+```
+
+`PGPASSWORD=lab` is a throwaway for a database that only listens on the VM's loopback. A real one comes from a secret store ([Dristi lesson 11](../../../lessons/0011-config-and-secrets/)).
+
+## Brick 2 · One step: what breaks
+
+V1 creates `items` with 200,000 past orders. Then the change, written the way it's usually written first, as one migration, like Dristi's V112:
+
+```sql title="big/V1__items.sql"
+CREATE TABLE items (
+    id       bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name     text NOT NULL,
+    category text NOT NULL
+);
+
+-- Some history: 200,000 orders.
+INSERT INTO items (name, category)
+SELECT (ARRAY['tea', 'coffee', 'samosa', 'momo'])[i % 4 + 1],
+       (ARRAY['drinks', 'drinks', 'snacks', 'meals'])[i % 4 + 1]
+  FROM generate_series(1, 200000) AS i;
+```
+
+```sql title="big/V2__category_ids.sql"
+-- Categories move to their own table, in one step.
+CREATE TABLE categories (
+    id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name text NOT NULL UNIQUE
+);
+INSERT INTO categories (name) SELECT DISTINCT category FROM items;
+
+ALTER TABLE items ADD COLUMN category_id bigint REFERENCES categories (id);
+UPDATE items i SET category_id = c.id FROM categories c WHERE c.name = i.category;
+ALTER TABLE items ALTER COLUMN category_id SET NOT NULL;
+ALTER TABLE items DROP COLUMN category;
+```
+
+Deploy it the way Spring Boot does: "To automatically run Flyway database migrations on startup, add the appropriate Flyway module to your classpath." So the migration runs as the new version's first instance starts, while the old ones still serve. Then a rolling deploy to v3, then a rollback to v1:
+
+```bash title="big.sh"
+#!/bin/bash
+# big.sh: the category change as one migration, then a rolling deploy from v1 to v3,
+# then a rollback to v1.
+# shellcheck source=lab.sh
+. ~/s32/lab.sh
+cleanup
+db_reset
+rm -rf ~/s32/migrations && mkdir ~/s32/migrations
+cp ~/s32/big/V1__items.sql ~/s32/migrations/ && ~/s32/migrate.sh ~/s32/migrations
+serve v1
+t0=$(date +%s%N)
+(
+  sleep 2
+  at "migrate"
+  cp ~/s32/big/V2__category_ids.sql ~/s32/migrations/ && ~/s32/migrate.sh ~/s32/migrations
+  at "roll v1 -> v3"; roll v3
+  at "v3 everywhere"
+  sleep 2
+  at "roll back: v3 -> v1"; roll v1
+  at "v1 everywhere"
+) &
+deploy=$!
+~/s31/loadgen/loadgen -d 22s
+wait "$deploy"
+cleanup
+```
+
+```
+$ bash big.sh
+migrate: applying V1__items
+[deploy  2.0s] migrate
+migrate: applying V2__category_ids
+[deploy  3.2s] roll v1 -> v3
+[deploy  9.6s] v3 everywhere
+[deploy 11.6s] roll back: v3 -> v1
+[deploy 18.1s] v1 everywhere
+  0s  ok  49 v1=49              failed   0 
+  1s  ok  50 v1=50              failed   0 
+  2s  ok   5 v1=5               failed  45 v1:500=45
+  3s  ok   0                    failed  50 v1:500=50
+  4s  ok   0                    failed  50 v1:500=50
+  5s  ok   4 v3=4               failed  46 v1:500=46
+  6s  ok  27 v3=27              failed  23 v1:500=23
+  7s  ok  30 v3=30              failed  20 v1:500=20
+  8s  ok  50 v3=50              failed   0 
+  9s  ok  50 v3=50              failed   0 
+ 10s  ok  50 v3=50              failed   0 
+ 11s  ok  50 v3=50              failed   0 
+ 12s  ok  50 v3=50              failed   0 
+ 13s  ok  47 v3=47              failed   3 v1:500=3
+ 14s  ok  30 v3=30              failed  20 v1:500=20
+ 15s  ok  23 v3=23              failed  27 v1:500=27
+ 16s  ok  15 v3=15              failed  35 v1:500=35
+ 17s  ok   0                    failed  50 v1:500=50
+ 18s  ok   0                    failed  50 v1:500=50
+ 19s  ok   0                    failed  50 v1:500=50
+ 20s  ok   0                    failed  50 v1:500=50
+ 21s  ok   0                    failed  50 v1:500=50
+total: 530 ok, 569 failed
+```
+
+569 of 1,099 requests failed, in two waves. From the moment the migration started at 2.0 s, v1 couldn't serve. Its queries queued behind the migration's lock, and when the migration committed at 3.2 s, the column they use was gone. The three v1 logs hold 560 `ERROR: column "category" of relation "items" does not exist` lines and 9 `context deadline exceeded`, from requests that waited more than their 1 s. Failures fell as v3 replaced v1 instance by instance, and stopped at 8 s.
+
+The second wave is worse. The rollback put v1 back, and every v1 instance failed: the column it needs no longer exists. Rolling back the code doesn't roll back the schema. The only way back is restoring the database from a backup, and that loses every order taken since the migration. In practice, a one-step migration like this is a **one-way door**: once it runs, there's no rollback.
+
+Dristi deploys with recreate today (S31), so the old version is already stopped when V112 runs, and the first wave can't happen. The second can: after V112, redeploying the previous image fails the same way. And the first wave arrives as soon as the deploy moves to blue-green or rolling, which is S34's goal.
+
+<Think id="pf-s32-think-safe" prompt="Without running anything: which of these are safe to apply while v1 still serves, and why? (a) CREATE TABLE categories, (b) ADD COLUMN category_id bigint (nullable), (c) SET NOT NULL on category_id, (d) DROP COLUMN category, (e) RENAME COLUMN category TO section." revealLabel="Check">
+(a) and (b) are safe: v1 never mentions `categories` or `category_id`, and a nullable column it doesn't insert into just stays empty. (c) breaks v1's inserts, which don't fill `category_id` (a not-null violation). (d) and (e) break every v1 query that names `category`. The rule: a change is safe while a version runs if that version never notices it. **Adding** is almost always safe; **removing, renaming, or tightening** is not.
+</Think>
+
+## Brick 3 · Expand, migrate, contract
+
+The fix is to never make a change the running version would notice. Danilo Sato names the pattern: "**Parallel change**, also known as **expand and contract**, is a pattern to implement backward-incompatible changes to an interface in a safe manner, by breaking the change into three distinct phases: expand, migrate, and contract." A schema is an interface, with every running version of the app as a client. The phases:
+
+- **Expand**: "you augment the interface to support both the old and the new versions." Add `categories` and a nullable `category_id`. v1 doesn't notice.
+- **Migrate**: "you update all clients using the old version to the new version." Deploy v2, which **writes both** columns and **reads the new one, falling back to the old** (`coalesce(c.name, i.category)` in the excerpt above). Then backfill the old rows.
+- **Contract**: "Once all usages have been migrated to the new version, you perform the _contract_ phase to remove the old version". Require the new column, deploy v3 (new column only), and finally drop the old one.
+
+Each phase is a release with its own migration:
+
+```sql title="ec/V2__expand.sql"
+-- Expand: add the new structure next to the old. Nothing that v1 uses changes.
+CREATE TABLE categories (
+    id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name text NOT NULL UNIQUE
+);
+INSERT INTO categories (name) SELECT DISTINCT category FROM items;
+
+ALTER TABLE items ADD COLUMN category_id bigint REFERENCES categories (id);
+```
+
+```sql title="ec/V3__backfill.sql"
+-- migrate: no-transaction
+-- Backfill: fill category_id for old rows, 10,000 at a time, committing each batch.
+DO $$
+DECLARE
+    n integer;
+BEGIN
+    LOOP
+        UPDATE items i SET category_id = c.id
+          FROM categories c
+         WHERE i.id IN (SELECT id FROM items WHERE category_id IS NULL LIMIT 10000)
+           AND c.name = i.category;
+        GET DIAGNOSTICS n = ROW_COUNT;
+        COMMIT;
+        EXIT WHEN n = 0;
+    END LOOP;
+END $$;
+```
+
+```sql title="ec/V4__require_category_id.sql"
+-- Every row has a category_id now, and v2 writes one. Make it required, and the old column optional.
+ALTER TABLE items ALTER COLUMN category_id SET NOT NULL;
+ALTER TABLE items ALTER COLUMN category DROP NOT NULL;
+```
+
+```sql title="ec/V5__contract.sql"
+-- Contract: nothing reads or writes the old column any more.
+ALTER TABLE items DROP COLUMN category;
+```
+
+The backfill commits every 10,000 rows. One `UPDATE` of every row would hold row locks on all of them until it finished, and on a big table that's minutes of blocked writes to those rows. The batches keep each lock short. (That's why the runner has a `no-transaction` mode: `COMMIT` inside a `DO` block only works outside a transaction.) It runs **after** v2 is everywhere, because until then v1 keeps adding rows without a `category_id`.
+
+`ec.sh` runs the whole sequence under load, one stage at a time, and prints only the seconds that had failures, plus each stage's total. It also rolls back twice, and checks whether the version before the last could still serve:
+
+```bash title="ec.sh"
+#!/bin/bash
+# ec.sh: the same change as expand/contract, one step per release, under load the whole time.
+# shellcheck source=lab.sh
+. ~/s32/lab.sh
+
+# stage NAME SECONDS COMMAND...: run COMMAND while loadgen runs for SECONDS;
+# print only the seconds with failures, and the total.
+stage() {
+  local name=$1 secs=$2 job
+  shift 2
+  echo "== $name"
+  ( sleep 1; t0=$(date +%s%N); "$@"; at "done" ) &
+  job=$!
+  ~/s31/loadgen/loadgen -d "${secs}s" | awk '!/failed +0 $/'
+  wait "$job"
+}
+release() { cp ~/s32/ec/"$1"*.sql ~/s32/migrations/ && ~/s32/migrate.sh ~/s32/migrations; }
+
+# try VERSION: could VERSION still serve now? One request to a spare instance on 9009.
+try() {
+  start "$1" 9009 && healthy 9009
+  echo "$1 now: HTTP $(curl -s -o /dev/null -w '%{http_code}' 127.0.0.1:9009/)"
+  grep -o 'ERROR: .*' ~/s32/logs/9009.log | tail -1
+  stop 9009
+  rm -f ~/s32/logs/9009.log
+}
+
+cleanup
+db_reset
+rm -rf ~/s32/migrations && mkdir ~/s32/migrations
+release V1 && serve v1
+stage "V2 expand, while v1 serves" 4 release V2
+stage "roll v1 -> v2" 10 roll v2
+stage "roll back v2 -> v1" 10 roll v1
+stage "roll v1 -> v2 again" 10 roll v2
+stage "V3 backfill" 8 release V3
+psql -c 'SELECT count(*) AS orders, count(category_id) AS with_id FROM items'
+stage "V4 require category_id" 4 release V4
+try v1
+stage "roll v2 -> v3" 10 roll v3
+stage "roll back v3 -> v2" 10 roll v2
+stage "roll v2 -> v3 again" 10 roll v3
+stage "V5 contract" 4 release V5
+try v2
+cleanup
+```
+
+```
+$ bash ec.sh
+migrate: applying V1__items
+== V2 expand, while v1 serves
+migrate: applying V2__expand
+[deploy  0.1s] done
+total: 199 ok, 0 failed
+== roll v1 -> v2
+[deploy  6.2s] done
+total: 499 ok, 0 failed
+== roll back v2 -> v1
+[deploy  6.2s] done
+total: 499 ok, 0 failed
+== roll v1 -> v2 again
+[deploy  6.2s] done
+total: 499 ok, 0 failed
+== V3 backfill
+migrate: applying V3__backfill
+[deploy  1.3s] done
+total: 399 ok, 0 failed
+ orders | with_id 
+--------+---------
+ 202095 |  202095
+(1 row)
+
+== V4 require category_id
+migrate: applying V4__require_category_id
+[deploy  0.1s] done
+total: 199 ok, 0 failed
+v1 now: HTTP 500
+ERROR: null value in column "category_id" of relation "items" violates not-null constraint (SQLSTATE 23502)
+== roll v2 -> v3
+[deploy  6.2s] done
+total: 499 ok, 0 failed
+== roll back v3 -> v2
+[deploy  6.3s] done
+total: 499 ok, 0 failed
+== roll v2 -> v3 again
+[deploy  6.2s] done
+total: 499 ok, 0 failed
+== V5 contract
+migrate: applying V5__contract
+[deploy  0.1s] done
+total: 199 ok, 0 failed
+v2 now: HTTP 500
+ERROR: column "category" of relation "items" does not exist (SQLSTATE 42703)
+```
+
+**Zero failed requests**, across four migrations, four roll-forwards and two rollbacks. The backfill took about 1.3 s and filled all 202,095 rows, including those v1 wrote while it was rolled back. And the two `try` lines show the rule that makes it work: **at every step, the version just before is safe**, and the one before that isn't.
+
+| After | Safe to run | Not safe |
+|---|---|---|
+| V2 expand | v1, v2 | |
+| V3 backfill | v1, v2 | |
+| V4 require `category_id` | v2, v3 | v1: inserts no `category_id` |
+| V5 contract | v3 | v2: writes `category` |
+
+So the rollback window moves forward with each step, and you choose when it closes. Contract only once you're sure you won't go back. The cost is time and discipline: one change became four migrations and two app versions, spread over several deploys. In a real team, the steps are often days apart. The common failure is the contract that never happens. Dristi has one in progress: `V10__student_images_in_storage.sql` expanded `student_images` with a `storage_key` next to the old `bytes` column, and the app's `LegacyImageMigration` job moves 50 images at a time into object storage, the backfill. The contract, dropping `bytes`, hasn't been written yet.
+
+<Think id="pf-s32-think-rename" prompt="Plan a column rename, items.category to items.section, with expand/contract. List the migrations and app versions in order, and say after which step a rollback to v1 stops being safe." revealLabel="Check">
+V2 expand: `ADD COLUMN section text` (nullable). App v2: writes both, reads `coalesce(section, category)`. Deploy it everywhere. V3: backfill `section = category` in batches where `section IS NULL`. V4: `section SET NOT NULL`, `category DROP NOT NULL`. App v3: reads and writes `section` only. V5: `DROP COLUMN category`. A rollback to v1 is safe until V4 (after it, v1's inserts leave `section` null and fail); to v2, until V5. A rename looks like the smallest change and is one of the most dangerous to do in one step.
+</Think>
+
+## Brick 4 · Locks: the instant change that stopped everything
+
+Some changes are safe for the running version and still dangerous, because of **locks**. Every statement takes a lock on the tables it touches, and the modes conflict according to a table in the PostgreSQL docs. `SELECT` takes `ACCESS SHARE`, and `INSERT`, `UPDATE` and `DELETE` take `ROW EXCLUSIVE`, which don't conflict with each other. But "Many forms of `ALTER INDEX` and `ALTER TABLE` also acquire a lock at this level", `ACCESS EXCLUSIVE`, which "Conflicts with locks of all modes" and "guarantees that the holder is the only transaction accessing the table in any way."
+
+Adding a nullable column takes milliseconds. Here it meets a transaction that's reading `items` for 8 s, like a report or a long-lived connection that forgot to commit:
+
+```sql title="lock/V2__note.sql"
+-- On its own this is instant: a nullable column with no default rewrites nothing.
+ALTER TABLE items ADD COLUMN note text;
+```
+
+<details>
+<summary>lock.sh (45 lines)</summary>
+
+```bash title="lock.sh"
+#!/bin/bash
+# lock.sh: an instant ALTER TABLE meets a long transaction.
+# LOCK_TIMEOUT=200ms makes the migration give up quickly and try again later.
+# shellcheck source=lab.sh
+. ~/s32/lab.sh
+cleanup
+db_reset
+rm -rf ~/s32/migrations && mkdir ~/s32/migrations
+cp ~/s32/ec/V1__items.sql ~/s32/migrations/ && ~/s32/migrate.sh ~/s32/migrations
+serve v1
+t0=$(date +%s%N)
+(
+  sleep 1
+  at "report: a transaction that reads items for 8 s"
+  psql -q -c 'BEGIN' -c 'SELECT count(*) FROM items' -c 'SELECT pg_sleep(8)' -c 'COMMIT' >/dev/null
+  at "report done"
+) &
+report=$!
+(
+  sleep 2
+  at "migrate"
+  cp ~/s32/lock/V2__note.sql ~/s32/migrations/
+  if [[ -n ${LOCK_TIMEOUT:-} ]]; then
+    until PGOPTIONS="-c lock_timeout=$LOCK_TIMEOUT" ~/s32/migrate.sh ~/s32/migrations; do
+      at "migration gave up; retry in 2 s"
+      sleep 2
+    done
+  else
+    ~/s32/migrate.sh ~/s32/migrations
+  fi
+  at "migrated"
+) &
+deploy=$!
+(
+  sleep 3.5
+  psql -c "SELECT pid, pg_blocking_pids(pid) AS blocked_by, wait_event_type AS waiting_for,
+                  left(query, 40) AS query
+             FROM pg_stat_activity
+            WHERE datname = 'menu' AND (wait_event_type = 'Lock' OR query LIKE '%pg_sleep%')
+              AND pid <> pg_backend_pid()
+            ORDER BY backend_start LIMIT 6"
+) &
+~/s31/loadgen/loadgen -d 12s
+wait "$deploy" "$report"
+cleanup
+```
+
+</details>
+
+```
+$ bash lock.sh
+migrate: applying V1__items
+[deploy  1.0s] report: a transaction that reads items for 8 s
+[deploy  2.0s] migrate
+migrate: applying V2__note
+ pid | blocked_by | waiting_for |                  query                   
+-----+------------+-------------+------------------------------------------
+  83 | {}         | Timeout     | SELECT pg_sleep(8)
+  87 | {83}       | Lock        | ALTER TABLE items ADD COLUMN note text;
+ 126 | {87}       | Lock        | INSERT INTO items (name, category) VALUE
+ 129 | {87}       | Lock        | INSERT INTO items (name, category) VALUE
+ 138 | {87}       | Lock        | INSERT INTO items (name, category) VALUE
+ 144 | {87}       | Lock        | INSERT INTO items (name, category) VALUE
+(6 rows)
+
+[deploy  9.0s] report done
+[deploy  9.0s] migrated
+  0s  ok  49 v1=49              failed   0 
+  1s  ok  50 v1=50              failed   0 
+  2s  ok   4 v1=4               failed  46 v1:500=46
+  3s  ok   0                    failed  50 v1:500=50
+  4s  ok   0                    failed  50 v1:500=50
+  5s  ok   0                    failed  50 v1:500=50
+  6s  ok   0                    failed  50 v1:500=50
+  7s  ok   0                    failed  50 v1:500=50
+  8s  ok  47 v1=47              failed   3 v1:500=3
+  9s  ok  50 v1=50              failed   0 
+ 10s  ok  50 v1=50              failed   0 
+ 11s  ok  50 v1=50              failed   0 
+total: 300 ok, 299 failed
+```
+
+Seven seconds of total outage, 299 failed requests, for a change that does nothing to any running version. The `pg_stat_activity` query (taken at 3.5 s) shows why. The `ALTER` (pid 87) waits for the report (83) to release its `ACCESS SHARE` lock. And every `INSERT` from the app waits for the `ALTER`: `blocked_by {87}`, not `{83}`. The `INSERT`s don't conflict with the report at all, but locks are granted in order of request, and they're queued behind an `ACCESS EXCLUSIVE` request that conflicts with everything. One slow transaction plus one waiting migration equals a stopped table.
+
+The fix is to make the migration give up instead of waiting. `lock_timeout`: "Abort any statement that waits longer than the specified amount of time while attempting to acquire a lock on a table, index, row, or other database object." Set it for the migration's session only, through `PGOPTIONS`, and retry:
+
+```
+$ LOCK_TIMEOUT=200ms bash lock.sh
+migrate: applying V1__items
+[deploy  1.0s] report: a transaction that reads items for 8 s
+[deploy  2.0s] migrate
+migrate: applying V2__note
+ERROR:  canceling statement due to lock timeout
+[deploy  2.2s] migration gave up; retry in 2 s
+ pid | blocked_by | waiting_for |       query        
+-----+------------+-------------+--------------------
+  83 | {}         | Timeout     | SELECT pg_sleep(8)
+(1 row)
+
+migrate: applying V2__note
+ERROR:  canceling statement due to lock timeout
+[deploy  4.5s] migration gave up; retry in 2 s
+migrate: applying V2__note
+ERROR:  canceling statement due to lock timeout
+[deploy  6.8s] migration gave up; retry in 2 s
+migrate: applying V2__note
+[deploy  9.0s] report done
+[deploy  9.0s] migrated
+  0s  ok  49 v1=49              failed   0 
+  1s  ok  50 v1=50              failed   0 
+  2s  ok  50 v1=50              failed   0 
+  3s  ok  50 v1=50              failed   0 
+  4s  ok  50 v1=50              failed   0 
+  5s  ok  50 v1=50              failed   0 
+  6s  ok  50 v1=50              failed   0 
+  7s  ok  50 v1=50              failed   0 
+  8s  ok  50 v1=50              failed   0 
+  9s  ok  50 v1=50              failed   0 
+ 10s  ok  50 v1=50              failed   0 
+ 11s  ok  50 v1=50              failed   0 
+total: 599 ok, 0 failed
+```
+
+None failed. Each attempt held up the app's queries for at most 200 ms, well inside their 1 s timeout, and gave up; the attempt after the report finished went through. (At 3.5 s no attempt was waiting, so only the report shows in `pg_stat_activity`.) This belongs in every migration run against a live database: a few hundred milliseconds of `lock_timeout`, and retries.
+
+Two more cases from the same table, both in Dristi's history. A plain `CREATE INDEX` "locks the table to be indexed against writes and performs the entire index build with a single scan of the table", so on a big, busy table, `CREATE INDEX CONCURRENTLY` is the safe form. It's slower, and "a regular `CREATE INDEX` command can be performed within a transaction block, but `CREATE INDEX CONCURRENTLY` cannot", so it needs its own migration without a transaction (Flyway can run one that way). `V160__hot_read_indexes.sql` adds plain indexes to `subscriptions` and `payments`: fine at Dristi's size today, worth `CONCURRENTLY` once those tables are big. And `SET NOT NULL` checks the column "by scanning the entire table", under `ACCESS EXCLUSIVE`; on a big table, add a `CHECK (col IS NOT NULL) NOT VALID` constraint, `VALIDATE` it (a weaker lock), and then `SET NOT NULL` skips the scan: "if a valid `CHECK` constraint exists … which proves no `NULL` can exist, then the table scan is skipped."
+
+## 📖 Primary source
+
+Danilo Sato, [*ParallelChange*](https://martinfowler.com/bliki/ParallelChange.html) (2014): a single page, 10 minutes, with a code example of the three phases. Then PostgreSQL's [*Explicit Locking*](https://www.postgresql.org/docs/current/explicit-locking.html), the section *Table-Level Locks*: read the list of modes and the table *Conflicting Lock Modes*, and find each statement from brick 4 in it.
+
+## Hands-on
+
+<Steps>
+
+1. In `~/s32`, write `migrate.sh`, `lab.sh` and the `ec/` migrations, start the database with `. ./lab.sh; db_reset`, and repeat brick 1: apply, re-apply, look at `schema_history`, edit an applied file, write a failing migration. Then `\d items` in `psql` after each `ec/` migration.
+
+2. Build the app (`go mod init app`, `go get github.com/jackc/pgx/v5`), write `big.sh`, and run it. Count the kinds of error in the v1 logs (`grep -h insert logs/900?.log | cut -d" " -f4- | sort | uniq -c`). Which requests got which error, and why so few timeouts?
+
+3. Run `ec.sh`. Then add `try v1` after the V3 backfill stage, and `try v2` after V4. Predict both answers before you run it.
+
+4. Move the V3 backfill to **before** the "roll v1 -> v2" stage and run again. Count `category_id IS NULL` after V3 and again before V4. What happens at V4, and why does the backfill have to wait for v2?
+
+5. Run `lock.sh` with `LOCK_TIMEOUT=2s`. Why does it fail requests again? What's the most `lock_timeout` can be, given the app's 1 s query timeout?
+
+6. Write a V6 that adds an index on `items (name)`, first plain, then with `CONCURRENTLY` (first line `-- migrate: no-transaction`). Time each with `\timing` in `psql` on the 200,000-row table, and run `lock.sh`'s report alongside: which one blocks the app's inserts?
+
+7. In the Dristi repo, read `V112__cafe_menu.sql` and write it as expand/contract: the migrations and the app versions, in order. Then look at `V10__student_images_in_storage.sql` and `LegacyImageMigration.kt`: what would the contract migration be, and what must be true before it's safe to apply?
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A migration renames a column in one step, and the new version is deployed. An hour later, the team rolls back the app. What happens?"
+  options={[
+    'The rollback also reverts the migration, so all is well',
+    'The old version fails: the column it uses no longer exists',
+    'The old version works, but reads the column as NULL',
+  ]}
+  answer={1}
+>
+Rolling back the code doesn't touch the schema. The old version still names the old column, which is gone, so every query that uses it fails. Getting back means a restore from backup, losing everything written since. With expand/contract, the old column would still be there until the contract step.
+</Quiz>
+
+<Quiz
+  question="In expand/contract, why does v2 write both the old and the new column?"
+  options={[
+    'So that v1, still running or rolled back to, sees complete data',
+    'Postgres needs both filled before it allows a NOT NULL change',
+    'Writing both is faster than writing only the new one',
+  ]}
+  answer={0}
+>
+During the roll, and after any rollback to v1, v1 reads the old column. If v2 wrote only the new one, v1 would miss everything v2 had written. Writing both keeps each version's view complete, which is what keeps the rollback to v1 safe until V4.
+</Quiz>
+
+<Quiz
+  question="ALTER TABLE ADD COLUMN note text takes milliseconds alone. Why did every app query stop for seven seconds?"
+  options={[
+    'Adding a column rewrites the whole table under a lock',
+    'The app had cached the table layout and had to restart',
+    'Waiting for its lock, the ALTER made every later query queue',
+  ]}
+  answer={2}
+>
+The ALTER needs `ACCESS EXCLUSIVE`, so it waited for the report's `ACCESS SHARE` to go away. Lock requests are granted in order, so every later `INSERT` and `SELECT` queued behind the waiting ALTER, even though they didn't conflict with the report. `lock_timeout` makes the ALTER give up and retry instead.
+</Quiz>
+
+<Quiz
+  question="When is it safe to apply the contract migration that drops the old column?"
+  options={[
+    'As soon as the backfill has filled every row of the new column',
+    'When no version that might run again reads or writes the old column',
+    'Right after the expand migration, in the same deploy',
+  ]}
+  answer={1}
+>
+The drop breaks any version that names the column, including one you might roll back to. So it waits until the version that only uses the new column is everywhere and you've decided you won't roll back past it. A full backfill is necessary, but not enough.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s32-teachback" prompt="Explain to a teammate, in 5–6 sentences, how to change a database schema without downtime and without losing the ability to roll back, using: migration file, schema history, two versions at once, expand, backfill, contract, rollback window, lock_timeout." revealLabel="Compare with a model answer">
+*Model answer:* Schema changes are numbered migration files in the repo, applied once each by a runner that records them in a schema history table and refuses edited files. During a deploy, two app versions use one database, and after a rollback the old version meets the new schema, so every migration must suit the version before it. That rules out one-step renames, drops and new required columns; instead we expand (add the new structure next to the old), deploy a version that writes both and reads the new with a fallback, backfill old rows in small batches, and only then contract (require the new, deploy a version that uses only it, drop the old). Each step keeps the previous version working, so the rollback window moves forward with us, and the contract waits until we're sure we won't go back. Even an instant change can stop a table if it waits for a lock behind a long transaction, because every later query queues behind it. So migrations run with a short `lock_timeout` and retry, and big indexes are built `CONCURRENTLY`.
+</Think>
+
+**Next:** S33, automatic rollback: a deploy that watches the new version's health and error rate, and rolls itself back without a human.
