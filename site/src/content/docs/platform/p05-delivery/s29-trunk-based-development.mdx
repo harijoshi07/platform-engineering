@@ -1,0 +1,497 @@
+---
+title: 'S29 · Trunk-based development'
+description: "What git does in a merge and when it can't, a measured simulation of why long-lived branches cost more for the same work, how trunk-based teams keep main releasable, and feature flags in Go that let unfinished work merge every day."
+sidebar:
+  label: 'S29 · Trunk-based development'
+  order: 29
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**what a merge is** → **long branches, measured** → **trunk-based development** → **feature flags**. Win: you can show, with numbers from a simulation you ran, why merging daily costs a tenth of merging monthly, and you have a feature flag in Go you can turn on for 10% of users without a deploy.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s29-recall-ci" prompt="S21: what did netpeek's workflow do on every push, what did the release job need before it ran, and what should happen when the test job fails?" revealLabel="Check">
+The `test` job ran `gofmt`, `go vet` and `go test -race` on every push. The `release` job ran only for `v*` tags and only after `test` passed (`needs: test`), with `contents: write` to create the release. A failed test job means the commit isn't fit to release; today adds that it's also the team's top priority to fix or revert. ([S21](../../p03-go/s21-testing-and-shipping/))
+</Think>
+
+<Think id="pf-s29-recall-rebuild" prompt="S27: why should Dristi's image be rebuilt on a schedule and not only when its code changes?" revealLabel="Check">
+Fixes for the base image and its packages arrive whether or not Dristi's code changes. If only code changes trigger a build, a quiet month is a month of known, fixed vulnerabilities in production. Today's theme is the same idea for code: changes that wait get more expensive. ([S27](../../p04-containers/s27-image-hygiene/))
+</Think>
+
+## The problem
+
+Phase 5 is about getting a change from your editor to production often, safely, and in a way you can undo. It starts before any pipeline: with how code gets *into* `main`. Two people change the same program. Each works on a branch. At some point the two lines of work have to be put together, and the longer they've been apart, the more there is to put together. This session measures that, then shows how teams avoid it.
+
+Everything runs in the lab VM in `~/s29`.
+
+## Brick 1 · What a merge is
+
+A small repo: one config file, and two branches made from the same commit that both change the same line.
+
+```
+$ git log --oneline --graph --all
+* e63797a alice: longer timeout
+| * f347b2a bob: shorter timeout
+|/  
+* cd06e5a first config
+$ git merge-base alice bob | cut -c1-7; git log --oneline -1 main
+cd06e5a
+cd06e5a first config
+```
+
+`git merge` is a **three-way merge**. It compares each branch with their **merge base**, the last commit both have in common (`cd06e5a`), and for each part of each file:
+
+- changed on one side only: take that side's version;
+- changed on neither: keep it;
+- changed on both, differently: a **conflict**. Git can't know which one you mean.
+
+```
+$ git merge -q alice && cat app.yaml
+listen: 8080
+timeout: 30s
+workers: 4
+$ git merge bob
+Auto-merging app.yaml
+CONFLICT (content): Merge conflict in app.yaml
+Automatic merge failed; fix conflicts and then commit the result.
+[exit 1]
+$ cat app.yaml
+listen: 8080
+<<<<<<< HEAD
+timeout: 30s
+=======
+timeout: 5s
+>>>>>>> bob
+workers: 4
+```
+
+Merging `alice` was clean: `main` hadn't changed since the base. Merging `bob` conflicts, because `main` now has Alice's line. Set `merge.conflictStyle` to `zdiff3` and git also shows the base, which is what you need to understand *why* the two sides differ:
+
+```
+$ git merge --abort && git config merge.conflictStyle zdiff3 && git merge bob >/dev/null; cat app.yaml
+listen: 8080
+<<<<<<< HEAD
+timeout: 30s
+||||||| cd06e5a
+timeout: 10s
+=======
+timeout: 5s
+>>>>>>> bob
+workers: 4
+$ git diff --name-only --diff-filter=U
+app.yaml
+```
+
+The base had 10s; one person wanted more, one wanted less. No tool can decide that; two people have to talk. Resolve by editing the file to what you want, then commit:
+
+```
+$ git commit -qam 'merge bob: keep the 5s timeout' && git log --oneline --graph
+*   dd1d98e merge bob: keep the 5s timeout
+|\  
+| * f347b2a bob: shorter timeout
+* | e63797a alice: longer timeout
+|/  
+* cd06e5a first config
+```
+
+The merge commit has two parents. Git only conflicts on *text*. If Alice renames a function on her branch and Bob adds a new call to the old name on his, both merges are clean and the result doesn't compile. Those **semantic conflicts** grow with branch length too, and only tests catch them.
+
+## Brick 2 · Long branches, measured
+
+Do the same amount of work with different merge habits and count the conflicts. `mergesim.sh`:
+
+```bash
+#!/bin/bash
+# mergesim.sh DAYS_BETWEEN_MERGES: 4 developers, 30 days, 3 random line edits each per day,
+# in a 300-line file. Each developer merges their branch into main every N days.
+# Prints how many merges conflicted, how many conflict hunks there were, and how
+# many lines those hunks held (what a person has to read to resolve them).
+set -euo pipefail
+every=${1:?usage: mergesim.sh DAYS_BETWEEN_MERGES}
+devs=4 days=30 edits=3 lines=300
+dir=$(mktemp -d) && cd "$dir"
+git init -q -b main && git config user.name sim && git config user.email sim@example.invalid
+seq -f 'line %g' $lines > app.txt
+git add app.txt && git commit -qm start
+for d in $(seq $devs); do git branch "dev$d"; done
+RANDOM=42 # same edits for every run, whatever N is
+merges=0 conflicted=0 hunks=0 clines=0
+for day in $(seq $days); do
+  for d in $(seq $devs); do
+    git switch -q "dev$d"
+    for e in $(seq $edits); do
+      n=$(( RANDOM % lines + 1 ))
+      sed -i "${n}s/.*/dev$d day$day edit$e/" app.txt
+    done
+    git commit -qam "dev$d day$day"
+  done
+  if (( day % every == 0 )); then
+    for d in $(seq $devs); do
+      git switch -q main
+      merges=$((merges + 1))
+      if ! git merge -q --no-edit "dev$d" >/dev/null 2>&1; then
+        conflicted=$((conflicted + 1))
+        hunks=$((hunks + $(grep -c '^<<<<<<<' app.txt)))
+        clines=$((clines + $(awk '/^<<<<<<</{c=1; next} /^>>>>>>>/{c=0; next} /^=======/{next} c' app.txt | wc -l)))
+        git merge --abort
+        git merge -q --no-edit -X theirs "dev$d" >/dev/null # resolve: the branch wins
+      fi
+    done
+    for d in $(seq $devs); do git branch -qf "dev$d" main; done # everyone starts again from main
+  fi
+done
+printf 'every %2d day(s): %3d merges, %2d conflicted, %2d hunks, %3d lines to resolve\n' "$every" "$merges" "$conflicted" "$hunks" "$clines"
+cd / && rm -rf "$dir"
+```
+
+Four developers, 30 days, three edits each per day in a 300-line file. `RANDOM=42` makes the edits identical in every run, so the *only* difference is how often each developer merges. On a conflict it counts the hunks and the lines inside them (what a person has to read to resolve them), then resolves with `-X theirs` so the simulation can continue. `shellcheck` is clean. The results:
+
+```
+every  1 day(s): 120 merges, 18 conflicted, 19 hunks,  76 lines to resolve
+every  2 day(s):  60 merges, 19 conflicted, 27 hunks, 104 lines to resolve
+every  5 day(s):  24 merges, 18 conflicted, 61 hunks, 250 lines to resolve
+every 10 day(s):  12 merges,  9 conflicted, 86 hunks, 462 lines to resolve
+every 15 day(s):   8 merges,  6 conflicted, 88 hunks, 610 lines to resolve
+every 30 day(s):   4 merges,  3 conflicted, 68 hunks, 758 lines to resolve
+```
+
+Same 360 edits every time. Merging daily: 18 of 120 merges conflict, with **76 lines** to resolve in all, about 4 per conflict. Merging monthly: only 3 merges, all 3 conflict, with **758 lines** to resolve: ten times the total, and about 250 lines per conflict, from code you wrote a month ago against code you've never seen. Fewer merges, each one much worse.
+
+Why: a branch's edits can collide with everything merged to `main` since the branch started. Both sets grow with time, so the overlap grows faster than either. And the simulation leaves out what makes it worse in real life: edits cluster in the same hot files; `-X theirs` silently threw away someone's changes, which a human resolving 250 lines will do too; semantic conflicts (brick 1) that no merge reports; and a month before anyone else sees or tests your code.
+
+<Think id="pf-s29-think-hunks" prompt="In the simulation, merging every 30 days gave fewer conflict hunks (68) than every 15 days (88), but more lines to resolve (758 vs 610). How can both be true?" revealLabel="Check">
+With 90 edits per branch in a 300-line file, conflicting lines sit next to each other more and more often, and git reports neighbouring changes as one hunk. So hunks merge into fewer, bigger ones. The count of hunks stops meaning much; the lines inside them are the real cost. A measurement is only as good as what it actually counts.
+</Think>
+
+## Brick 3 · Trunk-based development
+
+The fix is the obvious one: merge so often that there's never much to merge. DORA, the research programme behind the "four key metrics" of software delivery, describes it:
+
+> The second pattern is known as trunk-based development, where each developer divides their own work into small batches and merges that work into trunk at least once (and potentially several times) a day.
+
+"Trunk" is `main`. Their data links three habits with better delivery speed, stability and availability: "Have three or fewer active branches in the application’s code repository. Merge branches to trunk at least once a day. Don’t have code freezes and don’t have integration phases."
+
+What it takes in practice:
+
+- **Small batches.** A change is a few hours of work, not a feature. A feature is many small changes, each safe on its own: first the new database column, then the code that writes it, then the code that reads it, then the UI.
+- **Short-lived branches, or none.** A branch and a pull request are fine if they last hours. The review must be fast too. DORA's pitfalls list "An overly heavy code-review process": when review takes days, "developers avoid working in small batches and instead batch up many changes."
+- **`main` is always releasable.** Tests run on every push (S21's `test` job) and before merging (a required status check). DORA: "if the CI process fails, developers must stop what they’re doing either to fix the problem immediately or to revert the change if it can’t be fixed in a few minutes."
+- **Revert first, fix second.** A bad commit is undone with a new commit, not by rewriting history others already have:
+
+```
+$ sed -i 's/workers: 4/workers: 0/' app.yaml && git commit -qam 'tune workers' && git log --oneline -1
+523a270 tune workers
+$ git revert --no-edit HEAD >/dev/null && git log --oneline -3 && grep workers app.yaml
+e1137f7 Revert "tune workers"
+523a270 tune workers
+dd1d98e merge bob: keep the 5s timeout
+workers: 4
+```
+
+- **Release from `main`.** A tag on a commit of `main` (S21's `v*` tags), not a long-lived release branch. If an old release needs a fix, cherry-pick the fix from `main`.
+
+The hard part isn't git. It's that half-finished features now live in `main`, and `main` gets deployed.
+
+<Think id="pf-s29-think-big" prompt="A Dristi feature (say, a new fee calculation) needs three weeks of work. How can it merge to main every day without users seeing a half-built feature?" revealLabel="Check">
+Build it behind a **feature flag**, off in production: the code ships every day, the behaviour doesn't change until the flag is turned on (brick 4). Where it replaces existing code, **branch by abstraction**: first put an interface in front of the old fee code (a safe, small change), then build the new implementation behind it, then switch over with the flag, then delete the old one. Database changes go in the expand/contract steps of S32. None of it needs a branch that lives three weeks.
+</Think>
+
+## Brick 4 · Feature flags
+
+A flag is an `if` whose condition lives outside the code, so it can change without a deploy. The smallest useful version: flags in a JSON file that the program rereads when it changes, and **percentage rollouts** that are sticky per user. `flags.go`:
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
+	"os"
+	"sync"
+	"time"
+)
+
+// Flag is one feature flag: off, on for everyone, or on for a percentage of users.
+type Flag struct {
+	Enabled bool `json:"enabled"`
+	Percent int  `json:"percent"` // 0–100, used when Enabled
+}
+
+// Store holds the flags from a JSON file and rereads the file when it changes,
+// so flipping a flag needs no deploy and no restart.
+type Store struct {
+	path  string
+	mu    sync.Mutex
+	mod   time.Time
+	flags map[string]Flag
+}
+
+func NewStore(path string) (*Store, error) {
+	s := &Store{path: path}
+	return s, s.reload()
+}
+
+func (s *Store) reload() error {
+	info, err := os.Stat(s.path)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if info.ModTime().Equal(s.mod) {
+		return nil
+	}
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		return err
+	}
+	flags := map[string]Flag{}
+	if err := json.Unmarshal(data, &flags); err != nil {
+		return fmt.Errorf("%s: %w", s.path, err) // keep the old flags
+	}
+	s.flags, s.mod = flags, info.ModTime()
+	return nil
+}
+
+// On says whether the flag is on for this user. Unknown flags are off.
+func (s *Store) On(name, user string) bool {
+	if err := s.reload(); err != nil {
+		fmt.Fprintln(os.Stderr, "flags:", err)
+	}
+	s.mu.Lock()
+	f, ok := s.flags[name]
+	s.mu.Unlock()
+	if !ok || !f.Enabled {
+		return false
+	}
+	return bucket(name, user) < f.Percent
+}
+
+// bucket puts a user in one of 100 buckets, the same one every time for the same
+// flag, so a user doesn't flip between versions on every request.
+func bucket(name, user string) int {
+	h := fnv.New32a()
+	h.Write([]byte(name + ":" + user))
+	return int(h.Sum32() % 100)
+}
+```
+
+`bucket` hashes the flag name and the user ID with FNV-1a, a fast, non-cryptographic hash, into a number from 0 to 99. A flag at 10% is on for users in buckets 0–9. The same user always lands in the same bucket, so they don't see the old and the new version on alternate requests. Including the flag's name means each flag picks a *different* 10%, so the same unlucky users aren't the guinea pigs for every feature. And raising a rollout from 10% to 20% only adds users:
+
+```
+$ ./flags count
+10%: 1021 of 10000 users
+20%: 1996 of 10000 users
+on at 10% and still on at 20%: 1021
+```
+
+(`main.go`, with `count` and a small server, is in the hands-on.) The server greets differently behind `new-greeting`. Off, then on for 50%, without a restart:
+
+```
+$ cat flags.json
+{"new-greeting": {"enabled": false, "percent": 0}}
+$ for u in alice bob; do curl -s "localhost:8090/greet?user=$u"; done
+Hello, alice.
+Hello, bob.
+$ echo '{"new-greeting": {"enabled": true, "percent": 50}}' > flags.json.tmp && mv flags.json.tmp flags.json
+$ for u in alice bob chitra dipesh ema farhan gita indra; do curl -s "localhost:8090/greet?user=$u"; done
+Namaste, alice! (new)
+Hello, bob.
+Namaste, chitra! (new)
+Namaste, dipesh! (new)
+Namaste, ema! (new)
+Hello, farhan.
+Hello, gita.
+Namaste, indra! (new)
+```
+
+Five of eight at 50%: buckets, not a coin toss per request; with eight users you get roughly half. Something goes wrong with the new greeting? The **kill switch**:
+
+```
+$ echo '{"new-greeting": {"enabled": false, "percent": 50}}' > flags.json.tmp && mv flags.json.tmp flags.json
+$ curl -s 'localhost:8090/greet?user=alice'; curl -s 'localhost:8090/greet?user=bob'
+Hello, alice.
+Hello, bob.
+```
+
+Seconds, not a deploy. Two details that matter. The file is written to a temporary name and renamed with `mv`, which replaces it in one step, so the server never reads a half-written file. And a broken file doesn't take everything down:
+
+```
+$ echo '{"new-greeting": {"enabled": tru' > flags.json.tmp && mv flags.json.tmp flags.json
+$ curl -s 'localhost:8090/greet?user=alice'
+Hello, alice.
+$ cat /tmp/flags.err
+listening on 127.0.0.1:8090
+flags: flags.json: invalid character '\n' in literal true (expecting 'e')
+```
+
+`reload` keeps the last good flags and logs the error. (The last good state had the flag off.)
+
+Flags have costs. Every flag doubles the paths through the code, and both need tests. Old flags pile up, so each one gets an owner and a removal date, and removing it is part of finishing the feature. Flags are configuration, so changes to them deserve review like code. And a flag is not access control: hiding a feature isn't securing it.
+
+## 📖 Primary source
+
+[DORA: *Capabilities: Trunk-based development*](https://dora.dev/capabilities/trunk-based-development/), the whole page, about 15 minutes. Read "Common pitfalls" against your own experience of code review, and the "Ways to measure" table: you'll measure Dristi's numbers in the hands-on.
+
+## Hands-on
+
+<details>
+<summary><code>main.go</code> for the flags demo</summary>
+
+```go
+// flags: a feature-flag demo. "flags count" shows how users spread over buckets;
+// "flags serve" runs a server whose greeting is behind a flag in flags.json.
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+	"strconv"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: flags count | flags serve FLAGFILE")
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "count":
+		count()
+	case "serve":
+		if len(os.Args) != 3 {
+			fmt.Fprintln(os.Stderr, "usage: flags serve FLAGFILE")
+			os.Exit(2)
+		}
+		serve(os.Args[2])
+	default:
+		fmt.Fprintln(os.Stderr, "usage: flags count | flags serve FLAGFILE")
+		os.Exit(2)
+	}
+}
+
+// count: of 10,000 users, how many land under 10% and 20%, and does everyone
+// who had the feature at 10% keep it at 20%?
+func count() {
+	at10, at20, kept := 0, 0, 0
+	for i := range 10000 {
+		b := bucket("new-greeting", "user"+strconv.Itoa(i))
+		if b < 10 {
+			at10++
+		}
+		if b < 20 {
+			at20++
+			if b < 10 {
+				kept++
+			}
+		}
+	}
+	fmt.Printf("10%%: %d of 10000 users\n20%%: %d of 10000 users\non at 10%% and still on at 20%%: %d\n", at10, at20, kept)
+}
+
+func serve(path string) {
+	flags, err := NewStore(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "flags:", err)
+		os.Exit(1)
+	}
+	http.HandleFunc("/greet", func(w http.ResponseWriter, r *http.Request) {
+		user := r.URL.Query().Get("user")
+		if flags.On("new-greeting", user) {
+			fmt.Fprintf(w, "Namaste, %s! (new)\n", user)
+			return
+		}
+		fmt.Fprintf(w, "Hello, %s.\n", user)
+	})
+	fmt.Fprintln(os.Stderr, "listening on 127.0.0.1:8090")
+	if err := http.ListenAndServe("127.0.0.1:8090", nil); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+```
+
+</details>
+
+<Steps>
+
+1. Brick 1 in `~/s29/demo`: two branches, the conflict, `zdiff3`, resolve, `git log --graph`. Then make a **semantic** conflict: on one branch rename a key the other branch starts using, merge both cleanly, and see that nothing complained.
+
+2. Run `mergesim.sh` for 1, 2, 5, 10, 15 and 30 days. Then change one thing at a time and predict before running: 8 developers instead of 4; a 3000-line file instead of 300; 1 edit per day instead of 3. Which change moves the numbers most, and why?
+
+3. Change the simulation so that half of all edits go to the first 30 lines (a "hot spot", like a routes file everyone touches). How do daily and monthly merging compare now?
+
+4. Build `flags` (`go mod init flags`, both files), run `count`, then serve it and repeat the 50% rollout and the kill switch. Then write `flags_test.go`: a table test that `bucket` is stable for the same input, and a test that every user on at 10% is on at 20%.
+
+5. Write `flags.json` *without* the temporary file (`echo … > flags.json`) in a fast loop while another loop `curl`s. Do you ever see the parse error? Why does `mv` prevent it? (Rename replaces the directory entry in one step; S03's inodes.)
+
+6. **Dristi's numbers.** In your Dristi clone: `git for-each-ref --sort=-committerdate --format='%(committerdate:relative) %(refname:short)' refs/remotes | head` lists branches by last commit. Then pull-request lifetimes from GitHub, read-only: `gh pr list --state merged --limit 30 --json createdAt,mergedAt --jq '.[] | ((.mergedAt|fromdate) - (.createdAt|fromdate))/3600 | floor'` prints hours open per PR. How do they compare with DORA's "at least once a day" and "three or fewer active branches"? Share the numbers, not branch names.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="main and a branch both changed line 12 of a file since their merge base, in different ways. What does git merge do?"
+  options={[
+    'Keeps the branch version, since it is newer',
+    'Stops with a conflict for you to resolve',
+    'Keeps the main version, since main wins',
+  ]}
+  answer={1}
+>
+Changed on both sides relative to the base means a conflict: git marks the region and stops. It never picks a side by time or branch name (unless you tell it to, with `-X ours` or `-X theirs`, which throws one side's work away).
+</Quiz>
+
+<Quiz
+  question="In the simulation, the same 360 edits gave 76 lines to resolve with daily merges and 758 with monthly. What drives the difference?"
+  options={[
+    'Monthly merges create more commits to replay',
+    'Git uses a slower algorithm for big merges',
+    'Edits on both sides pile up and overlap more',
+  ]}
+  answer={2}
+>
+A branch's changes can collide with everything merged into `main` since it branched. Both piles grow with time, so their overlap grows faster than either. Merging daily keeps both piles small.
+</Quiz>
+
+<Quiz
+  question="A feature flag is at 10% and you raise it to 20%. With bucket = hash(flag + user) % 100, who sees the feature now?"
+  options={[
+    'The same 10% as before, plus another 10%',
+    'A new random 20%, chosen on each request',
+    'A different 20%, since the hash changed',
+  ]}
+  answer={0}
+>
+A user's bucket depends only on the flag name and the user ID, so it never changes. Buckets 0–9 were on; now 0–19 are. Nobody who had the feature loses it, and nobody flips between versions on each request.
+</Quiz>
+
+<Quiz
+  question="CI on main goes red after a merge and the fix isn't obvious. What does trunk-based practice say to do?"
+  options={[
+    'Freeze main until the author is back online',
+    'Revert the change now and fix it on the side',
+    'Keep merging; the next release will fix it',
+  ]}
+  answer={1}
+>
+`main` must stay releasable. If it can't be fixed in a few minutes, `git revert` the change (a new commit, no history rewriting), get green, then fix it calmly and merge again.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s29-teachback" prompt="A teammate says: 'Our feature branches last two weeks, but merging is fine, we just set aside Friday for it.' In 4–5 sentences, explain what that's costing, using: merge base, conflict, semantic conflict, small batches, feature flag, revert." revealLabel="Compare with a model answer">
+*Model answer:* Each branch is compared with its merge base two weeks back, and every change merged to `main` since then is something it can conflict with, so the merging work grows faster than the work itself: in the simulation, the same edits cost ten times more to merge monthly than daily. Text conflicts are the part you can see; semantic conflicts, like a renamed function the other branch still calls, merge cleanly and break later, and two weeks of changes make them hard to find. Friday is also two weeks of nobody testing the combined code, which is exactly when bugs are cheapest to fix. Working in small batches that merge daily keeps every merge tiny, and feature flags let unfinished work sit in `main` switched off, so nothing has to wait on a branch. When something does break, reverting one small commit is a minute's work; untangling a two-week merge isn't.
+</Think>
+
+**Next:** S30, CI design: what a pipeline should run and in what order, caching so it stays fast, artifacts built once and promoted, matrix builds, and a speed budget for the whole thing.
