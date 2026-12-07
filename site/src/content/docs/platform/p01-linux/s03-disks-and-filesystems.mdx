@@ -1,0 +1,325 @@
+---
+title: 'S03 · Disks and filesystems'
+description: Block devices and partitions, what a filesystem and a mount are, inodes and links, why df and du disagree, and what really happens when a disk fills up, practised on a throwaway disk made from a file.
+sidebar:
+  label: 'S03 · Disks and filesystems'
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**disks and partitions** → **filesystems and mounts** → **inodes and links** → **when the disk fills up**. Win: you make a disk out of a file, put a filesystem on it, mount it so it survives a reboot, fill it two different ways, and find space that `du` can't see.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s03-recall-volume" prompt="Dristi lesson 9: where on the server did Postgres's data actually live, and what would terminating the EC2 instance do to it?" revealLabel="Check">
+In a Docker volume, which is just a directory on the server's disk: `/var/lib/docker/volumes/server_postgres/_data`. That disk is the instance's root EBS volume, marked **Delete on termination: Yes**, so terminating the instance deletes the data; stopping it doesn't. ([Dristi lesson 9](../../../lessons/0009-state/))
+</Think>
+
+<Think id="pf-s03-recall-fd" prompt="From S02: a process holds a file open. What number does it use to refer to it, and where can you see the list?" revealLabel="Check">
+A file descriptor, a small number indexing the process's table of open files. `ls -l /proc/<pid>/fd` lists them as links to what's open. You'll use that today to find a disk-eating file that has no name. ([S02](../s02-processes-from-the-inside/))
+</Think>
+
+## The problem
+
+"Disk full" is one of the most common ways a server dies, and one of the most confusing. Postgres stops writing, Docker can't pull an image, logs stop. Then `df` says the disk is 100% full while `du` can't find the files. Or `df -h` shows plenty of space, yet nothing can create a file. Each of these has a plain cause once you know how Linux stores files. You'll cause them all on purpose, on a disk you can throw away.
+
+## Brick 1 · Disks and partitions
+
+To Linux, a disk is a **block device**: something you can read and write in fixed-size blocks, by position. It doesn't know about files. `lsblk` lists them:
+
+```console
+$ lsblk
+NAME   MAJ:MIN RM   SIZE RO TYPE MOUNTPOINTS
+zram0  251:0    0   1.9G  0 disk [SWAP]
+vda    253:0    0    20G  0 disk
+├─vda1 253:1    0   100M  0 part /boot/efi
+└─vda2 253:2    0  19.9G  0 part /var
+                                 /home
+                                 /boot
+                                 /
+vdb    253:16   0 277.2M  1 disk /mnt/lima-cidata
+```
+
+- `vda` is the practice machine's 20 GB disk (`v` for virtual). It's cut into two **partitions**, fixed slices with their own names: `vda1` (100 MB, the boot loader's files, S01's first relay runner) and `vda2` (the rest).
+- `vdb` is read-only (`RO 1`): a small disk Lima attaches to hand the machine its first-boot settings.
+- `zram0` is swap kept in compressed memory: "disk" only in name.
+
+On the Dristi server the same command shows `nvme0n1`: "Amazon EBS volumes are exposed as NVMe block devices on Amazon EC2 instances built on the AWS Nitro System" ([AWS](https://docs.aws.amazon.com/ebs/latest/userguide/nvme-ebs-volumes.html)), and the `t4g` family is one of them. Different names, same idea. Device files live in `/dev`: `/dev/vda2` *is* the partition, readable byte by byte by root.
+
+## Brick 2 · Filesystems and mounts
+
+A raw partition is just numbered blocks. A **filesystem** is the structure written onto it that turns blocks into named files and directories: which blocks belong to which file, who owns it, when it changed. `mkfs` ("make filesystem") writes that structure. Common ones: **ext4** (the old reliable default), **XFS** (Amazon Linux 2023's root, [AWS](https://docs.aws.amazon.com/linux/al2023/ug/continuing-al2-filesystem.html)), **btrfs** (Fedora's root).
+
+Linux has **one tree** of directories, starting at `/`. **Mounting** attaches a filesystem to a directory in that tree (the **mount point**), so that `/home` can live on one filesystem and `/` on another, and you'd never see the join. `findmnt` shows the joins:
+
+```console
+$ findmnt -t btrfs,ext4,xfs,vfat
+TARGET        SOURCE           FSTYPE OPTIONS
+/             /dev/vda2[/root] btrfs  rw,relatime,seclabel,compress=zstd:1,…,subvol=/root
+├─/boot       /dev/vda2[/boot] btrfs  rw,relatime,seclabel,compress=zstd:1,…,subvol=/boot
+│ └─/boot/efi /dev/vda1        vfat   rw,relatime,fmask=0077,dmask=0077,…
+├─/home       /dev/vda2[/home] btrfs  rw,relatime,seclabel,compress=zstd:1,…,subvol=/home
+└─/var        /dev/vda2[/var]  btrfs  rw,relatime,seclabel,compress=zstd:1,…,subvol=/var
+```
+
+One partition, four mount points: btrfs can split one filesystem into **subvolumes** (`[/root]`, `[/home]`…) and mount each separately. On most servers it's simpler: one filesystem per partition.
+
+**A disk from a file.** You don't need a spare disk to practise. A **loop device** makes a file behave like a block device: "losetup is used to associate loop devices with regular files" ([losetup(8)](https://man7.org/linux/man-pages/man8/losetup.8.html)). The whole cycle, in my practice machine:
+
+```console
+$ truncate -s 64M disk.img
+$ sudo losetup --find --show disk.img
+/dev/loop0
+$ sudo mkfs.ext4 -q -N 128 /dev/loop0
+$ sudo mkdir -p /mnt/small
+$ sudo mount /dev/loop0 /mnt/small
+$ sudo chown $USER: /mnt/small
+$ df -h /mnt/small
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/loop0       59M   46K   55M   1% /mnt/small
+```
+
+`-N 128` asks for only 128 inodes, on purpose: brick 3 explains, brick 4 runs out of them.
+
+**Making it permanent.** `mount` lasts until the next reboot. To mount at every boot, add a line to `/etc/fstab`, which "contains descriptive information about the filesystems the system can mount" ([fstab(5)](https://man7.org/linux/man-pages/man5/fstab.5.html)). Here's this machine's line for `/home`:
+
+```
+UUID=d751d330-1a8f-4e36-a511-d727edf3dbca /home btrfs compress=zstd:1,subvol=home 0 0
+```
+
+Six fields: what (by UUID, which never changes, unlike `vda2`), where, filesystem type, options, a legacy backup flag, and the order in which to check it at boot (`0` = never).
+
+systemd reads this file: "Mounts listed in /etc/fstab will be converted into native units dynamically at boot" ([systemd.mount](https://www.freedesktop.org/software/systemd/man/latest/systemd.mount.html)). They're S01's `.mount` units:
+
+```console
+$ systemctl cat home.mount
+# /run/systemd/generator/home.mount
+# Automatically generated by systemd-fstab-generator
+
+[Unit]
+Documentation=man:fstab(5) man:systemd-fstab-generator(8)
+SourcePath=/etc/fstab
+Before=local-fs.target
+…
+[Mount]
+What=/dev/disk/by-uuid/d751d330-1a8f-4e36-a511-d727edf3dbca
+Where=/home
+```
+
+That `Before=local-fs.target` matters. `local-fs.target` has `OnFailure=emergency.target`: if a required mount fails, the boot stops in an emergency shell, and on a cloud server you can't reach that shell over SSH. So for any disk that isn't essential, add the option **`nofail`**: "With nofail, this mount will be only wanted, not required, by local-fs.target … This means that the boot will continue without waiting for the mount unit and regardless whether the mount point can be mounted successfully" (same page). And always test a new fstab line with `sudo mount -a` *before* rebooting.
+
+## Brick 3 · Inodes: a file is not its name
+
+Every file has a hidden record: "Each file has an inode containing metadata about the file" ([inode(7)](https://man7.org/linux/man-pages/man7/inode.7.html)). The inode holds the owner, permissions, size, timestamps and where the data blocks are. It does **not** hold the name. "Each file in a filesystem has a unique inode number" (same page); a **directory** is just a list of names, each pointing at an inode number.
+
+```console
+$ cd /mnt/small
+$ echo hello > a.txt
+$ ln a.txt b.txt
+$ ln -s a.txt c.txt
+$ ls -li
+total 14
+13 -rw-r--r--. 2 lima lima     6 Dec  7 16:21 a.txt
+13 -rw-r--r--. 2 lima lima     6 Dec  7 16:21 b.txt
+14 lrwxrwxrwx. 1 lima lima     5 Dec  7 16:21 c.txt -> a.txt
+11 drwx------  2 root root 12288 Dec  7 16:20 lost+found
+```
+
+The first column is the inode number:
+
+- `a.txt` and `b.txt` share inode **13**. `ln` made a **hard link**: a second name for the same file ("link() creates a new link (also known as a hard link) to an existing file", [link(2)](https://man7.org/linux/man-pages/man2/link.2.html)). The `2` after the permissions is the link count: two names.
+- `c.txt` has its own inode, 14. `ln -s` made a **symbolic link**: a tiny file "whose contents are a string that is the pathname of another file" ([symlink(7)](https://man7.org/linux/man-pages/man7/symlink.7.html)). Its size is 5: the five letters `a.txt`.
+
+Now remove the first name:
+
+```console
+$ rm a.txt
+$ cat b.txt
+hello
+$ cat c.txt
+cat: c.txt: No such file or directory
+```
+
+The data survived under its other name; the symlink broke because the *name* it pointed to is gone. That's what `rm` really does: it removes a name (the system call is called `unlink`). The file itself is deleted only when its last name is gone, and, as you'll see next, when no process still has it open.
+
+## Brick 4 · When the disk fills up
+
+A filesystem can run out of two things: **blocks** (space) and **inodes** (files). `df -h` shows the first, `df -i` the second.
+
+**Out of inodes.** My filesystem has only 128. Creating empty files:
+
+```console
+$ for i in $(seq 1 200); do touch f$i || break; done
+touch: cannot touch 'f115': No space left on device
+$ df -h .
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/loop0       59M   49K   55M   1% /mnt/small
+$ df -i .
+Filesystem     Inodes IUsed IFree IUse% Mounted on
+/dev/loop0        128   128     0  100% /mnt/small
+```
+
+"No space left on device", with 55M free. `df -h` says 1%; `df -i` says 100%. Millions of tiny files (session files, a mail queue, a cache) do this to real servers. Always check both.
+
+**Out of blocks.** Writing one big file until it stops:
+
+```console
+$ dd if=/dev/zero of=big bs=1M count=100 status=none
+dd: error writing 'big': No space left on device
+$ df -h .
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/loop0       59M   55M  169K 100% /mnt/small
+```
+
+Look at the numbers: 64M disk, `Size` 59M, but only 55M usable. Some space goes on the filesystem's own records, and ext4 keeps the rest for root: `mkfs.ext4 -m` sets "the percentage of the file system blocks reserved for the super-user", and "The default percentage is 5%" ([mke2fs(8)](https://man7.org/linux/man-pages/man8/mke2fs.8.html)). When a disk is "full", root can still write a little, enough to log in and fix it.
+
+**Space with no name.** The classic mystery: you delete a huge log file and `df` doesn't move. I filled 40M, held it open with `tail -f`, then deleted it:
+
+```console
+$ dd if=/dev/zero of=big bs=1M count=40 status=none
+$ tail -f big > /dev/null &
+$ rm big
+$ du -sh .
+16K	.
+$ df -h .
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/loop0       59M   41M   15M  74% /mnt/small
+$ find /proc/[0-9]*/fd -lname '*(deleted)' 2>/dev/null
+/proc/2971/fd/3
+$ kill 2971
+$ df -h .
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/loop0       59M   49K   55M   1% /mnt/small
+```
+
+`du` adds up the files it can find by name: 16K. `df` asks the filesystem how many blocks are in use: 41M. The gap is a file with no name, kept alive because "If the name was the last link to a file but any processes still have the file open, the file will remain in existence until the last file descriptor referring to it is closed" ([unlink(2)](https://man7.org/linux/man-pages/man2/unlink.2.html)). S02's fd table finds it: the `(deleted)` link in `/proc/2971/fd`. Stop or restart the process, and the space comes back. On a real server it's usually a program still writing to a log someone deleted.
+
+**The opposite gap.** `truncate -s 64M disk.img` made a file `ls -lh` calls 64M, yet `du -h disk.img` said `0`. It's a **sparse** file: its size was set, but no blocks were written, so none were used. `du` counts blocks used; `du --apparent-size` counts what `ls` shows.
+
+**When a real server says "disk full":**
+
+1. `df -h` and `df -i`: which filesystem, and space or inodes?
+2. `sudo du -xh --max-depth=1 / | sort -h`: where the space is, one level at a time (`-x` stays on one filesystem).
+3. If `du`'s total is far below `df`'s used: `sudo find /proc/[0-9]*/fd -lname '*(deleted)'`, then restart the process.
+
+> 📖 **Primary source:** [inode(7)](https://man7.org/linux/man-pages/man7/inode.7.html), the "Description" section (10 min; skim the list of fields), then the first paragraph of [unlink(2)](https://man7.org/linux/man-pages/man2/unlink.2.html).
+
+## Hands-on
+
+Inside the practice machine (`limactl shell lab`). Work in your Linux home: run `cd ~` first. Your Mac's home folder is mounted into the VM read-only, so `df` will also show a `virtiofs` line for it; that's Lima, not part of the VM's disk.
+
+<Steps>
+
+1. **Look at the disks.** `lsblk`, `lsblk -f`, `findmnt -t btrfs,ext4,xfs,vfat`, `df -h`, `cat /etc/fstab`.
+
+   <Think id="pf-s03-layout" prompt="How many disks does your machine have, and how many partitions on the main one? Which filesystem is / on? Why does fstab name it by UUID and not /dev/vda2?" revealLabel="Compare">
+   Mine: three disk-like devices (`vda` 20G, `vdb` Lima's read-only setup disk, `zram0` compressed swap in RAM), two partitions on `vda`, `/` on btrfs (subvolume `root` of `vda2`). Device names like `vda2` are given out in the order disks are found and can change if disks are added or reordered; the UUID is written inside the filesystem itself and never changes.
+   </Think>
+
+2. **Make a disk from a file.** Run brick 2's commands in order: `truncate`, `losetup --find --show`, `mkfs.ext4 -q -N 128`, `mkdir`, `mount`, `chown`. Then `lsblk /dev/loop0`, `ls -lh ~/disk.img` and `du -h ~/disk.img`.
+
+   <Think id="pf-s03-sparse" prompt="ls and du disagree about disk.img. What does each one measure, and why do they differ? Run du -h again now that it has a filesystem on it." revealLabel="Compare">
+   `ls` shows the file's size (64M, set by `truncate`); `du` shows the disk blocks actually used. A fresh `truncate` writes no blocks, so `du` says 0: a sparse file. After `mkfs` wrote its records into it, mine showed `4.5M`: only the parts that were written take space.
+   </Think>
+
+3. **Links.** In `/mnt/small`: brick 3's `echo`, `ln`, `ln -s`, `ls -li`, `stat a.txt`. Then `rm a.txt`, `cat b.txt`, `cat c.txt`, `ls -li`.
+
+   <Think id="pf-s03-links" prompt="After rm a.txt, what was b.txt's link count, and why did c.txt break while b.txt didn't? Could you make a hard link from /mnt/small to a file in your home directory?" revealLabel="Compare">
+   The count dropped from 2 to 1: one name left. `b.txt` points at the inode, which still exists; `c.txt` stores the *name* `a.txt`, which is gone. A hard link across filesystems fails: inode numbers are only unique within one filesystem ("the same inode numbers may be used by different filesystems, which is the reason that hard links may not cross filesystem boundaries", inode(7)). A symlink can point anywhere.
+   </Think>
+
+4. **Run out of inodes.** Brick 4's `touch` loop, then `df -h .` and `df -i .`. Clean up with `rm -f f*`.
+
+5. **Run out of space.** Brick 4's `dd`, `df -h .`, then `sudo tune2fs -l /dev/loop0 | grep -E '^(Block count|Reserved block count)'`. Remove `big`.
+
+   <Think id="pf-s03-reserved" prompt="What fraction of the blocks is reserved? Who can still write when df shows 100%, and why is that useful on a root filesystem?" revealLabel="Compare">
+   Mine: 3276 of 65536, 5%. Root can still write into the reserved part, so on a full root filesystem, root-owned services (like the journal) keep working a little longer, and an admin can log in and clean up. For a data-only disk you can lower it (`tune2fs -m 1`).
+   </Think>
+
+6. **Find space with no name.** Brick 4's sequence: `dd` 40M, `tail -f big > /dev/null &`, `rm big`, `du -sh .`, `df -h .`, the `find /proc` line, `kill`, `df -h .` again.
+
+7. **Mount at boot.** Add a line to fstab, test it, then reboot:
+
+   ```console
+   $ sudo umount /mnt/small
+   $ sudo losetup -d /dev/loop0
+   $ echo "$HOME/disk.img /mnt/small ext4 loop,nofail 0 2" | sudo tee -a /etc/fstab
+   $ sudo systemctl daemon-reload
+   $ sudo mount -a
+   $ findmnt /mnt/small
+   ```
+
+   The `loop` option tells `mount` to set up the loop device itself. Then `sudo reboot`, wait 20 seconds, `limactl shell lab`, `findmnt /mnt/small` and `systemctl status mnt-small.mount`.
+
+   <Think id="pf-s03-fstab" prompt="After the reboot, which unit mounted it and where did that unit come from? What would have happened at boot if you'd made a typo in the path and left out nofail?" revealLabel="Compare">
+   `mnt-small.mount`, with `Loaded: loaded (/etc/fstab; generated)`: systemd's fstab generator turned the line into a mount unit. Without `nofail` the mount is required by `local-fs.target`; a typo makes it fail, the target fails, and `OnFailure=emergency.target` stops the boot in an emergency shell. On a cloud server that means no SSH. `nofail` plus `mount -a` before rebooting avoids both.
+   </Think>
+
+8. **Tidy up.** `sudo umount /mnt/small`, then remove the fstab line: `sudo sed -i '\|disk.img /mnt/small|d' /etc/fstab`, check with `cat /etc/fstab`, then `sudo systemctl daemon-reload` and `rm ~/disk.img`.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="touch fails with No space left on device, but df -h shows 40% used. What do you check next?"
+  options={[
+    'df -i, for the number of free inodes',
+    'free -m, for the amount of free memory',
+    'lsblk, for the size of the partition',
+  ]}
+  answer={0}
+>
+A filesystem can run out of inodes (one per file) while it has plenty of blocks. `df -i` shows it. The cure is deleting the many small files.
+</Quiz>
+
+<Quiz
+  question="You delete a 10 GB log file, but df still shows the disk as full. Why?"
+  options={[
+    'The filesystem frees space at the next reboot',
+    'rm only moves files into a hidden trash folder',
+    'A process still has the file open, so it still exists',
+  ]}
+  answer={2}
+>
+`rm` removes the name. The data lives until the last open file descriptor closes. Find it with `find /proc/[0-9]*/fd -lname '*(deleted)'` and restart that process.
+</Quiz>
+
+<Quiz
+  question="What does a hard link share with the original file?"
+  options={[
+    'Only the name, pointing to the original path',
+    'The same inode: owner, permissions and data',
+    'A copy of the data, made when it is created',
+  ]}
+  answer={1}
+>
+Two names, one inode. Change the data through either name and both see it; the file lives until every name is removed. A symbolic link is the one that stores a path.
+</Quiz>
+
+<Quiz
+  question="Why add nofail to an fstab line for an extra data disk?"
+  options={[
+    'It makes the mount faster at boot',
+    'It lets the boot finish even if the mount fails',
+    'It stops the disk filling up completely',
+  ]}
+  answer={1}
+>
+Without it the mount is required by `local-fs.target`, whose failure sends the boot to an emergency shell. With it, the mount is only wanted: the server boots and you can SSH in to fix it.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s03-teachback" prompt="A teammate pings you: 'prod disk is 100%, I deleted the biggest log and it's still 100%'. In 4–5 sentences, explain what's going on and the three commands you'd run." revealLabel="Compare with a model answer">
+*Model answer:* Deleting a file only removes its name; the data stays until every process that has it open closes it, so `df` (which counts blocks in use) doesn't move while `du` (which adds up named files) does. Some program, probably the one writing that log, still holds it open. First `df -h` and `df -i` to confirm which filesystem and whether it's space or inodes. Then `sudo find /proc/[0-9]*/fd -lname '*(deleted)'` to find the process holding the deleted file, and restart that service (or have it reopen its logs) to free the space. Next time, truncate a live log with `: > file` instead of deleting it, or let logrotate do it.
+</Think>
+
+**Next:** S04, users, permissions and capabilities: who a process runs as, `rwx` and its numbers, `setuid`, why `sudo` works, and how Caddy in Dristi lesson 6 bound port 443 without being root.
