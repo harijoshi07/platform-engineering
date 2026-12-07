@@ -1,0 +1,1090 @@
+---
+title: 'S36 · OpenTofu basics'
+description: "S35's server, security group and Elastic IP in OpenTofu: providers and the lock file, resources and the references that become a dependency graph, plan and apply, which changes update in place and which replace, renames with moved blocks, and a hand-made change it can't see."
+sidebar:
+  label: 'S36 · OpenTofu basics'
+  order: 36
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2.5 h">
+**providers and init** → **resources, references, the graph** → **changing things** → **what it can and can't see**. Win: the same infrastructure as S35's script, in a 76-line `main.tf`. The rename and the removal that S35's script got wrong now come out right, and you'll find one hand-made change that OpenTofu doesn't see either.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s36-recall-limits" prompt="S35: the four things apply.sh lacked that a real tool needs, and the two edits that showed it." revealLabel="Check">
+**State** (a record of what it created, so a rename or removal can delete the old resource; the rename orphaned an instance, and removing the IP planned one called `null`). A **dependency graph** (the order was hard-coded). **Knowledge of every resource type**: what can change in place, what needs a stop, what needs replacing. **Locking**, so two applies don't race. ([S35](../s35-why-code/))
+</Think>
+
+## The problem
+
+S35's 76 lines covered three resource types, badly. Dristi's AWS has more than a dozen, and real platforms have hundreds. Nobody should write the knowledge of every AWS API into bash. **OpenTofu** is the open-source fork of Terraform, kept by the Linux Foundation: the same plan/apply loop, with state, a graph, and per-service plugins called **providers** that hold the API knowledge. Today it builds the same three resources, against the same Moto, and does the two edits that defeated `apply.sh`.
+
+## Brick 1 · Providers and init
+
+OpenTofu is one Go binary. Install it like trivy and act, checking the release's published checksum (v1.13.10, from `github.com/opentofu/opentofu/releases`):
+
+```
+$ grep " tofu_1.13.10_linux_arm64.tar.gz$" tofu_1.13.10_SHA256SUMS | sha256sum -c
+tofu_1.13.10_linux_arm64.tar.gz: OK
+$ tofu version
+OpenTofu v1.13.10
+on linux_arm64
+```
+
+A configuration is a directory of `.tf` files, all read together. First, which providers it needs:
+
+```hcl title="versions.tf"
+terraform {
+  required_version = ">= 1.13"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0"
+    }
+  }
+}
+```
+
+`~> 6.0` means "6.anything, but not 7": minor versions add features, a new major version may break things, so you move to it on purpose. Then the provider's settings. Against Moto it needs telling where AWS is and what not to check:
+
+```hcl title="provider.tf"
+# The lab's AWS is Moto on the VM, so the provider needs telling where it is and
+# what not to check. Against real AWS, all of this is: provider "aws" { region = "ap-south-1" }
+# with credentials from the environment, never in a file.
+provider "aws" {
+  region     = "ap-south-1"
+  access_key = "test"
+  secret_key = "test"
+
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+
+  endpoints {
+    ec2 = "http://127.0.0.1:5000"
+    sts = "http://127.0.0.1:5000"
+  }
+}
+```
+
+```
+$ tofu init -no-color
+Initializing the backend...
+
+Initializing provider plugins...
+- Finding hashicorp/aws versions matching "~> 6.0"...
+- Installing hashicorp/aws v6.75.0...
+- Installed hashicorp/aws v6.75.0 (signed, key ID 0C0AF313E5FD9F80)
+
+Providers are signed by their developers.
+If you'd like to know more about provider signing, you can read about it here:
+https://opentofu.org/docs/cli/plugins/signing/
+
+OpenTofu has created a lock file .terraform.lock.hcl to record the provider
+selections it made above. Include this file in your version control repository
+so that OpenTofu can guarantee to make the same selections by default when
+you run "tofu init" in the future.
+
+OpenTofu has been successfully initialized!
+
+You may now begin working with OpenTofu. Try running "tofu plan" to see
+any changes that are required for your infrastructure. All OpenTofu commands
+should now work.
+
+If you ever set or change modules or backend configuration for OpenTofu,
+rerun this command to reinitialize your working directory. If you forget, other
+commands will detect it and remind you to do so if necessary.
+```
+
+`init` downloaded the provider from the OpenTofu registry and checked its signature. The provider is a separate program that OpenTofu runs and talks to: `tofu` knows plans and graphs, and `terraform-provider-aws` knows the AWS API. It's big:
+
+```
+$ du -sh .terraform
+712M	.terraform
+```
+
+The **lock file** records the exact version chosen, with hashes of the provider for every platform:
+
+```
+$ head -12 .terraform.lock.hcl
+# This file is maintained automatically by "tofu init".
+# Manual edits may be lost in future updates.
+
+provider "registry.opentofu.org/hashicorp/aws" {
+  version     = "6.75.0"
+  constraints = "~> 6.0"
+  hashes = [
+    "h1:3vnQJnc9bdykPUQSp9bS2IlGVsFVwL0+d8Kl9Htcmdg=",
+    "h1:4z9ZSZzj98Bl55xN+wBo86dg43z+fExMbXw2ixe7E5U=",
+    "h1:9UQY2qWsQYt+w6ksJguOHh1L5fHeJFzxLlLXhBWf0Jw=",
+    "h1:B5q32eG7euJa6fkOTBEdN6NMojw4Se2W/xZWeETmn1c=",
+    "h1:Cn9ZWAahGU0P7soz8WGVPjvDjl7vZ0ThollD5vpwHgE=",
+```
+
+Commit it. Then everyone, and CI, runs exactly 6.75.0 until someone runs `tofu init -upgrade` on purpose: the same idea as `go.sum`, for the same reason. `.terraform/` itself is a download cache, and goes in `.gitignore`.
+
+## Brick 2 · Resources, references, the graph
+
+The infrastructure itself. Each `resource` block is one real object, with a **type** (from the provider) and a **local name** (yours). Together they make its **address**, like `aws_instance.dristi`:
+
+```hcl title="main.tf"
+# Dristi's server: what lessons 4 and 5 clicked, as code.
+
+data "aws_ami" "al2023" {
+  owners      = ["amazon"]
+  most_recent = true
+  filter {
+    name   = "name"
+    values = ["al2023-ami-2023.*-kernel-6.1-arm64"]
+  }
+}
+
+resource "aws_security_group" "web" {
+  name        = "dristi-web"
+  description = "Dristi web server"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "http" {
+  security_group_id = aws_security_group.web.id
+  ip_protocol       = "tcp"
+  from_port         = 80
+  to_port           = 80
+  cidr_ipv4         = "0.0.0.0/0"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "https" {
+  security_group_id = aws_security_group.web.id
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+  cidr_ipv4         = "0.0.0.0/0"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "ssh" {
+  security_group_id = aws_security_group.web.id
+  ip_protocol       = "tcp"
+  from_port         = 22
+  to_port           = 22
+  cidr_ipv4         = "203.0.113.10/32" # your address, not the world
+}
+
+# The provider removes AWS's default "allow all outbound" rule, so say it explicitly:
+# the server pulls images and updates.
+resource "aws_vpc_security_group_egress_rule" "all" {
+  security_group_id = aws_security_group.web.id
+  ip_protocol       = "-1"
+  cidr_ipv4         = "0.0.0.0/0"
+}
+
+resource "aws_instance" "dristi" {
+  ami                    = data.aws_ami.al2023.id
+  instance_type          = "t4g.small"
+  vpc_security_group_ids = [aws_security_group.web.id]
+  tags = {
+    Name = "dristi"
+  }
+}
+
+resource "aws_eip" "dristi" {
+  domain = "vpc"
+  tags = {
+    Name = "dristi-ip"
+  }
+}
+
+resource "aws_eip_association" "dristi" {
+  allocation_id = aws_eip.dristi.id
+  instance_id   = aws_instance.dristi.id
+}
+
+output "instance_id" {
+  value = aws_instance.dristi.id
+}
+
+output "public_ip" {
+  value = aws_eip.dristi.public_ip
+}
+```
+
+Two things differ from `desired.json`. The security group rules are resources of their own, each pointing at the group. And values come from other resources: `aws_security_group.web.id` is the group's ID, which doesn't exist until the group is created. Those **references** are how OpenTofu knows the order: "OpenTofu analyses any expressions within a resource block to find references to other objects, and treats those references as implicit ordering requirements when creating, updating, or destroying resources." A `data` block reads something that already exists, the newest AL2023 image here, instead of creating it.
+
+The egress rule is a lesson in reading provider docs. AWS gives every new group an allow-all outbound rule, but "When creating a new Security Group inside a VPC, Terraform will remove this default rule, and require you specifically re-create it if you desire that rule." Without it, the server couldn't pull images.
+
+`tofu plan -out=plan.bin` prints the plan and saves it, so the apply does exactly what was reviewed. (`-no-color` in these transcripts only turns off the terminal colours.)
+
+<details>
+<summary>tofu plan -no-color -out=plan.bin (208 lines)</summary>
+
+```
+$ tofu plan -no-color -out=plan.bin
+data.aws_ami.al2023: Reading...
+data.aws_ami.al2023: Read complete after 0s [id=ami-0ad4556e30d575c12]
+
+OpenTofu used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  + create
+
+OpenTofu will perform the following actions:
+
+  # aws_eip.dristi will be created
+  + resource "aws_eip" "dristi" {
+      + allocation_id        = (known after apply)
+      + arn                  = (known after apply)
+      + association_id       = (known after apply)
+      + carrier_ip           = (known after apply)
+      + customer_owned_ip    = (known after apply)
+      + domain               = "vpc"
+      + id                   = (known after apply)
+      + instance             = (known after apply)
+      + ipam_pool_id         = (known after apply)
+      + network_border_group = (known after apply)
+      + network_interface    = (known after apply)
+      + private_dns          = (known after apply)
+      + private_ip           = (known after apply)
+      + ptr_record           = (known after apply)
+      + public_dns           = (known after apply)
+      + public_ip            = (known after apply)
+      + public_ipv4_pool     = (known after apply)
+      + region               = "ap-south-1"
+      + tags                 = {
+          + "Name" = "dristi-ip"
+        }
+      + tags_all             = {
+          + "Name" = "dristi-ip"
+        }
+    }
+
+  # aws_eip_association.dristi will be created
+  + resource "aws_eip_association" "dristi" {
+      + allocation_id        = (known after apply)
+      + id                   = (known after apply)
+      + instance_id          = (known after apply)
+      + network_interface_id = (known after apply)
+      + private_ip_address   = (known after apply)
+      + public_ip            = (known after apply)
+      + region               = "ap-south-1"
+    }
+
+  # aws_instance.dristi will be created
+  + resource "aws_instance" "dristi" {
+      + ami                                  = "ami-0ad4556e30d575c12"
+      + arn                                  = (known after apply)
+      + associate_public_ip_address          = (known after apply)
+      + availability_zone                    = (known after apply)
+      + disable_api_stop                     = (known after apply)
+      + disable_api_termination              = (known after apply)
+      + ebs_optimized                        = (known after apply)
+      + enable_primary_ipv6                  = (known after apply)
+      + force_destroy                        = false
+      + get_password_data                    = false
+      + host_id                              = (known after apply)
+      + host_resource_group_arn              = (known after apply)
+      + iam_instance_profile                 = (known after apply)
+      + id                                   = (known after apply)
+      + instance_initiated_shutdown_behavior = (known after apply)
+      + instance_lifecycle                   = (known after apply)
+      + instance_state                       = (known after apply)
+      + instance_type                        = "t4g.small"
+      + ipv6_address_count                   = (known after apply)
+      + ipv6_addresses                       = (known after apply)
+      + key_name                             = (known after apply)
+      + monitoring                           = (known after apply)
+      + outpost_arn                          = (known after apply)
+      + password_data                        = (known after apply)
+      + placement_group                      = (known after apply)
+      + placement_group_id                   = (known after apply)
+      + placement_partition_number           = (known after apply)
+      + primary_network_interface_id         = (known after apply)
+      + private_dns                          = (known after apply)
+      + private_ip                           = (known after apply)
+      + public_dns                           = (known after apply)
+      + public_ip                            = (known after apply)
+      + region                               = "ap-south-1"
+      + secondary_private_ips                = (known after apply)
+      + security_groups                      = (known after apply)
+      + source_dest_check                    = true
+      + spot_instance_request_id             = (known after apply)
+      + subnet_id                            = (known after apply)
+      + tags                                 = {
+          + "Name" = "dristi"
+        }
+      + tags_all                             = {
+          + "Name" = "dristi"
+        }
+      + tenancy                              = (known after apply)
+      + user_data_base64                     = (known after apply)
+      + user_data_replace_on_change          = false
+      + vpc_security_group_ids               = (known after apply)
+
+      + capacity_reservation_specification (known after apply)
+
+      + cpu_options (known after apply)
+
+      + ebs_block_device (known after apply)
+
+      + enclave_options (known after apply)
+
+      + ephemeral_block_device (known after apply)
+
+      + instance_market_options (known after apply)
+
+      + maintenance_options (known after apply)
+
+      + metadata_options (known after apply)
+
+      + network_interface (known after apply)
+
+      + primary_network_interface (known after apply)
+
+      + private_dns_name_options (known after apply)
+
+      + root_block_device (known after apply)
+
+      + secondary_network_interface (known after apply)
+    }
+
+  # aws_security_group.web will be created
+  + resource "aws_security_group" "web" {
+      + arn                    = (known after apply)
+      + description            = "Dristi web server"
+      + egress                 = (known after apply)
+      + id                     = (known after apply)
+      + ingress                = (known after apply)
+      + name                   = "dristi-web"
+      + name_prefix            = (known after apply)
+      + owner_id               = (known after apply)
+      + region                 = "ap-south-1"
+      + revoke_rules_on_delete = false
+      + tags_all               = (known after apply)
+      + vpc_id                 = (known after apply)
+    }
+
+  # aws_vpc_security_group_egress_rule.all will be created
+  + resource "aws_vpc_security_group_egress_rule" "all" {
+      + arn                    = (known after apply)
+      + cidr_ipv4              = "0.0.0.0/0"
+      + id                     = (known after apply)
+      + ip_protocol            = "-1"
+      + region                 = "ap-south-1"
+      + security_group_id      = (known after apply)
+      + security_group_rule_id = (known after apply)
+      + tags_all               = {}
+    }
+
+  # aws_vpc_security_group_ingress_rule.http will be created
+  + resource "aws_vpc_security_group_ingress_rule" "http" {
+      + arn                    = (known after apply)
+      + cidr_ipv4              = "0.0.0.0/0"
+      + from_port              = 80
+      + id                     = (known after apply)
+      + ip_protocol            = "tcp"
+      + region                 = "ap-south-1"
+      + security_group_id      = (known after apply)
+      + security_group_rule_id = (known after apply)
+      + tags_all               = {}
+      + to_port                = 80
+    }
+
+  # aws_vpc_security_group_ingress_rule.https will be created
+  + resource "aws_vpc_security_group_ingress_rule" "https" {
+      + arn                    = (known after apply)
+      + cidr_ipv4              = "0.0.0.0/0"
+      + from_port              = 443
+      + id                     = (known after apply)
+      + ip_protocol            = "tcp"
+      + region                 = "ap-south-1"
+      + security_group_id      = (known after apply)
+      + security_group_rule_id = (known after apply)
+      + tags_all               = {}
+      + to_port                = 443
+    }
+
+  # aws_vpc_security_group_ingress_rule.ssh will be created
+  + resource "aws_vpc_security_group_ingress_rule" "ssh" {
+      + arn                    = (known after apply)
+      + cidr_ipv4              = "203.0.113.10/32"
+      + from_port              = 22
+      + id                     = (known after apply)
+      + ip_protocol            = "tcp"
+      + region                 = "ap-south-1"
+      + security_group_id      = (known after apply)
+      + security_group_rule_id = (known after apply)
+      + tags_all               = {}
+      + to_port                = 22
+    }
+
+Plan: 8 to add, 0 to change, 0 to destroy.
+
+Changes to Outputs:
+  + instance_id = (known after apply)
+  + public_ip   = (known after apply)
+
+─────────────────────────────────────────────────────────────────────────────
+
+Saved the plan to: plan.bin
+
+To perform exactly these actions, run the following command to apply:
+    tofu apply "plan.bin"
+```
+
+</details>
+
+`(known after apply)` marks values that AWS will make up, like IDs and addresses. The summary line, `Plan: 8 to add, 0 to change, 0 to destroy.`, is the first thing to read in any plan. Then apply it:
+
+```
+$ tofu apply -no-color plan.bin
+aws_eip.dristi: Creating...
+aws_security_group.web: Creating...
+aws_eip.dristi: Creation complete after 0s [id=eipalloc-e32fc37cd61c3e23e]
+aws_security_group.web: Creation complete after 1s [id=sg-89ebb99b2270bf898]
+aws_instance.dristi: Creating...
+aws_vpc_security_group_egress_rule.all: Creating...
+aws_vpc_security_group_ingress_rule.http: Creating...
+aws_vpc_security_group_ingress_rule.ssh: Creating...
+aws_vpc_security_group_ingress_rule.https: Creating...
+aws_vpc_security_group_egress_rule.all: Creation complete after 0s [id=sgr-fea7d6318f8527b5e]
+aws_vpc_security_group_ingress_rule.ssh: Creation complete after 0s [id=sgr-42645076c88eac8fc]
+aws_vpc_security_group_ingress_rule.http: Creation complete after 0s [id=sgr-3ff9f98b71317842d]
+aws_vpc_security_group_ingress_rule.https: Creation complete after 0s [id=sgr-cc1eb101b3bdafa2d]
+aws_instance.dristi: Still creating... [10s elapsed]
+aws_instance.dristi: Creation complete after 10s [id=i-80a1928dca0191a60]
+aws_eip_association.dristi: Creating...
+aws_eip_association.dristi: Creation complete after 0s [id=eipassoc-9535b74f10770044a]
+
+Apply complete! Resources: 8 added, 0 changed, 0 destroyed.
+
+Outputs:
+
+instance_id = "i-80a1928dca0191a60"
+public_ip = "127.14.11.173"
+```
+
+Read the order. The IP and the security group started at once: neither refers to anything. The instance and all four rules started together as soon as the group existed, since each needs only its ID. The association came last: it needs both the IP and the instance. Nobody wrote that order. OpenTofu built it from the references, and `tofu graph` prints the graph it used, in Graphviz's DOT language:
+
+<details>
+<summary>tofu graph</summary>
+
+```
+$ tofu graph
+digraph {
+	compound = "true"
+	newrank = "true"
+	subgraph "root" {
+		"[root] aws_eip.dristi (expand)" [label = "aws_eip.dristi", shape = "box"]
+		"[root] aws_eip_association.dristi (expand)" [label = "aws_eip_association.dristi", shape = "box"]
+		"[root] aws_instance.dristi (expand)" [label = "aws_instance.dristi", shape = "box"]
+		"[root] aws_security_group.web (expand)" [label = "aws_security_group.web", shape = "box"]
+		"[root] aws_vpc_security_group_egress_rule.all (expand)" [label = "aws_vpc_security_group_egress_rule.all", shape = "box"]
+		"[root] aws_vpc_security_group_ingress_rule.http (expand)" [label = "aws_vpc_security_group_ingress_rule.http", shape = "box"]
+		"[root] aws_vpc_security_group_ingress_rule.https (expand)" [label = "aws_vpc_security_group_ingress_rule.https", shape = "box"]
+		"[root] aws_vpc_security_group_ingress_rule.ssh (expand)" [label = "aws_vpc_security_group_ingress_rule.ssh", shape = "box"]
+		"[root] data.aws_ami.al2023 (expand)" [label = "data.aws_ami.al2023", shape = "box"]
+		"[root] provider[\"registry.opentofu.org/hashicorp/aws\"]" [label = "provider[\"registry.opentofu.org/hashicorp/aws\"]", shape = "diamond"]
+		"[root] aws_eip.dristi (expand)" -> "[root] provider[\"registry.opentofu.org/hashicorp/aws\"]"
+		"[root] aws_eip_association.dristi (expand)" -> "[root] aws_eip.dristi (expand)"
+		"[root] aws_eip_association.dristi (expand)" -> "[root] aws_instance.dristi (expand)"
+		"[root] aws_instance.dristi (expand)" -> "[root] aws_security_group.web (expand)"
+		"[root] aws_instance.dristi (expand)" -> "[root] data.aws_ami.al2023 (expand)"
+		"[root] aws_security_group.web (expand)" -> "[root] provider[\"registry.opentofu.org/hashicorp/aws\"]"
+		"[root] aws_vpc_security_group_egress_rule.all (expand)" -> "[root] aws_security_group.web (expand)"
+		"[root] aws_vpc_security_group_ingress_rule.http (expand)" -> "[root] aws_security_group.web (expand)"
+		"[root] aws_vpc_security_group_ingress_rule.https (expand)" -> "[root] aws_security_group.web (expand)"
+		"[root] aws_vpc_security_group_ingress_rule.ssh (expand)" -> "[root] aws_security_group.web (expand)"
+		"[root] data.aws_ami.al2023 (expand)" -> "[root] provider[\"registry.opentofu.org/hashicorp/aws\"]"
+		"[root] output.instance_id (expand)" -> "[root] aws_instance.dristi (expand)"
+		"[root] output.public_ip (expand)" -> "[root] aws_eip.dristi (expand)"
+		"[root] provider[\"registry.opentofu.org/hashicorp/aws\"] (close)" -> "[root] aws_eip_association.dristi (expand)"
+		"[root] provider[\"registry.opentofu.org/hashicorp/aws\"] (close)" -> "[root] aws_vpc_security_group_egress_rule.all (expand)"
+		"[root] provider[\"registry.opentofu.org/hashicorp/aws\"] (close)" -> "[root] aws_vpc_security_group_ingress_rule.http (expand)"
+		"[root] provider[\"registry.opentofu.org/hashicorp/aws\"] (close)" -> "[root] aws_vpc_security_group_ingress_rule.https (expand)"
+		"[root] provider[\"registry.opentofu.org/hashicorp/aws\"] (close)" -> "[root] aws_vpc_security_group_ingress_rule.ssh (expand)"
+		"[root] root" -> "[root] output.instance_id (expand)"
+		"[root] root" -> "[root] output.public_ip (expand)"
+		"[root] root" -> "[root] provider[\"registry.opentofu.org/hashicorp/aws\"] (close)"
+	}
+}
+```
+
+</details>
+
+Each `->` is "depends on". Run it again, and OpenTofu reads every resource back from AWS ("Refreshing state") and compares:
+
+```
+$ tofu plan -no-color
+data.aws_ami.al2023: Reading...
+aws_eip.dristi: Refreshing state... [id=eipalloc-e32fc37cd61c3e23e]
+aws_security_group.web: Refreshing state... [id=sg-89ebb99b2270bf898]
+data.aws_ami.al2023: Read complete after 0s [id=ami-0ad4556e30d575c12]
+aws_vpc_security_group_ingress_rule.ssh: Refreshing state... [id=sgr-42645076c88eac8fc]
+aws_vpc_security_group_ingress_rule.http: Refreshing state... [id=sgr-3ff9f98b71317842d]
+aws_vpc_security_group_egress_rule.all: Refreshing state... [id=sgr-fea7d6318f8527b5e]
+aws_vpc_security_group_ingress_rule.https: Refreshing state... [id=sgr-cc1eb101b3bdafa2d]
+aws_instance.dristi: Refreshing state... [id=i-80a1928dca0191a60]
+aws_eip_association.dristi: Refreshing state... [id=eipassoc-9535b74f10770044a]
+
+No changes. Your infrastructure matches the configuration.
+$ tofu plan -detailed-exitcode >/dev/null; echo $?
+0
+```
+
+`-detailed-exitcode` turns the answer into an exit code for scripts and CI: 0 for no changes, 2 for changes, 1 for an error.
+
+<Think id="pf-s36-think-order" prompt="Without running it: in what order would tofu destroy delete these eight resources, and why can't it delete the security group first?" revealLabel="Check">
+The reverse of the graph: the association first (nothing depends on it), then the instance, the IP and the four rules (in parallel), and the security group last. The group can't go first because the instance and the rules still use it; AWS would refuse with a dependency error. OpenTofu uses the same graph for destroying as for creating, in reverse.
+</Think>
+
+## Brick 3 · Changing things
+
+OpenTofu's docs list what an apply can do to each resource: "Create resources that exist in the configuration but are not associated with a real infrastructure object in the state." "Destroy resources that exist in the state but no longer exist in the configuration." "Update in-place resources whose arguments have changed." And "Destroy and re-create resources whose arguments have changed but which cannot be updated in-place due to remote API limitations." The plan says which, for every resource, before anything happens. Five edits, each planned from the applied configuration:
+
+**Rename the server** (the tag), the edit that orphaned an instance in S35:
+
+```diff
+@@ -51,7 +51,7 @@
+   instance_type          = "t4g.small"
+   vpc_security_group_ids = [aws_security_group.web.id]
+   tags = {
+-    Name = "dristi"
++    Name = "dristi-app"
+   }
+ }
+ 
+```
+
+```
+$ tofu plan -no-color
+data.aws_ami.al2023: Reading...
+aws_security_group.web: Refreshing state... [id=sg-89ebb99b2270bf898]
+aws_eip.dristi: Refreshing state... [id=eipalloc-e32fc37cd61c3e23e]
+data.aws_ami.al2023: Read complete after 0s [id=ami-0ad4556e30d575c12]
+aws_vpc_security_group_egress_rule.all: Refreshing state... [id=sgr-fea7d6318f8527b5e]
+aws_vpc_security_group_ingress_rule.https: Refreshing state... [id=sgr-cc1eb101b3bdafa2d]
+aws_vpc_security_group_ingress_rule.http: Refreshing state... [id=sgr-3ff9f98b71317842d]
+aws_vpc_security_group_ingress_rule.ssh: Refreshing state... [id=sgr-42645076c88eac8fc]
+aws_instance.dristi: Refreshing state... [id=i-80a1928dca0191a60]
+aws_eip_association.dristi: Refreshing state... [id=eipassoc-9535b74f10770044a]
+
+OpenTofu used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  ~ update in-place (current -> planned)
+
+OpenTofu will perform the following actions:
+
+  # aws_instance.dristi will be updated in-place
+  ~ resource "aws_instance" "dristi" {
+        id                                   = "i-80a1928dca0191a60"
+      ~ tags                                 = {
+          ~ "Name" = "dristi" -> "dristi-app"
+        }
+      ~ tags_all                             = {
+          ~ "Name" = "dristi" -> "dristi-app"
+        }
+        # (30 unchanged attributes hidden)
+
+        # (4 unchanged blocks hidden)
+    }
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+─────────────────────────────────────────────────────────────────────────────
+
+Note: You didn't use the -out option to save this plan, so OpenTofu can't
+guarantee to take exactly these actions if you run "tofu apply" now.
+```
+
+An in-place update of one tag. OpenTofu doesn't find the instance by its name tag: it found it by the ID it saved in **state** when it created it ("the identifier for that real object is saved in OpenTofu's state, allowing it to be updated and destroyed in response to future changes"). So the name is just an attribute, and changing it is a change.
+
+**Change the security group's description**, the edit S35's hands-on asked about:
+
+<details>
+<summary>the plan (145 lines)</summary>
+
+```diff
+@@ -11,7 +11,7 @@
+ 
+ resource "aws_security_group" "web" {
+   name        = "dristi-web"
+-  description = "Dristi web server"
++  description = "Dristi web server (Caddy)"
+ }
+ 
+ resource "aws_vpc_security_group_ingress_rule" "http" {
+```
+
+```
+$ tofu plan -no-color
+data.aws_ami.al2023: Reading...
+aws_security_group.web: Refreshing state... [id=sg-89ebb99b2270bf898]
+aws_eip.dristi: Refreshing state... [id=eipalloc-e32fc37cd61c3e23e]
+aws_vpc_security_group_egress_rule.all: Refreshing state... [id=sgr-fea7d6318f8527b5e]
+aws_vpc_security_group_ingress_rule.https: Refreshing state... [id=sgr-cc1eb101b3bdafa2d]
+aws_vpc_security_group_ingress_rule.ssh: Refreshing state... [id=sgr-42645076c88eac8fc]
+aws_vpc_security_group_ingress_rule.http: Refreshing state... [id=sgr-3ff9f98b71317842d]
+data.aws_ami.al2023: Read complete after 0s [id=ami-0ad4556e30d575c12]
+aws_instance.dristi: Refreshing state... [id=i-80a1928dca0191a60]
+aws_eip_association.dristi: Refreshing state... [id=eipassoc-9535b74f10770044a]
+
+OpenTofu used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  ~ update in-place (current -> planned)
+-/+ destroy and then create replacement
+
+OpenTofu will perform the following actions:
+
+  # aws_instance.dristi will be updated in-place
+  ~ resource "aws_instance" "dristi" {
+        id                                   = "i-80a1928dca0191a60"
+        tags                                 = {
+            "Name" = "dristi"
+        }
+      ~ vpc_security_group_ids               = [
+          - "sg-89ebb99b2270bf898",
+        ] -> (known after apply)
+        # (30 unchanged attributes hidden)
+
+        # (4 unchanged blocks hidden)
+    }
+
+  # aws_security_group.web must be replaced
+-/+ resource "aws_security_group" "web" {
+      ~ arn                    = "arn:aws:ec2:ap-south-1:123456789012:security-group/sg-89ebb99b2270bf898" -> (known after apply)
+      ~ description            = "Dristi web server" -> "Dristi web server (Caddy)" # forces replacement
+      ~ egress                 = [
+          - {
+              - cidr_blocks      = [
+                  - "0.0.0.0/0",
+                ]
+              - description      = ""
+              - from_port        = 0
+              - ipv6_cidr_blocks = []
+              - prefix_list_ids  = []
+              - protocol         = "-1"
+              - security_groups  = []
+              - self             = false
+              - to_port          = 0
+            },
+        ] -> (known after apply)
+      ~ id                     = "sg-89ebb99b2270bf898" -> (known after apply)
+      ~ ingress                = [
+          - {
+              - cidr_blocks      = [
+                  - "0.0.0.0/0",
+                ]
+              - description      = ""
+              - from_port        = 443
+              - ipv6_cidr_blocks = []
+              - prefix_list_ids  = []
+              - protocol         = "tcp"
+              - security_groups  = []
+              - self             = false
+              - to_port          = 443
+            },
+          - {
+              - cidr_blocks      = [
+                  - "0.0.0.0/0",
+                ]
+              - description      = ""
+              - from_port        = 80
+              - ipv6_cidr_blocks = []
+              - prefix_list_ids  = []
+              - protocol         = "tcp"
+              - security_groups  = []
+              - self             = false
+              - to_port          = 80
+            },
+          - {
+              - cidr_blocks      = [
+                  - "203.0.113.10/32",
+                ]
+              - description      = ""
+              - from_port        = 22
+              - ipv6_cidr_blocks = []
+              - prefix_list_ids  = []
+              - protocol         = "tcp"
+              - security_groups  = []
+              - self             = false
+              - to_port          = 22
+            },
+        ] -> (known after apply)
+        name                   = "dristi-web"
+      + name_prefix            = (known after apply)
+      ~ owner_id               = "123456789012" -> (known after apply)
+      - tags                   = {} -> null
+      ~ tags_all               = {} -> (known after apply)
+      ~ vpc_id                 = "vpc-f17346a6f20428a74" -> (known after apply)
+        # (2 unchanged attributes hidden)
+    }
+
+  # aws_vpc_security_group_egress_rule.all must be replaced
+-/+ resource "aws_vpc_security_group_egress_rule" "all" {
+      ~ arn                    = "arn:aws:ec2:ap-south-1::security-group-rule/sgr-fea7d6318f8527b5e" -> (known after apply)
+      ~ id                     = "sgr-fea7d6318f8527b5e" -> (known after apply)
+      ~ security_group_id      = "sg-89ebb99b2270bf898" # forces replacement -> (known after apply) # forces replacement
+      ~ security_group_rule_id = "sgr-fea7d6318f8527b5e" -> (known after apply)
+        # (4 unchanged attributes hidden)
+    }
+
+  # aws_vpc_security_group_ingress_rule.http must be replaced
+-/+ resource "aws_vpc_security_group_ingress_rule" "http" {
+      ~ arn                    = "arn:aws:ec2:ap-south-1::security-group-rule/sgr-3ff9f98b71317842d" -> (known after apply)
+      ~ id                     = "sgr-3ff9f98b71317842d" -> (known after apply)
+      ~ security_group_id      = "sg-89ebb99b2270bf898" # forces replacement -> (known after apply) # forces replacement
+      ~ security_group_rule_id = "sgr-3ff9f98b71317842d" -> (known after apply)
+        # (6 unchanged attributes hidden)
+    }
+
+  # aws_vpc_security_group_ingress_rule.https must be replaced
+-/+ resource "aws_vpc_security_group_ingress_rule" "https" {
+      ~ arn                    = "arn:aws:ec2:ap-south-1::security-group-rule/sgr-cc1eb101b3bdafa2d" -> (known after apply)
+      ~ id                     = "sgr-cc1eb101b3bdafa2d" -> (known after apply)
+      ~ security_group_id      = "sg-89ebb99b2270bf898" # forces replacement -> (known after apply) # forces replacement
+      ~ security_group_rule_id = "sgr-cc1eb101b3bdafa2d" -> (known after apply)
+        # (6 unchanged attributes hidden)
+    }
+
+  # aws_vpc_security_group_ingress_rule.ssh must be replaced
+-/+ resource "aws_vpc_security_group_ingress_rule" "ssh" {
+      ~ arn                    = "arn:aws:ec2:ap-south-1::security-group-rule/sgr-42645076c88eac8fc" -> (known after apply)
+      ~ id                     = "sgr-42645076c88eac8fc" -> (known after apply)
+      ~ security_group_id      = "sg-89ebb99b2270bf898" # forces replacement -> (known after apply) # forces replacement
+      ~ security_group_rule_id = "sgr-42645076c88eac8fc" -> (known after apply)
+        # (6 unchanged attributes hidden)
+    }
+
+Plan: 5 to add, 1 to change, 5 to destroy.
+
+─────────────────────────────────────────────────────────────────────────────
+
+Note: You didn't use the -out option to save this plan, so OpenTofu can't
+guarantee to take exactly these actions if you run "tofu apply" now.
+```
+
+</details>
+
+`Plan: 5 to add, 1 to change, 5 to destroy.` The description line ends `# forces replacement`: AWS can't change a group's description, so the provider knows the group must be destroyed and created again. The four rules then point at a group ID that doesn't exist yet, so they're replaced too, and the instance is updated in place to use the new group. That's the whole procedure S35 asked you to write down, worked out from the provider's knowledge and the graph. It's also why you read every plan: a one-word edit to a description replaces five resources.
+
+**Remove the Elastic IP** (its two blocks and the output), the edit that made S35's script plan an IP called `null`:
+
+<details>
+<summary>the plan</summary>
+
+```diff
+@@ -55,22 +55,7 @@
+   }
+ }
+ 
+-resource "aws_eip" "dristi" {
+-  domain = "vpc"
+-  tags = {
+-    Name = "dristi-ip"
+-  }
+-}
+-
+-resource "aws_eip_association" "dristi" {
+-  allocation_id = aws_eip.dristi.id
+-  instance_id   = aws_instance.dristi.id
+-}
+-
+ output "instance_id" {
+   value = aws_instance.dristi.id
+ }
+ 
+-output "public_ip" {
+-  value = aws_eip.dristi.public_ip
+-}
+```
+
+```
+$ tofu plan -no-color
+aws_eip_association.dristi: Refreshing state... [id=eipassoc-9535b74f10770044a]
+aws_eip.dristi: Refreshing state... [id=eipalloc-e32fc37cd61c3e23e]
+aws_security_group.web: Refreshing state... [id=sg-89ebb99b2270bf898]
+data.aws_ami.al2023: Reading...
+data.aws_ami.al2023: Read complete after 0s [id=ami-0ad4556e30d575c12]
+aws_vpc_security_group_egress_rule.all: Refreshing state... [id=sgr-fea7d6318f8527b5e]
+aws_vpc_security_group_ingress_rule.https: Refreshing state... [id=sgr-cc1eb101b3bdafa2d]
+aws_vpc_security_group_ingress_rule.ssh: Refreshing state... [id=sgr-42645076c88eac8fc]
+aws_vpc_security_group_ingress_rule.http: Refreshing state... [id=sgr-3ff9f98b71317842d]
+aws_instance.dristi: Refreshing state... [id=i-80a1928dca0191a60]
+
+OpenTofu used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  - destroy
+
+OpenTofu will perform the following actions:
+
+  # aws_eip.dristi will be destroyed
+  # (because aws_eip.dristi is not in configuration)
+  - resource "aws_eip" "dristi" {
+      - allocation_id     = "eipalloc-e32fc37cd61c3e23e" -> null
+      - arn               = "arn:aws:ec2:ap-south-1::elastic-ip/eipalloc-e32fc37cd61c3e23e" -> null
+      - association_id    = "eipassoc-9535b74f10770044a" -> null
+      - domain            = "vpc" -> null
+      - id                = "eipalloc-e32fc37cd61c3e23e" -> null
+      - instance          = "i-80a1928dca0191a60" -> null
+      - network_interface = "eni-2deecd014e84fb41f" -> null
+      - private_dns       = "ip-10-44-92-0.ap-south-1.compute.internal" -> null
+      - private_ip        = "10.44.92.0" -> null
+      - public_dns        = "ec2-127-14-11-173.ap-south-1.compute.amazonaws.com" -> null
+      - public_ip         = "127.14.11.173" -> null
+      - region            = "ap-south-1" -> null
+      - tags              = {
+          - "Name" = "dristi-ip"
+        } -> null
+      - tags_all          = {
+          - "Name" = "dristi-ip"
+        } -> null
+    }
+
+  # aws_eip_association.dristi will be destroyed
+  # (because aws_eip_association.dristi is not in configuration)
+  - resource "aws_eip_association" "dristi" {
+      - allocation_id        = "eipalloc-e32fc37cd61c3e23e" -> null
+      - id                   = "eipassoc-9535b74f10770044a" -> null
+      - instance_id          = "i-80a1928dca0191a60" -> null
+      - network_interface_id = "eni-2deecd014e84fb41f" -> null
+      - private_ip_address   = "10.44.92.0" -> null
+      - public_ip            = "127.14.11.173" -> null
+      - region               = "ap-south-1" -> null
+    }
+
+Plan: 0 to add, 0 to change, 2 to destroy.
+
+Changes to Outputs:
+  - public_ip   = "127.14.11.173" -> null
+
+─────────────────────────────────────────────────────────────────────────────
+
+Note: You didn't use the -out option to save this plan, so OpenTofu can't
+guarantee to take exactly these actions if you run "tofu apply" now.
+```
+
+</details>
+
+Both are destroyed, `(because aws_eip.dristi is not in configuration)`: it's in state, not in the files, so it goes. `Plan: 0 to add, 0 to change, 2 to destroy.`
+
+**Rename the resource in the code**, from `aws_instance.dristi` to `aws_instance.server`, as you might when tidying up:
+
+```
+$ tofu plan -no-color | grep -E "^  # |^Plan:"
+  # aws_eip_association.dristi must be replaced
+  # aws_instance.dristi will be destroyed
+  # (because aws_instance.dristi is not in configuration)
+  # aws_instance.server will be created
+Plan: 2 to add, 0 to change, 2 to destroy.
+```
+
+To OpenTofu, a new address is a new resource. The old address is gone from the config, so its instance is destroyed, and a new one is created at the new address: a new server, for a change of name in the code. (Full plan in the hands-on.) The fix is to tell it the object moved. With a `moved` block, "OpenTofu treats an existing object at the old address as if it now belongs to the new address":
+
+```diff
+@@ -46,7 +46,7 @@
+   cidr_ipv4         = "0.0.0.0/0"
+ }
+ 
+-resource "aws_instance" "dristi" {
++resource "aws_instance" "server" {
+   ami                    = data.aws_ami.al2023.id
+   instance_type          = "t4g.small"
+   vpc_security_group_ids = [aws_security_group.web.id]
+@@ -64,13 +64,18 @@
+ 
+ resource "aws_eip_association" "dristi" {
+   allocation_id = aws_eip.dristi.id
+-  instance_id   = aws_instance.dristi.id
++  instance_id   = aws_instance.server.id
+ }
+ 
+ output "instance_id" {
+-  value = aws_instance.dristi.id
++  value = aws_instance.server.id
+ }
+ 
+ output "public_ip" {
+   value = aws_eip.dristi.public_ip
+ }
++
++moved {
++  from = aws_instance.dristi
++  to   = aws_instance.server
++}
+```
+
+```
+$ tofu plan -no-color
+aws_security_group.web: Refreshing state... [id=sg-89ebb99b2270bf898]
+data.aws_ami.al2023: Reading...
+aws_eip.dristi: Refreshing state... [id=eipalloc-e32fc37cd61c3e23e]
+aws_vpc_security_group_ingress_rule.http: Refreshing state... [id=sgr-3ff9f98b71317842d]
+data.aws_ami.al2023: Read complete after 0s [id=ami-0ad4556e30d575c12]
+aws_vpc_security_group_ingress_rule.ssh: Refreshing state... [id=sgr-42645076c88eac8fc]
+aws_vpc_security_group_egress_rule.all: Refreshing state... [id=sgr-fea7d6318f8527b5e]
+aws_vpc_security_group_ingress_rule.https: Refreshing state... [id=sgr-cc1eb101b3bdafa2d]
+aws_instance.server: Refreshing state... [id=i-80a1928dca0191a60]
+aws_eip_association.dristi: Refreshing state... [id=eipassoc-9535b74f10770044a]
+
+OpenTofu will perform the following actions:
+
+  # aws_instance.dristi has moved to aws_instance.server
+    resource "aws_instance" "server" {
+        id                                   = "i-80a1928dca0191a60"
+        tags                                 = {
+            "Name" = "dristi"
+        }
+        # (31 unchanged attributes hidden)
+
+        # (4 unchanged blocks hidden)
+    }
+
+Plan: 0 to add, 0 to change, 0 to destroy.
+
+─────────────────────────────────────────────────────────────────────────────
+
+Note: You didn't use the -out option to save this plan, so OpenTofu can't
+guarantee to take exactly these actions if you run "tofu apply" now.
+```
+
+`Plan: 0 to add, 0 to change, 0 to destroy.` Apply it, and the state records the new address. Leave the `moved` block in for a while, so everyone's state, and every environment's, catches up.
+
+## Brick 4 · What it can and can't see
+
+Two hand-made changes, as in S35: port 22 opened to the world, and the server's name tag changed:
+
+```
+$ aws ec2 authorize-security-group-ingress --group-id sg-89ebb99b2270bf898 --protocol tcp --port 22 --cidr 0.0.0.0/0 >/dev/null
+$ aws ec2 create-tags --resources i-80a1928dca0191a60 --tags Key=Name,Value=dristi-old
+$ tofu plan -no-color
+data.aws_ami.al2023: Reading...
+aws_eip.dristi: Refreshing state... [id=eipalloc-e32fc37cd61c3e23e]
+aws_security_group.web: Refreshing state... [id=sg-89ebb99b2270bf898]
+aws_vpc_security_group_ingress_rule.http: Refreshing state... [id=sgr-3ff9f98b71317842d]
+aws_vpc_security_group_ingress_rule.ssh: Refreshing state... [id=sgr-42645076c88eac8fc]
+aws_vpc_security_group_egress_rule.all: Refreshing state... [id=sgr-fea7d6318f8527b5e]
+aws_vpc_security_group_ingress_rule.https: Refreshing state... [id=sgr-cc1eb101b3bdafa2d]
+data.aws_ami.al2023: Read complete after 0s [id=ami-0ad4556e30d575c12]
+aws_instance.dristi: Refreshing state... [id=i-80a1928dca0191a60]
+aws_eip_association.dristi: Refreshing state... [id=eipassoc-9535b74f10770044a]
+
+OpenTofu used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  ~ update in-place (current -> planned)
+
+OpenTofu will perform the following actions:
+
+  # aws_instance.dristi will be updated in-place
+  ~ resource "aws_instance" "dristi" {
+        id                                   = "i-80a1928dca0191a60"
+      ~ tags                                 = {
+          ~ "Name" = "dristi-old" -> "dristi"
+        }
+      ~ tags_all                             = {
+          ~ "Name" = "dristi-old" -> "dristi"
+        }
+        # (30 unchanged attributes hidden)
+
+        # (4 unchanged blocks hidden)
+    }
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+─────────────────────────────────────────────────────────────────────────────
+
+Note: You didn't use the -out option to save this plan, so OpenTofu can't
+guarantee to take exactly these actions if you run "tofu apply" now.
+```
+
+The tag came back: OpenTofu read the instance, compared, and planned to undo the change. The rule it never mentions. The extra rule isn't any resource in the configuration, so nothing in state points at it, and OpenTofu doesn't look. Each `aws_vpc_security_group_ingress_rule` manages **one rule**, not "the group's rules". That's how the provider's docs recommend it ("Using aws_vpc_security_group_egress_rule and aws_vpc_security_group_ingress_rule resources is the current best practice"), and it's a real trade-off: one rule per resource diffs cleanly, but anything added outside the code is invisible to the plan. S35's `apply.sh` treated the file as the **whole truth** for the group's rules, and removed the extra one.
+
+So a clean plan means "everything **in the code** matches", not "nothing else exists". Catching what's outside it takes other tools: a policy check that no group allows 22 from `0.0.0.0/0` (S41), or AWS's own configuration monitoring.
+
+<Think id="pf-s36-think-drift" prompt="A colleague says: 'We run tofu plan nightly and it's always clean, so nobody changes anything by hand.' What can and can't you conclude?" revealLabel="Check">
+You can conclude that every attribute of every resource **in the configuration** matches. You can't conclude that nothing was added: extra rules on managed groups, whole new instances, buckets or IAM users made in the console don't appear in any plan, because no resource in state refers to them. A nightly plan catches changes to what you manage; finding what you don't manage needs an inventory (listing what exists in the account) or policy checks.
+</Think>
+
+## 📖 Primary source
+
+OpenTofu's [*Resource Behavior*](https://opentofu.org/docs/language/resources/behavior/): about 15 minutes. It covers what apply does to each resource, how state binds a resource to a real object, and how references order things. Then [*Refactoring*](https://opentofu.org/docs/language/modules/develop/refactoring/), up to *Renaming a Resource*, for `moved`.
+
+## Hands-on
+
+<Steps>
+
+1. Install OpenTofu (checksum first), start Moto (`bash ~/s35/moto.sh`), write the three files, and run `tofu fmt`, `tofu validate`, `tofu init`. Find the provider binary under `.terraform/` and its size.
+
+2. `tofu plan -out=plan.bin`, then `tofu apply plan.bin`. Read the apply's order against the references in `main.tf`. Install Graphviz (`sudo dnf install graphviz`) and draw the graph: `tofu graph | dot -Tsvg > graph.svg`.
+
+3. Make each of brick 3's five edits, plan it, and read the summary line before anything else. Then apply the tag change and the `moved` rename for real, and check with `tofu state list`.
+
+4. Delete the egress rule from `main.tf` and apply. Which plan line shows the rule going, and what would that do to a real server?
+
+5. Repeat brick 4. Then write a second configuration in a new directory (and a fresh Moto) where the group's rules are inline `ingress` blocks in `aws_security_group` instead of separate resources. Add the port 22 rule by hand again: does this plan see it? Why do the provider docs warn against mixing the two styles?
+
+6. Run `tofu plan -detailed-exitcode; echo $?` with no changes, with a hand-made tag change, and with a syntax error in `main.tf`. Write down the three exit codes: S40's nightly drift check depends on them.
+
+7. `tofu destroy`, and compare its order with your answer to the Think box in brick 2.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="How does OpenTofu know to create the security group before the instance?"
+  options={[
+    'It creates resources in the order they appear in the files',
+    'The instance refers to aws_security_group.web.id',
+    'The provider has a fixed order for all AWS resource types',
+  ]}
+  answer={1}
+>
+References are dependencies. The instance can't be created without the group's ID, so the graph puts the group first. Order in the files doesn't matter; resources with no references between them, like the group and the IP, are created in parallel.
+</Quiz>
+
+<Quiz
+  question="Changing the Name tag is an in-place update, but renaming the resource address is a destroy and create. Why?"
+  options={[
+    'Tags can be changed without a stop, addresses cannot',
+    'AWS does not allow resources to be renamed after creation',
+    'State maps addresses to IDs; a new address has no ID yet',
+  ]}
+  answer={2}
+>
+State binds each address to a real object's ID. A new tag value is just a changed attribute of the same address. A new address has nothing bound to it, so OpenTofu plans to create one, and the old address, no longer in the config, is destroyed. A `moved` block moves the binding instead.
+</Quiz>
+
+<Quiz
+  question="A plan says # forces replacement next to a security group's description. What should you do?"
+  options={[
+    'Read what else gets replaced or changed, before applying',
+    'Apply it: replacements are always safe for security groups',
+    'Run tofu init -upgrade to get a provider that can update it',
+  ]}
+  answer={0}
+>
+Replacing the group meant replacing four rules and updating the instance. Here that's harmless; for a database or a load balancer it means downtime or data loss. The plan is where you find out, and a surprising replacement is a reason to stop and rethink the change.
+</Quiz>
+
+<Quiz
+  question="Someone adds an ingress rule by hand to a group managed with separate rule resources. What does the next tofu plan show?"
+  options={[
+    'A plan to remove the rule, as with any drift',
+    'An error: the group no longer matches its state',
+    'Nothing about it: no resource manages that rule',
+  ]}
+  answer={2}
+>
+Each rule resource manages one rule that it created. The extra rule isn't in state, so OpenTofu never compares it with anything. That's why a clean plan doesn't prove nobody changed anything, and why policy checks (S41) exist.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s36-teachback" prompt="Explain to a teammate, in 5–6 sentences, what happens between writing main.tf and having the server, using: provider, lock file, resource address, reference, graph, plan, state, forces replacement, moved." revealLabel="Compare with a model answer">
+*Model answer:* `tofu init` downloads the providers the configuration asks for, separate programs that know each API, and records their exact versions and hashes in the lock file, which we commit. Each resource block has an address like `aws_instance.dristi`, and references between resources, like the instance using the group's ID, form a graph that decides the order and what runs in parallel. `tofu plan` reads every resource OpenTofu already manages back from the cloud, compares it with the configuration, and lists what it will create, update in place, replace or destroy; anything marked "forces replacement" needs a careful look. `tofu apply` of the saved plan makes exactly those changes and records each real object's ID in the state, against its address. Because state is keyed by address, renaming a resource in the code would destroy and recreate it, unless a `moved` block tells OpenTofu the object moved. And the plan only covers what's in the configuration: things created outside it are invisible.
+</Think>
+
+**Next:** S37, state: what's in `terraform.tfstate`, why it holds secrets, moving it to S3 with locking so a team can share it, and why you never edit it by hand.
