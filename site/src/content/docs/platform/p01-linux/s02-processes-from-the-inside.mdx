@@ -1,0 +1,369 @@
+---
+title: 'S02 · Processes from the inside'
+description: What a process is made of, read straight from /proc; how processes are born, wait and die; file descriptors; signals and exit codes; and why PID 1 ignores the signal that stops everything else.
+sidebar:
+  label: 'S02 · Processes from the inside'
+  order: 2
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**what a process is** → **birth, waiting and death** → **file descriptors** → **signals, exit codes and PID 1**. Win: you can read any process's state from `/proc`, explain exit codes 127, 137 and 143 at a glance, write a script that stops cleanly, and show why a container's main process can ignore `docker stop`.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s02-recall-kill" prompt="From S01: tick.service has Restart=on-failure. What did kill -9 do to it, and what did kill -TERM do? Why the difference?" revealLabel="Check">
+`kill -9` (SIGKILL) counted as a failure, so systemd restarted it 2 seconds later with a new PID. `kill -TERM` is the normal stop signal: the process exited cleanly and stayed stopped. systemd's docs list SIGTERM among the clean-exit signals. ([S01](../s01-boot-and-systemd/))
+</Think>
+
+<Think id="pf-s02-recall-cgroup" prompt="S01's systemctl status tick showed two processes under CGroup: bash and sleep 5. Which one started the other, and how would you check?" revealLabel="Check">
+`bash` started `sleep`: tick's loop runs `sleep 5` again and again, each time as a new child of the same bash. `ps -o pid,ppid,comm` shows it: sleep's PPID (parent PID) is bash's PID. Today you'll see exactly how one process makes another.
+</Think>
+
+## The problem
+
+Most production mysteries are process mysteries in disguise. A container "exited with code 137". A deploy hangs for ten seconds on every stop. A service says "too many open files". `ps` shows things marked `<defunct>` that won't go away. Each one has a precise cause you can read off the machine, once you know what a process is made of. That's today.
+
+## Brick 1 · A process is a running program, and /proc shows it all
+
+A **program** is a file on disk (`/usr/bin/bash`). A **process** is that program running: its memory, its open files, its user, its current directory, its parent. The kernel tracks all of it, and shows it to you as files under `/proc`, "a pseudo-filesystem which provides an interface to kernel data structures" ([proc(5)](https://man7.org/linux/man-pages/man5/proc.5.html)). Nothing in `/proc` is on disk; reading a file there asks the kernel a question. "There is a numerical subdirectory for each running process; the subdirectory is named by the process ID" ([proc_pid(5)](https://man7.org/linux/man-pages/man5/proc_pid.5.html)).
+
+`$$` is your shell's own PID. Asking about it:
+
+```console
+$ grep -E '^(Name|State|Pid|PPid|Uid|Threads|VmRSS)' /proc/$$/status
+Name:	bash
+State:	S (sleeping)
+Pid:	2031
+PPid:	1284
+Uid:	502	502	502	502
+VmRSS:	    3572 kB
+Threads:	1
+$ ls -l /proc/$$/exe
+lrwxrwxrwx. 1 lima lima 0 Dec  7 16:15 /proc/2031/exe -> /usr/bin/bash
+```
+
+| File | Says |
+|---|---|
+| `status` | name, state (`R` running, `S` sleeping, `Z` zombie…), PID, **PPid** (parent), user ID, memory actually in RAM (`VmRSS`), threads |
+| `exe` | which program file it is running |
+| `cmdline` | the full command it was started with (arguments separated by zero bytes) |
+| `cwd` | its current directory |
+| `environ` | its environment variables |
+| `fd/` | its open files (brick 3) |
+
+`ps`, `top` and `htop` are just tools that read these files and print them nicely.
+
+<Aside type="caution" title="environ holds secrets">
+`/proc/<pid>/environ` holds every environment variable the process got, including passwords from an `.env` file. It's the same reason the Dristi course said never to paste `docker inspect`. Only the process's own user and root can read it; keep it out of screenshots and chats.
+</Aside>
+
+## Brick 2 · Birth, waiting and death
+
+Linux makes a new process in two steps:
+
+1. **fork**: "fork() creates a new process by duplicating the calling process" ([fork(2)](https://man7.org/linux/man-pages/man2/fork.2.html)). Now there are two identical copies; the copy (the **child**) gets a new PID, and its parent is the one that forked it.
+2. **exec**: the child then replaces itself with a different program. execve "causes the program that is currently being run by the calling process to be replaced with a new program" ([execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html)). Same PID, new program.
+
+Then the parent **waits** for the child to finish and collects its exit code. You can watch all three with `strace`, which prints every request a program makes to the kernel (a **system call**). I asked bash to run `ls`:
+
+```console
+$ strace -f -e trace=clone,execve,wait4,exit_group bash -c "ls / > /dev/null; echo done"
+execve("/usr/bin/bash", ["bash", "-c", "ls / > /dev/null; echo done"], 0xffffd4fc8738 /* 26 vars */) = 0
+clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, child_tidptr=0xffffa02640f0) = 2296
+[pid  2294] wait4(-1 <unfinished ...>
+[pid  2296] execve("/usr/bin/ls", ["ls", "/"], 0xaaaae99239a0 /* 26 vars */) = 0
+[pid  2296] exit_group(0)               = ?
+[pid  2296] +++ exited with 0 +++
+<... wait4 resumed>, [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 2296
+--- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2296, si_uid=502, si_status=0, si_utime=0, si_stime=0} ---
+done
+exit_group(0)                           = ?
++++ exited with 0 +++
+```
+
+Read it top to bottom:
+
+- bash (PID 2294) starts. `clone` is the modern form of fork: it returns `2296`, the child's PID.
+- The parent calls `wait4` and sleeps. The child calls `execve("/usr/bin/ls")`, becoming `ls`, does its work and exits with `0`.
+- The kernel tells the parent with a **SIGCHLD** signal; `wait4` returns with the exit status. Then bash prints `done`.
+
+**Zombies.** Between a child's death and its parent's `wait`, the child is a **zombie**: "A child that terminates, but has not been waited for becomes a "zombie"" ([wait(2)](https://man7.org/linux/man-pages/man2/wait.2.html)). It uses no memory or CPU, just a row in the process table holding its exit code. A short Python program that forks and never waits:
+
+```python
+import os, time
+pid = os.fork()
+if pid == 0:
+    os._exit(3)          # child: exit at once, with code 3
+print("parent", os.getpid(), "child", pid)
+time.sleep(30)           # parent: never calls wait()
+```
+
+```console
+$ python3 zombie.py &
+parent 2410 child 2412
+$ ps -o pid,ppid,stat,comm --ppid 2410
+    PID    PPID STAT COMMAND
+   2412    2410 Z+   python3 <defunct>
+$ kill 2410
+$ ps -o pid,stat,comm --ppid 2410
+    PID STAT COMMAND
+```
+
+`Z` and `<defunct>`: dead, unreaped. You can't kill a zombie (it's already dead); you fix its parent. When the parent died, the zombie vanished, because "If a parent process terminates, then its "zombie" children (if any) are adopted by init(1) … init(1) automatically performs a wait to remove the zombies" (same page).
+
+**Orphans.** A child whose parent exits while the child is still *alive* is an orphan, and it's adopted the same way:
+
+```console
+$ bash -c 'sleep 300 & echo child $!'
+child 2374
+$ ps -o pid,ppid,comm -C sleep
+    PID    PPID COMMAND
+   2374       1 sleep
+```
+
+The bash that started it is gone, so `sleep`'s parent is now PID 1, systemd. Remember that: **PID 1 is the parent of last resort, and its job includes reaping.**
+
+## Brick 3 · File descriptors: numbered handles to open things
+
+When a process opens a file, the kernel gives it back a number: "a file descriptor, a small, nonnegative integer that is an index to an entry in the process's table of open file descriptors" ([open(2)](https://man7.org/linux/man-pages/man2/open.2.html)). The process then says "write to 3", not "write to /tmp/three.txt". Three are open from the start, by convention:
+
+| fd | Name | Usually |
+|---|---|---|
+| 0 | standard input | your keyboard |
+| 1 | standard output | your screen |
+| 2 | standard error | your screen too |
+
+They're in `/proc/<pid>/fd`, as links to whatever is open:
+
+```console
+$ exec 3>/tmp/three.txt
+$ ls -l /proc/$$/fd
+lrwx------. 1 lima lima 64 Dec  7 16:15 0 -> /dev/pts/1
+lrwx------. 1 lima lima 64 Dec  7 16:15 1 -> /dev/pts/1
+lrwx------. 1 lima lima 64 Dec  7 16:15 2 -> /dev/pts/1
+l-wx------. 1 lima lima 64 Dec  7 16:15 3 -> /tmp/three.txt
+```
+
+`/dev/pts/1` is my terminal. `exec 3>/tmp/three.txt` opened a file as fd 3 for the shell itself (`exec 3>&-` closes it). Redirection is fd plumbing: `> file` points fd 1 at a file, `2>&1` points fd 2 wherever fd 1 points, and a child made by fork **inherits** its parent's fds, which is how `ls > out.txt` works.
+
+Now the S01 service:
+
+```console
+$ sudo ls -l /proc/$(systemctl show -p MainPID --value tick)/fd
+lr-x------. 1 root root 64 Dec  7 16:09 0 -> /dev/null
+lrwx------. 1 root root 64 Dec  7 16:09 1 -> 'socket:[11059]'
+lrwx------. 1 root root 64 Dec  7 16:09 2 -> 'socket:[11059]'
+```
+
+No terminal: stdin is `/dev/null`, and stdout and stderr are a **socket** connected to the journal. That's how `echo tick` ended up in `journalctl -u tick` with no log file anywhere.
+
+Each fd is a slot, and slots are limited:
+
+```console
+$ grep 'Max open files' /proc/$$/limits
+Max open files            1024                 524288               files
+```
+
+1024 is the soft limit (what you get), 524288 the hard ceiling (what you may raise it to). A busy server program with thousands of connections needs one fd per connection and dies with "Too many open files" at 1024. In a systemd unit, `LimitNOFILE=` raises it.
+
+## Brick 4 · Signals, exit codes and PID 1
+
+A **signal** is a small numbered message the kernel delivers to a process: "stop", "your child died", "reload". `kill` sends them (the name is historical; most don't kill).
+
+```console
+$ kill -l | head -3
+ 1) SIGHUP	 2) SIGINT	 3) SIGQUIT	 4) SIGILL	 5) SIGTRAP
+ 6) SIGABRT	 7) SIGBUS	 8) SIGFPE	 9) SIGKILL	10) SIGUSR1
+11) SIGSEGV	12) SIGUSR2	13) SIGPIPE	14) SIGALRM	15) SIGTERM
+```
+
+The five you'll use:
+
+| Signal | No. | Means | Sent by |
+|---|---|---|---|
+| SIGHUP | 1 | "reload your config" (by convention) | `systemctl reload` for many services (sshd's `ExecReload` in S01) |
+| SIGINT | 2 | interrupt | `Ctrl+C` |
+| SIGKILL | 9 | die now | `kill -9`, the OOM killer |
+| SIGTERM | 15 | please stop | `kill`, `systemctl stop`, `docker stop` |
+| SIGCHLD | 17 | a child changed state | the kernel, to the parent |
+
+A process can **catch** most signals and run its own code: finish the current request, close the database, then exit. Two it can never catch: "The signals SIGKILL and SIGSTOP cannot be caught, blocked, or ignored" ([signal(7)](https://man7.org/linux/man-pages/man7/signal.7.html)). That's why SIGTERM first, SIGKILL only if it doesn't work.
+
+**Exit codes** are the one number a process leaves behind. 0 means success; anything else is a kind of failure the program chose. Two ranges are set by the shell, not the program: "If a command is not found, the child process created to execute it returns a status of 127", and "When a command terminates on a fatal signal whose number is N, Bash uses the value 128+N as the exit status" ([Bash manual](https://www.gnu.org/software/bash/manual/bash.html)). Docker and Kubernetes report them the same way.
+
+```console
+$ false; echo $?
+1
+$ ls /nope; echo $?
+ls: cannot access '/nope': No such file or directory
+2
+$ nosuchcmd; echo $?
+bash: nosuchcmd: command not found
+127
+$ sleep 100 & kill -TERM $!; wait $!; echo $?
+143
+$ sleep 100 & kill -KILL $!; wait $!; echo $?
+137
+```
+
+143 = 128 + 15 (SIGTERM). 137 = 128 + 9 (SIGKILL). So "the container exited with 137" means *something killed it with SIGKILL*: usually the out-of-memory killer, or a stop that ran out of patience. Now you can read it at a glance.
+
+**Stopping cleanly.** In bash, `trap` catches a signal:
+
+```bash
+#!/bin/bash
+trap "echo got TERM, finishing up; exit 0" TERM
+echo "started as PID $$"
+while true; do sleep 1; done
+```
+
+```console
+$ ./graceful.sh & sleep 1.5; kill -TERM $!; wait $!; echo "exit code: $?"
+started as PID 2369
+got TERM, finishing up
+exit code: 0
+```
+
+It caught the signal, cleaned up, and exited 0 instead of dying with 143. Every long-running program you deploy should do the same. Spring Boot does it for you: "Graceful shutdown is enabled by default" ([Spring Boot docs](https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html)), so Dristi finishes in-flight requests on SIGTERM. In Go you wire it yourself: catch the signal, then call `http.Server.Shutdown`, which "gracefully shuts down the server without interrupting any active connections" ([net/http](https://pkg.go.dev/net/http)). Phase 3 does that.
+
+**Why PID 1 is special.** Run the same idea twice: a bash that sends SIGTERM to itself. First as an ordinary process, then as PID 1 of a new, empty process tree (a **PID namespace**; `unshare` creates one, and phase 4 builds them by hand):
+
+```console
+$ bash -c 'echo my PID is $$; kill -TERM $$; echo still here'; echo "exit: $?"
+my PID is 2481
+Terminated                 bash -c 'echo my PID is $$; kill -TERM $$; echo still here'
+exit: 143
+$ sudo unshare --pid --fork --mount-proc bash -c 'echo my PID is $$; kill -TERM $$; echo still here'; echo "exit: $?"
+my PID is 1
+still here
+exit: 0
+```
+
+As PID 1, bash ignored a signal that killed it a second earlier. The kernel protects init: "Only signals for which the "init" process has established a signal handler can be sent to the "init" process by other members of the PID namespace" ([pid_namespaces(7)](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)), and the same goes for signals from outside, except that "SIGKILL or SIGSTOP are treated exceptionally: these signals are forcibly delivered when sent from an ancestor PID namespace". I proved the outside case with `sleep` as PID 1:
+
+```console
+$ sudo unshare --pid --fork --mount-proc sleep 1000 &
+$ sudo kill -TERM 2492; ps -o pid,stat,comm -p 2492
+    PID STAT COMMAND
+   2492 S    sleep
+$ sudo kill -KILL 2492
+… Killed
+```
+
+SIGTERM did nothing; only SIGKILL worked. **A container is exactly this**: its main process is PID 1 in its own PID namespace. `docker stop` sends SIGTERM, then "after a grace period, SIGKILL", 10 seconds by default on Linux ([docker stop](https://docs.docker.com/reference/cli/docker/container/stop/)). A main process with no SIGTERM handler ignores the first signal, so every stop takes 10 seconds and ends in 137. And as PID 1 it's also the namespace's reaper: if it never waits for orphans, zombies pile up. The fix is either a program that handles signals and reaps, or `docker run --init`, which runs "an init inside the container that forwards signals and reaps processes" ([docker run](https://docs.docker.com/reference/cli/docker/container/run/)). One more consequence: "If the "init" process of a PID namespace terminates, the kernel terminates all of the processes in the namespace via a SIGKILL signal". When PID 1 dies, the container dies.
+
+> 📖 **Primary source:** [signal(7)](https://man7.org/linux/man-pages/man7/signal.7.html), the "Description", "Signal dispositions" and "Standard signals" sections (20 min). Then the "The namespace init process" section of [pid_namespaces(7)](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html).
+
+## Hands-on
+
+All inside the practice machine: `limactl start lab` if it's stopped, then `limactl shell lab`.
+
+<Steps>
+
+1. **Install strace** (S06 covers packages properly): `sudo dnf install -y strace`.
+
+2. **Read yourself.** `echo $$`, then `grep -E '^(Name|State|Pid|PPid|Uid|VmRSS)' /proc/$$/status`, `ls -l /proc/$$/exe /proc/$$/cwd`, `tr '\0' ' ' < /proc/$$/cmdline; echo`. Then find your parent: `ps -o pid,comm -p <your PPid>`, and its parent, until you reach PID 1. `pstree -p -s $$` draws the same chain in one line.
+
+   <Think id="pf-s02-chain" prompt="Write down the chain from your shell up to PID 1 (name and PID of each). Why are there sshd-session processes in it, when you typed limactl shell on your Mac? Then run systemctl list-units 'sshd*' and guess who started them." revealLabel="Compare">
+   Mine: `systemd(1)───sshd-session(1280)───sshd-session(1284)───bash(2561)`. `limactl shell` logs in over SSH, so your shell is a child of an SSH session. But the SSH daemon (`sshd`) isn't in the chain: Lima connects over a virtual socket between the Mac and the VM, and **systemd itself** listens on it (`sshd-vsock.socket`) and starts a per-connection `sshd@….service` for each login. That's a socket unit, one of S01's 11 types: systemd holds the socket and starts the program only when someone connects. Every process still traces back to PID 1.
+   </Think>
+
+3. **Watch fork, exec and wait.** Run the `strace -f -e trace=clone,execve,wait4,exit_group bash -c "ls / > /dev/null; echo done"` line from brick 2. Then compare these two: `strace -f -e trace=clone,execve bash -c "ls -d /; echo done"` and `strace -f -e trace=clone,execve bash -c "ls -d /"`.
+
+   <Think id="pf-s02-exec" prompt="Without '; echo done', is there still a clone line? What did bash do instead, and why can it get away with it?" revealLabel="Compare">
+   No `clone`: just two `execve` lines, bash then `/usr/bin/ls`, in the same process. When running the command is the last thing bash has to do, it skips the fork and execs in place; there's nothing left for bash to do afterwards. Mine:
+   ```
+   execve("/usr/bin/bash", ["bash", "-c", "ls -d /"], …) = 0
+   execve("/usr/bin/ls", ["ls", "-d", "/"], …) = 0
+   ```
+   Scripts use this on purpose: a wrapper script that ends in `exec myprogram` hands its PID, and so its signals, to the real program. You'll need that in phase 4. (A redirection like `> /dev/null` makes bash fork anyway; try it.)
+   </Think>
+
+4. **Make a zombie and an orphan.** Save brick 2's Python as `~/zombie.py`, run `python3 ~/zombie.py &`, then `ps -o pid,ppid,stat,comm --ppid <parent pid>`. Try `kill -9 <zombie pid>`, check again, then kill the parent and check again. Then the orphan: `bash -c 'sleep 300 & echo child $!'` and `ps -o pid,ppid,comm -p <child>`.
+
+   <Think id="pf-s02-zombie" prompt="Did kill -9 remove the zombie? What did, and why? Who adopted the orphan sleep?" revealLabel="Compare">
+   `kill -9` did nothing: a zombie is already dead, there's nothing to kill, only an exit code waiting to be collected. Killing the *parent* removed it: the zombie was adopted by PID 1, which waits on it at once. The orphan `sleep` got PPID 1 too. On a real server, a growing pile of zombies means a parent program has a bug: it forks and never waits.
+   </Think>
+
+5. **File descriptors.** `ls -l /proc/$$/fd`, then `exec 3>/tmp/three.txt`, `echo hello >&3`, `cat /tmp/three.txt`, `ls -l /proc/$$/fd`, `exec 3>&-`. Start S01's service again with `sudo systemctl start tick` and list its fds as in brick 3. Then `grep 'Max open files' /proc/$$/limits` and `systemctl show tick -p LimitNOFILE`.
+
+   <Think id="pf-s02-fd" prompt="What are tick's fds 1 and 2 connected to, and what does that tell you about where its output goes? Your shell's soft limit for open files is probably 1024: what's tick's?" revealLabel="Compare">
+   fd 0 is `/dev/null` (no input) and fds 1 and 2 are the same `socket:[…]`, a connection to `systemd-journald`. Anything a service prints goes to the journal, which is why `journalctl -u` shows it. `LimitNOFILE=524288` is tick's hard limit (its soft one, `LimitNOFILESoft`, is 1024 here too); a unit can raise both with `LimitNOFILE=`.
+   </Think>
+
+6. **Exit codes.** Run the five commands from brick 4 (`false`, `ls /nope`, `nosuchcmd`, the TERM sleep, the KILL sleep), each followed by `echo $?`. Then save `graceful.sh`, `chmod +x` it, and run it in the background; stop it with `kill -TERM`, then run it again and stop it with `kill -KILL`.
+
+   <Think id="pf-s02-codes" prompt="What exit code did graceful.sh give after SIGTERM, and after SIGKILL? Explain both numbers. Could any trap have changed the second one?" revealLabel="Compare">
+   After SIGTERM: `0`, because the trap ran and called `exit 0` (it may take up to a second: bash runs the trap once the current `sleep 1` finishes). After SIGKILL: `137` (128 + 9), with no "got TERM" line. No trap can catch SIGKILL: the kernel ends the process without asking it, so it gets no chance to clean up. That's why SIGKILL is the last resort.
+   </Think>
+
+7. **PID 1.** Run the two `bash -c 'echo my PID is $$; kill -TERM $$; echo still here'` lines from brick 4: once plain, once under `sudo unshare --pid --fork --mount-proc`. Then the `sleep` as PID 1 test: start it in the background, find its PID with `pgrep -n -x sleep`, send TERM, check, send KILL.
+
+8. **Tidy up.** `sudo systemctl stop tick`, `pkill sleep`, `rm -f ~/zombie.py ~/graceful.sh /tmp/three.txt`.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A container exits with code 137. What happened?"
+  options={[
+    'It was killed with SIGKILL, often for memory',
+    'Its main program returned the error code 137',
+    'Its image could not find the program to run',
+  ]}
+  answer={0}
+>
+137 = 128 + 9: death by SIGKILL. The usual senders are the out-of-memory killer and a stop whose grace period ran out. A missing program gives 127.
+</Quiz>
+
+<Quiz
+  question="ps shows a process in state Z, <defunct>. How do you get rid of it?"
+  options={[
+    'Send it SIGKILL with kill -9',
+    'Restart the whole server',
+    'Make its parent wait for it, or end the parent',
+  ]}
+  answer={2}
+>
+A zombie is already dead; it's waiting for its parent to collect its exit code. If the parent won't, end the parent: PID 1 adopts the zombie and reaps it at once.
+</Quiz>
+
+<Quiz
+  question="docker stop takes exactly 10 seconds for your container, every time. The likeliest cause?"
+  options={[
+    'Docker always waits 10 s before sending a signal',
+    'PID 1 has no SIGTERM handler, so only SIGKILL works',
+    'The container is running out of memory as it stops',
+  ]}
+  answer={1}
+>
+The main process is PID 1 in its namespace; the kernel drops signals it hasn't set a handler for. SIGTERM is ignored, the 10-second grace period runs out, SIGKILL ends it (exit 137). Handle SIGTERM, or use `--init`.
+</Quiz>
+
+<Quiz
+  question="What does a child process get from fork that makes ls > out.txt work?"
+  options={[
+    'A copy of the parent\'s open file descriptors',
+    'Its own new terminal to write to',
+    'A copy of the parent\'s exit code',
+  ]}
+  answer={0}
+>
+The shell forks, points the child's fd 1 at `out.txt`, then execs `ls`. `ls` just writes to fd 1, the descriptor it inherited, without knowing it's a file.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s02-teachback" prompt="Explain to a friend, in 4–5 sentences, what happens between typing ls in a shell and the prompt coming back, using the words fork, exec, wait and exit code. Then: why does docker stop sometimes take 10 seconds?" revealLabel="Compare with a model answer">
+*Model answer:* The shell forks: the kernel makes a copy of it with a new PID and the same open files. The copy execs `/usr/bin/ls`, replacing itself with the `ls` program, while the shell waits. `ls` writes to fd 1 (inherited, so it goes to the terminal), then exits with code 0; the kernel sends the shell SIGCHLD, and `wait` hands it the exit code, which you can read with `echo $?`. Then the prompt comes back. `docker stop` sends SIGTERM to the container's main process, but that process is PID 1 in its own namespace, and PID 1 only gets signals it has a handler for. If it has none, SIGTERM is ignored, the 10-second grace period runs out and SIGKILL ends it with exit code 137.
+</Think>
+
+**Next:** S03, disks and filesystems: block devices, partitions, mounting, `df` vs `du`, inodes, and what really happens when a disk fills up.
