@@ -1,0 +1,292 @@
+---
+title: 'S24 · cgroups v2'
+description: The other half of a container. Make a cgroup with mkdir, limit a process to 100 MB and half a CPU by writing two files, watch the kernel throttle it and then OOM-kill it, read the kill in the kernel log, and find the same files behind systemd, podman and Kubernetes limits.
+sidebar:
+  label: 'S24 · cgroups v2'
+  order: 24
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**the cgroup tree** → **a memory limit, and an OOM kill** → **a CPU limit, and throttling** → **the same files behind every tool**. Win: when a pod says `OOMKilled` or a service is slow for no visible reason, you know which file to read and what its numbers mean.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s24-recall-ns" prompt="S23: namespaces change what a process can see. Which namespaces did podman give its container, and what did the hand-made container still lack at the end?" revealLabel="Check">
+net, uts, ipc, pid, cgroup and mnt (plus a user namespace, because it was rootless). Still missing: its own root filesystem (it saw the host's files) and any **limit** on what it could use. A process in every namespace can still eat all the machine's memory. Today fixes that. ([S23](../s23-namespaces/))
+</Think>
+
+<Think id="pf-s24-recall-s07" prompt="S07: a service is slow. Which numbers told you whether CPU was the problem, and what does 'available' in free -m mean?" revealLabel="Check">
+Load average against the number of CPUs, and per-process `%CPU` in `top`; `vmstat`'s `us`/`sy`/`id`/`wa`. `available` is memory that can be given to programs without swapping (free plus reclaimable cache). Today adds a third cause of slowness that none of those show directly: a CPU limit, where the machine is idle but your process isn't allowed to run. ([S07](../../p01-linux/s07-performance-first-look/))
+</Think>
+
+## The problem
+
+Two containers on one machine. One has a memory leak. Without limits it takes the whole machine's memory, the kernel's out-of-memory killer picks a victim from *everything* running, and your database dies for someone else's bug. Or a batch job spins all CPUs and the web service next to it slows to a crawl. Every container platform prevents this with the same kernel feature, **control groups**, and every limit you'll ever set (`--memory`, `MemoryMax=`, `resources.limits` in Kubernetes) ends as a number in a file. Today you write those files yourself.
+
+## Brick 1 · The cgroup tree
+
+From the kernel's documentation: "cgroup is a mechanism to organize processes hierarchically and distribute system resources along the hierarchy in a controlled and configurable manner." ([Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)). It's a tree of directories in a special filesystem, and every process is in exactly one of them:
+
+```console
+$ stat -fc %T /sys/fs/cgroup
+cgroup2fs
+$ cat /proc/self/cgroup
+0::/user.slice/user-502.slice/session-4.scope
+$ cat /sys/fs/cgroup/cgroup.controllers
+cpuset cpu io memory pids rdma misc dmem
+```
+
+My shell is in `/user.slice/user-502.slice/session-4.scope`: systemd puts each login session, service and container in a cgroup of its own (S01's units are cgroups underneath). The **controllers** are the resources it can manage. `systemd-cgls` draws the tree, and `systemd-cgtop` shows live use per cgroup, like `top`.
+
+Making a cgroup is `mkdir`. Putting a process in it is writing its PID to a file. The doc: "A child cgroup can be created by creating a sub-directory", and "A process can be migrated into a cgroup by writing its PID to the target cgroup’s “cgroup.procs” file." Everything below runs as root:
+
+```console
+# mkdir /sys/fs/cgroup/s24
+# ls /sys/fs/cgroup/s24 | wc -l
+64
+# ls /sys/fs/cgroup/s24 | grep -E '^(cgroup.procs|memory.max|memory.current|memory.events|memory.swap.max|cpu.max|cpu.stat|pids.max)$'
+cgroup.procs
+cpu.max
+cpu.stat
+memory.current
+memory.events
+memory.max
+memory.swap.max
+pids.max
+# cat /sys/fs/cgroup/s24/memory.max /sys/fs/cgroup/s24/memory.swap.max /sys/fs/cgroup/s24/cpu.max
+max
+max
+max 100000
+```
+
+The kernel filled the new directory with 64 files on its own; those eight are today's. `max` means no limit. One more rule from the doc makes containers work: "When a process forks a child process, the new process is born into the cgroup that the forking process belongs to". Put a container's first process in a cgroup, and everything it ever starts is limited too.
+
+## Brick 2 · A memory limit, and an OOM kill
+
+The program to limit, `hog.py`, takes memory 10 MB at a time and never gives it back:
+
+```python
+# hog.py: take memory 10 MB at a time, and really use it, until stopped.
+import time
+
+chunks = []
+while True:
+    chunks.append(b"\x01" * (10 * 1024 * 1024))  # filled with 1s, so every page is touched
+    print(f"{len(chunks) * 10} MB", flush=True)
+    time.sleep(0.05)
+```
+
+(Filled with `1`s, not zeros: the kernel only gives a program real memory for pages it writes to.) Set the limit, and start a shell that moves itself into the cgroup and then becomes Python:
+
+```console
+# echo 100M > /sys/fs/cgroup/s24/memory.max
+# echo 0 > /sys/fs/cgroup/s24/memory.swap.max
+# cat /sys/fs/cgroup/s24/memory.max
+104857600
+# bash -c 'echo $$ > /sys/fs/cgroup/s24/cgroup.procs; cat /proc/self/cgroup; exec python3 /tmp/hog.py' | tail -3; echo "[exit ${PIPESTATUS[0]}]"
+70 MB
+80 MB
+90 MB
+[exit 137]
+```
+
+At about 100 MB it died with exit code **137**: 128 + 9, killed by signal 9, SIGKILL. That's what the doc promises for `memory.max`: "Memory usage hard limit. This is the main mechanism to limit memory usage of a cgroup. If a cgroup’s memory usage reaches this limit and can’t be reduced, the OOM killer is invoked in the cgroup." The cgroup kept count:
+
+```console
+# cat /sys/fs/cgroup/s24/memory.events
+low 0
+high 0
+max 43
+oom 1
+oom_kill 1
+oom_group_kill 0
+sock_throttled 0
+# cat /sys/fs/cgroup/s24/memory.peak
+104857600
+```
+
+`max 43`: 43 times usage hit the limit and the kernel tried to reclaim memory first. `oom_kill 1`: "The number of processes belonging to this cgroup killed by any kind of OOM killer." And the kernel wrote it down, which is where you look when all you know is "it died":
+
+```console
+$ journalctl -k -o cat | grep -E 'invoked oom-killer|^memory: usage|^swap: usage|^oom-kill:|Killed process'
+python3 invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0
+memory: usage 102400kB, limit 102400kB, failcnt 26
+swap: usage 0kB, limit 0kB, failcnt 0
+oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=s24,mems_allowed=0,oom_memcg=/s24,task_memcg=/s24,task=python3,pid=54323,uid=0
+Memory cgroup out of memory: Killed process 54323 (python3) total-vm:118404kB, anon-rss:102104kB, file-rss:5812kB, shmem-rss:0kB, UID:0 pgtables:268kB oom_score_adj:0
+```
+
+(`-o cat` drops the timestamp prefixes; the stack trace and task table in between are filtered out.) Read it as a story: `python3` asked for memory and triggered the OOM killer; usage was at the limit (102,400 kB = 100 MiB); `CONSTRAINT_MEMCG` and `oom_memcg=/s24` say it was **this cgroup's** limit, not the machine running out; it killed `python3`, which had 102 MB of anonymous memory (its own data) resident. On a server, `oom_memcg=` tells you which service or container hit its limit; if it's missing and the constraint is `CONSTRAINT_NONE`, the whole machine ran out.
+
+**Why `memory.swap.max` was set to 0.** Fedora has swap (in compressed RAM, `zram`), and by default a cgroup may use it. Same limit, swap left at `max`, stopped by `timeout` after 6 seconds:
+
+```console
+# mkdir /sys/fs/cgroup/s24sw && echo 100M > /sys/fs/cgroup/s24sw/memory.max
+# bash -c 'echo $$ > /sys/fs/cgroup/s24sw/cgroup.procs; exec timeout 6 python3 /tmp/hog.py' | tail -2; echo "[exit ${PIPESTATUS[0]}]"
+890 MB
+900 MB
+[exit 124]
+# cd /sys/fs/cgroup/s24sw && echo "memory.peak $(cat memory.peak)  swap.peak $(cat memory.swap.peak)"
+memory.peak 104857600  swap.peak 849317888
+```
+
+Never killed: it reached 900 MB, of which 849 MB went to swap, while RAM use stayed at exactly 100 MiB. `memory.max` limits **RAM**; swap is a separate budget ("Swap usage hard limit"). A "100 MB container" on a machine with swap can be much bigger and much slower. That's why podman's `--memory-swap` (memory plus swap) defaults to "double the value of --memory" instead of unlimited, and why Kubernetes, even on a node with swap, tells the runtime "to allocate zero swap memory to Kubernetes workloads by default" ([Swap memory management](https://kubernetes.io/docs/concepts/cluster-administration/swap-memory-management/)).
+
+There's a gentler limit too, `memory.high`: "If a cgroup’s usage goes over the high boundary, the processes of the cgroup are throttled and put under heavy reclaim pressure. Going over the high limit never invokes the OOM killer". Slow down instead of die (hands-on step 5).
+
+## Brick 3 · A CPU limit, and throttling
+
+The doc on `cpu.max`: "It’s in the following format: $MAX $PERIOD which indicates that the group may consume up to $MAX in each $PERIOD duration." Both in microseconds. The default `max 100000` is no limit in each 100 ms. First, 5 seconds of a busy program with no limit, measured by the cgroup's own counter (`usage_usec` in `cpu.stat`):
+
+```console
+cpu used: 4990 ms in 5000 ms
+```
+
+All of one CPU. Now half:
+
+```console
+# echo '50000 100000' > /sys/fs/cgroup/s24/cpu.max
+# bash -c 'echo $$ > /sys/fs/cgroup/s24/cgroup.procs; timeout 5 sha256sum /dev/zero' &
+$ ps -o pid,%cpu,cmd -C sha256sum
+    PID %CPU CMD
+  54433 51.2 sha256sum /dev/zero
+cpu used: 2536 ms in 5000 ms
+# grep -E 'nr_periods|nr_throttled|throttled_usec' /sys/fs/cgroup/s24/cpu.stat
+nr_periods 51
+nr_throttled 50
+throttled_usec 2494433
+```
+
+50 ms of CPU per 100 ms period. In 50 of the 51 periods it used its 50 ms and then was **throttled**, stopped until the next period, for a total of 2.49 s of waiting. Meanwhile the machine's other CPU was idle the whole time.
+
+That's the trap. Kubernetes' docs: "cpu limits are enforced by CPU throttling. When a container approaches its cpu limit, the kernel will restrict access to the CPU corresponding to the container's limit." A web request needing 60 ms of CPU, under this limit, runs 50 ms, waits up to 50 ms for the next period, then finishes: about 110 ms instead of 60, on a machine with free CPUs, and `top` shows nothing wrong. When a service is slow and `nr_throttled` is climbing, the limit is the cause.
+
+<Think id="pf-s24-think-threads" prompt="cpu.max is '100000 100000' (one CPU's worth). A Go program with 4 busy goroutines runs on a 4-CPU machine. How much real time does each 100 ms period give it, and what does that do to latency?" revealLabel="Check">
+The budget is 100 ms of CPU time per 100 ms, shared across all its threads. Four threads on four CPUs use it up in about 25 ms of wall time, then all are throttled for the remaining ~75 ms. Average throughput is one CPU, but every request now risks a 75 ms stall. (Since Go 1.25, "the runtime considers the CPU bandwidth limit of the cgroup containing the process": GOMAXPROCS defaults to the limit, here 1, so a Go service spreads its budget instead of burning it in bursts. [Go 1.25 release notes](https://go.dev/doc/go1.25).)
+</Think>
+
+## Brick 4 · The same files behind every tool
+
+Nobody writes these files by hand in production. But every tool does, and you now know where to check. **systemd** (S01) with properties on a unit:
+
+```console
+$ sudo systemd-run --unit s24-sleep -p MemoryMax=100M -p CPUQuota=50% sleep 60
+Running as unit: s24-sleep.service; invocation ID: …
+$ cat /sys/fs/cgroup/system.slice/s24-sleep.service/memory.max /sys/fs/cgroup/system.slice/s24-sleep.service/cpu.max
+104857600
+50000 100000
+$ sudo systemd-run --unit s24-hog -p MemoryMax=100M -p MemorySwapMax=0 python3 /tmp/hog.py
+$ systemctl show s24-hog -p Result -p ExecMainStatus
+Result=oom-kill
+ExecMainStatus=9
+$ journalctl -u s24-hog -o cat | tail -4
+s24-hog.service: The kernel OOM killer killed some processes in this unit.
+s24-hog.service: Main process exited, code=killed, status=9/KILL
+s24-hog.service: Failed with result 'oom-kill'.
+s24-hog.service: Consumed 85ms CPU time over 567ms wall clock time, 100M memory peak.
+```
+
+`CPUQuota=50%` became `50000 100000`; systemd even reports the kill in plain words. **podman**, rootless, as your user:
+
+```console
+$ podman run -d --name s24a --memory 100m --cpus 0.5 alpine:3.22 sleep 300
+$ C=$(podman inspect --format '{{.State.CgroupPath}}' s24a)
+$ cat /sys/fs/cgroup$C/memory.max /sys/fs/cgroup$C/cpu.max
+104857600
+50000 100000
+$ podman run --name s24b --memory 100m --memory-swap 100m alpine:3.22 tail /dev/zero; echo "[exit $?]"
+[exit 137]
+$ podman inspect --format 'OOMKilled={{.State.OOMKilled}} ExitCode={{.State.ExitCode}}' s24b
+OOMKilled=true ExitCode=137
+```
+
+The same two numbers, in a cgroup named after the container (`libpod-<id>.scope`). (`tail /dev/zero` reads an endless line with no newline, and keeps all of it in memory.) **Kubernetes** does the same through its container runtime: "The memory limit defines a memory limit for that cgroup. If the container tries to allocate more memory than this limit, the Linux kernel out-of-memory subsystem activates and, typically, intervenes by stopping one of the processes in the container" ([Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)). The pod's status then says `OOMKilled`, exit code 137: what you just produced three ways.
+
+## 📖 Primary source
+
+[Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html), the kernel's own documentation: *Introduction*, *Basic Operations* up to *Enabling and Disabling* (20 minutes), then under *Resource Distribution Models* skim *Limits*, and under *Controllers* read the `cpu.max`, `cpu.stat`, `memory.max`, `memory.high`, `memory.swap.max` and `memory.events` entries (20 minutes). It's long; those parts are what every container platform uses.
+
+## Hands-on
+
+<Steps>
+
+1. `cat /proc/self/cgroup`, then `systemd-cgls` and `systemd-cgtop` (q to quit). Find the cgroup of `sshd` and of podman's `catatonit`.
+
+2. Brick 2 by hand, as root: `mkdir`, `memory.max`, `memory.swap.max`, `hog.py`, then read `memory.events`, `memory.peak` and `journalctl -k`, and explain every field of the "Killed process" line. Then repeat with swap allowed (and `timeout 6`!) and compare the peaks.
+
+3. Brick 3: the unlimited and half-CPU runs, with `cpu.stat` before and after. Then try `25000 100000` and `200000 100000` on this 2-CPU machine. What does `ps` show for each, and why can the second exceed 100%?
+
+4. Brick 4: `systemd-run` and podman, reading the files each one wrote. `rmdir` your own cgroups when done: it only works once they're empty. What error do you get if not?
+
+5. `memory.high`: set it to `50M` (with `memory.max` at `max` and swap at 0), run `timeout 15 python3 /tmp/hog.py` inside, and watch how far and how fast it gets, and what `memory.events` says about `high`.
+
+6. `pids.max`: set it to `20`, move a shell in, and run `for i in $(seq 30); do sleep 30 & done`. What does bash print? That's how a container survives a fork bomb.
+
+7. Stretch: find the throttling of a real service. Pick any `.service` in `/sys/fs/cgroup/system.slice/`, read its `cpu.stat`, then give it `CPUQuota=10%` with `systemctl set-property --runtime`, put some load on it, and watch `nr_throttled`. Undo with `systemctl revert`.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A container exits with code 137. What is the most likely story, and where do you confirm it?"
+  options={[
+    'SIGKILL, often an OOM kill: check memory.events and journalctl -k',
+    'A crash in the app: check the app log only',
+    'The image is broken: rebuild it',
+  ]}
+  answer={0}
+>
+137 = 128 + 9, killed by SIGKILL. The OOM killer is the usual sender; `oom_kill` in `memory.events` and the kernel's "Killed process … oom_memcg=" line confirm it. (`podman stop`'s SIGKILL after 10 s, S23, also gives 137.)
+</Quiz>
+
+<Quiz
+  question="cpu.max is 25000 100000 on a 2-CPU machine. One single-threaded busy process in that cgroup gets about how much CPU?"
+  options={[
+    '25% of the whole machine (half a CPU)',
+    '25% of one CPU, throttled the rest of each period',
+    'All of one CPU: limits apply only under load',
+  ]}
+  answer={1}
+>
+25 ms of CPU time per 100 ms period, however many CPUs are idle. The limit is absolute, not a share.
+</Quiz>
+
+<Quiz
+  question="memory.max is 100M, memory.swap.max is max, and the machine has swap. A leaking process reaches 150 MB. What happens?"
+  options={[
+    'It is OOM-killed at 100 MB',
+    'It is throttled but never exceeds 100 MB',
+    'It keeps going: the extra goes to swap',
+  ]}
+  answer={2}
+>
+`memory.max` limits RAM. With a swap budget, pages beyond it are swapped out, the process slows down, and it only dies when swap is full too. Set `memory.swap.max` (or `--memory-swap`) to make the limit real.
+</Quiz>
+
+<Quiz
+  question="You write a shell's PID to cgroup.procs. The shell then starts a program. Where is the program?"
+  options={[
+    'In the root cgroup, until moved',
+    'In the same cgroup, born there',
+    'In a new child cgroup made for it',
+  ]}
+  answer={1}
+>
+"the new process is born into the cgroup that the forking process belongs to". That's why a runtime only has to place the first process.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s24-teachback" prompt="A teammate's pod keeps restarting with OOMKilled, and another pod is slow although the node's CPU is mostly idle. Explain both in 4–5 sentences, naming the files you'd read." revealLabel="Compare with a model answer">
+*Model answer:* Both are the pod's cgroup limits doing their job. The memory limit is `memory.max` in the container's cgroup: when usage reaches it and the kernel can't reclaim enough, the OOM killer SIGKILLs a process in that cgroup, so the container exits 137; `memory.events` counts `oom_kill`, and `journalctl -k` names the cgroup and process, so the fix is a bigger limit or finding the leak, not a restart. The CPU limit is `cpu.max`: a quota of CPU time per 100 ms period, and once a container uses its quota it's throttled until the next period, even if every other CPU is idle. `cpu.stat`'s `nr_throttled` and `throttled_usec` show it, and the cure is a higher limit (or none, relying on requests for fairness), not more nodes. None of this shows in the node's own CPU or memory graphs, which is why it surprises people.
+</Think>
+
+**Next:** S25, images are tarballs: pull an image, take it apart by hand into its layers and its config, stack the layers with overlayfs, and read the OCI image spec that every registry and runtime follows.
