@@ -1,0 +1,543 @@
+---
+title: 'S33 · Automatic rollback'
+description: "A deploy script that decides for itself: a health gate with a deadline, a canary judged against the old version over the same seconds, and a bake after the roll. Four versions of v2 go through it: one ships, one never starts, one fails at once, and one fails only after ten seconds, and the script rolls each bad one back."
+sidebar:
+  label: 'S33 · Automatic rollback'
+  order: 33
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**the deploy as a program** → **a health gate with a deadline** → **a canary judged by numbers** → **a bake for slow bugs**. Win: `ship.sh` sends four versions of v2 to production with no human watching. It ships the good one and rolls back the other three. The worst of them costs 180 failed requests, and you'll see exactly where they came from.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s33-recall-canary" prompt="S31's canary: how much traffic did v2 get, what did you compare its errors with, and who decided to abort?" revealLabel="Check">
+One request in ten (Caddy weights 3 3 3 1). Its errors were compared with v1's over the same seconds: 14 of 40 against 0 of 410. And a person decided, by reading `loadgen`'s table, after a fixed 8 s. Today the deploy script makes that decision, using numbers the instances report about themselves. ([S31](../s31-deploy-strategies/))
+</Think>
+
+<Think id="pf-s33-recall-stop" prompt="S23 and S28: what does podman stop do if the process ignores SIGTERM, and how long does it take?" revealLabel="Check">
+It sends SIGTERM, waits 10 seconds (the default timeout), then sends SIGKILL, which can't be caught. "Stop takes exactly 10 s" is the sign of a process with no SIGTERM handler, or one that isn't listening for it yet. Kubernetes does the same with a 30 s default grace period. Today's deploy script needs the same rule, and brick 2 shows why. ([S23](../../p04-containers/s23-namespaces/))
+</Think>
+
+## The problem
+
+S31's canary worked because someone was watching the table. Deploys happen many times a day, at odd hours, and the person who started one has gone back to their editor. Google's SRE workbook puts it plainly: "Deployments should be performed by computers, not humans." The same goes for the decision to undo one.
+
+A deploy that rolls itself back has to answer, without help, the questions a careful person asks. Did the new version start? Is it worse than the old one, judged fairly? Is it *still* fine a while later? Each question becomes a **gate**: a check with a deadline and a threshold, which either lets the deploy continue or rolls it back. Today you write one and feed it four versions of v2.
+
+## Brick 1 · The deploy as a program
+
+The service is S31's `app`, with two additions. It counts its own requests and 500s since it started (`GET /stats` prints `REQUESTS ERRORS`), so the deploy can ask each instance how it's doing. And `-failafter` delays `-fail`, to play a bug that only shows after a while:
+
+```go title="app/main.go (the additions to S31's)"
+	failAfter := flag.Duration("failafter", 0, "only start failing requests this long after starting")
+	// …
+	var requests, errs atomic.Int64
+	started := time.Now()
+	// …
+		requests.Add(1)
+		if time.Since(started) >= *failAfter && rand.Float64() < *failRate {
+			errs.Add(1)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+	// …
+	// GET /stats: "REQUESTS ERRORS" since this instance started, for the deploy to judge it by.
+	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%d %d\n", requests.Load(), errs.Load())
+	})
+```
+
+<details>
+<summary>app/main.go in full (84 lines)</summary>
+
+```go title="app/main.go"
+// app is S31's stand-in service, plus two things for S33: it counts its own
+// requests and errors (GET /stats), and -failafter delays its -fail behaviour,
+// like a bug that only shows up after a while.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:9001", "listen on `host:port`")
+	version := flag.String("version", "v1", "version to report")
+	failRate := flag.Float64("fail", 0, "fraction of requests to / that get a 500")
+	startup := flag.Duration("startup", 0, "time before it starts listening (a slow start, like a JVM)")
+	drain := flag.Duration("drain", 0, "after SIGTERM, report unhealthy for this long before shutting down")
+	failAfter := flag.Duration("failafter", 0, "only start failing requests this long after starting")
+	flag.Parse()
+	log.SetFlags(log.Ltime | log.Lmicroseconds)
+	log.SetPrefix(fmt.Sprintf("%s %s ", *version, *addr))
+
+	var draining atomic.Bool
+	var requests, errs atomic.Int64
+	started := time.Now()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Version", *version)
+		time.Sleep(20 * time.Millisecond) // some work
+		requests.Add(1)
+		if time.Since(started) >= *failAfter && rand.Float64() < *failRate {
+			errs.Add(1)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprintf(w, "hello from %s\n", *version)
+	})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if draining.Load() {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, "ok")
+	})
+	// GET /stats: "REQUESTS ERRORS" since this instance started, for the deploy to judge it by.
+	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%d %d\n", requests.Load(), errs.Load())
+	})
+	srv := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	log.Printf("starting (%s)", *startup)
+	time.Sleep(*startup) // the port stays closed while we "start", as a JVM's does
+	go func() {
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+	log.Print("listening")
+	<-ctx.Done()
+
+	// Fail health checks first, so the proxy stops sending new requests here,
+	// then stop accepting and finish what's in flight.
+	draining.Store(true)
+	log.Printf("draining for %s", *drain)
+	time.Sleep(*drain)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Print(err)
+	}
+	log.Print("stopped")
+}
+```
+
+</details>
+
+`lab.sh` reuses S31's `deploy.sh`, and replaces its `stop` with one that won't wait forever:
+
+```bash title="lab.sh"
+#!/bin/bash
+# lab.sh: S33's helpers. Source it: . ~/s33/lab.sh
+# shellcheck source=../s31/deploy.sh
+. ~/s31/deploy.sh
+S31=~/s33 # deploy.sh's functions read $S31 when they run
+mkdir -p "$S31/run" "$S31/logs"
+
+# stop PORT: SIGTERM, and SIGKILL if it hasn't exited 10 s later (podman stop's rule, and
+# Kubernetes' default grace period is 30 s). Replaces deploy.sh's stop, which waits forever.
+stop() {
+  local pid i
+  pid=$(cat "$S31/run/$1.pid") || return
+  kill -TERM "$pid"
+  for ((i = 0; i < 100; i++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill -KILL "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null # reap it if it's our child (and keep bash's "Killed" notice quiet)
+  while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+  rm -f "$S31/run/$1.pid"
+}
+
+# serve VERSION: three instances of VERSION on 9001-9003 behind Caddy.
+serve() {
+  local port
+  for port in 9001 9002 9003; do start "$1" "$port" -drain 2s; done
+  for port in 9001 9002 9003; do healthy "$port"; done
+  proxy 9001 9002 9003
+}
+```
+
+The deploy is `ship.sh`: a canary, a health-gated roll, and a bake. Each gate that fails calls `rollback`, which puts the old version back wherever the new one runs and exits 1, the way a failed CI step does:
+
+```bash title="ship.sh"
+#!/bin/bash
+# ship.sh OLD NEW [FLAGS...]: replace OLD with NEW on 9001-9003, behind three gates.
+# Any gate that fails puts OLD back, with no human involved.
+#   1. health: each new instance must pass /health within HEALTH_WAIT seconds
+#   2. canary: one NEW instance (9004) gets 1 request in 10 for CANARY seconds; its error
+#      rate may exceed the old instances' by at most MAX_PCT points, over at least MIN_REQ requests
+#   3. bake:   after the roll, NEW everywhere is watched for BAKE seconds by the same rule,
+#      against the canary's baseline
+# shellcheck source=lab.sh
+. ~/s33/lab.sh
+t0=${T0:-$t0} # run.sh passes its start time, so times match loadgen's seconds
+old=$1 new=$2
+shift 2
+HEALTH_WAIT=${HEALTH_WAIT:-10} CANARY=${CANARY:-8} BAKE=${BAKE:-8} MAX_PCT=${MAX_PCT:-5} MIN_REQ=${MIN_REQ:-30}
+rolled=() # ports already running NEW
+
+# healthy_within PORT: like healthy, but give up after HEALTH_WAIT seconds.
+healthy_within() {
+  local end=$((SECONDS + HEALTH_WAIT))
+  until curl -fs -o /dev/null "http://127.0.0.1:$1/health"; do
+    ((SECONDS < end)) || return 1
+    sleep 0.2
+  done
+}
+
+# count PORTS...: total "REQUESTS ERRORS" across these instances.
+count() {
+  local port r e req=0 err=0
+  for port in "$@"; do
+    read -r r e < <(curl -fs "http://127.0.0.1:$port/stats") || continue
+    req=$((req + r)) err=$((err + e))
+  done
+  echo "$req $err"
+}
+
+# verdict NAME REQ ERR BASE_REQ BASE_ERR: pass if NAME's error rate is within MAX_PCT
+# points of the baseline's. Rates in tenths of a percent, to stay in integer arithmetic.
+verdict() {
+  local name=$1 req=$2 err=$3 breq=$4 berr=$5 rate base
+  if ((req < MIN_REQ)); then
+    at "$name: only $req requests, need $MIN_REQ"
+    return 1
+  fi
+  rate=$((err * 1000 / req)) base=$((breq ? berr * 1000 / breq : 0))
+  at "$name: $err/$req errors ($((rate / 10)).$((rate % 10))%), baseline $berr/$breq ($((base / 10)).$((base % 10))%)"
+  ((rate <= base + MAX_PCT * 10))
+}
+
+# rollback REASON: drop the canary and put OLD back wherever NEW runs.
+rollback() {
+  local port
+  at "ROLLBACK: $*"
+  proxy 9001 9002 9003
+  [[ -e ~/s33/run/9004.pid ]] && stop 9004
+  for port in "${rolled[@]}"; do
+    stop "$port"
+    start "$old" "$port" -drain 2s
+    healthy "$port"
+  done
+  at "rolled back to $old"
+  exit 1
+}
+
+# Gate 1 + 2: the canary.
+at "canary: $new on 9004"
+start "$new" 9004 -drain 2s "$@"
+healthy_within 9004 || rollback "canary not healthy after ${HEALTH_WAIT}s"
+read -r breq0 berr0 < <(count 9001 9002 9003)
+proxy 9001=3 9002=3 9003=3 9004=1
+sleep "$CANARY"
+read -r creq cerr < <(count 9004)
+read -r breq berr < <(count 9001 9002 9003)
+verdict "canary" "$creq" "$cerr" $((breq - breq0)) $((berr - berr0)) || rollback "canary failed"
+
+# Roll: replace OLD one instance at a time, each health-gated; then drop the canary.
+for port in 9001 9002 9003; do
+  at "roll: $new on $port"
+  stop "$port"
+  start "$new" "$port" -drain 2s "$@"
+  rolled+=("$port")
+  healthy_within "$port" || rollback "$new on $port not healthy after ${HEALTH_WAIT}s"
+done
+proxy 9001 9002 9003
+stop 9004
+
+# Gate 3: bake.
+at "bake: watching $new for ${BAKE}s"
+read -r req0 err0 < <(count 9001 9002 9003)
+sleep "$BAKE"
+read -r req err < <(count 9001 9002 9003)
+verdict "bake" $((req - req0)) $((err - err0)) "$breq" "$berr" || rollback "bake failed"
+at "shipped $new"
+```
+
+`run.sh` starts three v1 instances, starts `loadgen`, and runs `ship.sh v1 v2 [flags]` two seconds in:
+
+```bash title="run.sh"
+#!/bin/bash
+# run.sh SECONDS NEW [FLAGS...]: v1 serving, then ship.sh v1 NEW under load.
+# shellcheck source=lab.sh
+. ~/s33/lab.sh
+secs=$1
+shift
+cleanup
+serve v1
+t0=$(date +%s%N)
+( sleep 2; T0=$t0 bash ~/s33/ship.sh v1 "$@"; echo "ship.sh exit $?" ) &
+deploy=$!
+~/s31/loadgen/loadgen -d "${secs}s"
+wait "$deploy"
+cleanup
+```
+
+First, a v2 with nothing wrong with it:
+
+```
+$ bash run.sh 30 v2
+[deploy  2.0s] canary: v2 on 9004
+[deploy 10.1s] canary: 0/40 errors (0.0%), baseline 0/364 (0.0%)
+[deploy 10.1s] roll: v2 on 9001
+[deploy 12.2s] roll: v2 on 9002
+[deploy 14.3s] roll: v2 on 9003
+[deploy 18.6s] bake: watching v2 for 8s
+[deploy 26.7s] bake: 0/402 errors (0.0%), baseline 0/464 (0.0%)
+[deploy 26.7s] shipped v2
+ship.sh exit 0
+  0s  ok  49 v1=49              failed   0 
+  2s  ok  50 v1=46 v2=4         failed   0 
+  3s  ok  50 v1=45 v2=5         failed   0 
+  4s  ok  50 v1=45 v2=5         failed   0 
+  5s  ok  50 v1=45 v2=5         failed   0 
+  6s  ok  50 v1=45 v2=5         failed   0 
+  7s  ok  50 v1=45 v2=5         failed   0 
+  8s  ok  50 v1=45 v2=5         failed   0 
+  9s  ok  50 v1=45 v2=5         failed   0 
+ 10s  ok  50 v1=45 v2=5         failed   0 
+ 11s  ok  50 v1=37 v2=13        failed   0 
+ 12s  ok  50 v1=35 v2=15        failed   0 
+ 13s  ok  50 v1=17 v2=33        failed   0 
+ 14s  ok  50 v1=15 v2=35        failed   0 
+total: 1499 ok, 0 failed
+```
+
+(Seconds in which all 50 requests succeeded on one version are cut, here and below; the total includes them.) The canary got 40 requests in 8 s with no errors. v1 served 364 over the same seconds with no errors either, so the canary passed. The roll took 2.1 s per instance, the drain from S31. The bake watched all three v2 instances for 8 s, 402 requests with no errors, and the script printed `shipped v2` and exited 0. **0 failed requests**, and nobody looked at anything.
+
+## Brick 2 · A health gate with a deadline
+
+S31's `healthy` waits until `/health` answers, however long that takes. A deploy can't: a version that never becomes healthy would hang it forever, with half the old instances already gone. `healthy_within` gives up after `HEALTH_WAIT` seconds (10 by default), and the canary goes first, so a broken start costs nothing. Here v2 takes 30 s to start:
+
+```
+$ bash run.sh 26 v2 -startup 30s
+[deploy  2.0s] canary: v2 on 9004
+[deploy 11.8s] ROLLBACK: canary not healthy after 10s
+[deploy 22.4s] rolled back to v1
+ship.sh exit 1
+  0s  ok  49 v1=49              failed   0 
+total: 1299 ok, 0 failed
+```
+
+The gate gave up at 11.8 s, and the rollback took another 10.6 s. No request failed: the canary never got any traffic, because Caddy only sends to an instance after a `proxy` call names it, and the script never reached that line. The rollback took that long because of the canary's log:
+
+```
+$ tail -1 logs/9004.log
+v2 127.0.0.1:9004 18:49:27.309273 starting (30s)
+```
+
+There's no `stopped` line. The app sets up its SIGTERM handler, then sleeps through its "startup", and only reads the signal once it's running. So the SIGTERM was noted and ignored, and `stop` sent SIGKILL 10 s later. Without that limit (S31's `stop`), this deploy would never have finished.
+
+The deadline is a guess you have to get right. If it's shorter than a healthy start, every deploy rolls back with nothing wrong, and people learn to ignore the gate. If it's much longer, a broken version holds up the deploy for that long. For Dristi, it's the JVM's real startup time on the server (Spring Boot's `Started … in N seconds` log line) with a margin. Kubernetes has the same setting for a whole rollout, `progressDeadlineSeconds`, in phase 7.
+
+## Brick 3 · A canary judged by numbers
+
+The SRE workbook's definition: "We define canarying as a partial and time-limited deployment of a change in a service and its evaluation. This evaluation helps us decide whether or not to proceed with the rollout." The evaluation is the gate. Three choices make it fair.
+
+**What to measure.** The workbook: "our best metrics are likely the HTTP return codes and latency of response because their degradation most closely maps to an actual problem that impacts users." Here it's 500s, counted by each instance itself. A user's 404 isn't the code's fault; a 500 is.
+
+**What to compare it with.** Not v1's numbers from yesterday: "Because time is one of the biggest sources of change in observed metrics, it is difficult to assess degradation of performance with before/after evaluation." `ship.sh` compares the canary with the old instances, the **control**, over the same 8 seconds and the same traffic: it reads v1's counters before and after the window and subtracts. The canary may be worse than the control by at most `MAX_PCT` points (5).
+
+**How much evidence.** "Terminating a canary deployment after receiving just a handful of queries doesn’t provide a useful signal". Below `MIN_REQ` (30) requests, `verdict` fails rather than guess: two requests with one error is "50%". (`MIN_REQ` also catches a canary that got no traffic at all, from a broken proxy config, say. A canary that passes because nothing reached it is worse than none.)
+
+Now a v2 that fails one request in five:
+
+```
+$ bash run.sh 16 v2 -fail 0.2
+[deploy  2.0s] canary: v2 on 9004
+[deploy 10.1s] canary: 9/40 errors (22.5%), baseline 0/363 (0.0%)
+[deploy 10.1s] ROLLBACK: canary failed
+[deploy 12.2s] rolled back to v1
+ship.sh exit 1
+  0s  ok  49 v1=49              failed   0 
+  2s  ok  50 v1=46 v2=4         failed   0 
+  3s  ok  48 v1=45 v2=3         failed   2 v2:500=2
+  4s  ok  49 v1=45 v2=4         failed   1 v2:500=1
+  5s  ok  48 v1=45 v2=3         failed   2 v2:500=2
+  6s  ok  49 v1=45 v2=4         failed   1 v2:500=1
+  7s  ok  50 v1=45 v2=5         failed   0 
+  8s  ok  48 v1=45 v2=3         failed   2 v2:500=2
+  9s  ok  49 v1=45 v2=4         failed   1 v2:500=1
+ 10s  ok  50 v1=49 v2=1         failed   0 
+total: 790 ok, 9 failed
+```
+
+9 errors in 40 requests (22.5%) against 0 in 363: the canary failed, and v1 was everywhere again 2.1 s later. Nine users got a 500; with S31's blue-green, every user would have been on v2, about 80 failures in the same 8 seconds. The thresholds are a trade: 5 points over 40 requests catches a 20% bug easily, but a 2% bug would usually pass. Catching small regressions takes more traffic or a longer canary, which is time added to every deploy.
+
+<Think id="pf-s33-think-base" prompt="Why compare the canary against the control's error rate at all, instead of a fixed rule like 'fail above 5% errors'? Think of a day when the database is struggling." revealLabel="Check">
+On a bad day for a dependency, v1 itself might be failing 8% of requests. A fixed 5% rule would roll back every deploy that day, including a fix for the very problem. Comparing with the control asks the real question: is the *new version* worse than what's already running, under the same conditions? The workbook adds a caution in the other direction: imperfect isolation means a bad canary can hurt the control too, so also check absolute limits ("such as defined SLOs").
+</Think>
+
+## Brick 4 · A bake for slow bugs
+
+Some bugs need time: a cache that fills, a connection pool that leaks, a job that runs once a minute. This v2 serves perfectly for its first 10 seconds, then fails half its requests:
+
+```
+$ bash run.sh 36 v2 -fail 0.5 -failafter 10s
+[deploy  2.0s] canary: v2 on 9004
+[deploy 10.1s] canary: 0/40 errors (0.0%), baseline 0/363 (0.0%)
+[deploy 10.1s] roll: v2 on 9001
+[deploy 12.2s] roll: v2 on 9002
+[deploy 14.3s] roll: v2 on 9003
+[deploy 18.6s] bake: watching v2 for 8s
+[deploy 26.7s] bake: 53/403 errors (13.1%), baseline 0/464 (0.0%)
+[deploy 26.7s] ROLLBACK: bake failed
+[deploy 33.1s] rolled back to v1
+ship.sh exit 1
+  0s  ok  49 v1=49              failed   0 
+  2s  ok  50 v1=46 v2=4         failed   0 
+  3s  ok  50 v1=45 v2=5         failed   0 
+  4s  ok  50 v1=45 v2=5         failed   0 
+  5s  ok  50 v1=45 v2=5         failed   0 
+  6s  ok  50 v1=45 v2=5         failed   0 
+  7s  ok  50 v1=45 v2=5         failed   0 
+  8s  ok  50 v1=45 v2=5         failed   0 
+  9s  ok  50 v1=45 v2=5         failed   0 
+ 10s  ok  50 v1=45 v2=5         failed   0 
+ 11s  ok  50 v1=37 v2=13        failed   0 
+ 12s  ok  40 v1=35 v2=5         failed  10 v2:500=10
+ 13s  ok  42 v1=17 v2=25        failed   8 v2:500=8
+ 14s  ok  45 v1=15 v2=30        failed   5 v2:500=5
+ 15s  ok  46 v2=46              failed   4 v2:500=4
+ 16s  ok  46 v2=46              failed   4 v2:500=4
+ 22s  ok  45 v2=45              failed   5 v2:500=5
+ 23s  ok  41 v2=41              failed   9 v2:500=9
+ 24s  ok  37 v2=37              failed  13 v2:500=13
+ 25s  ok  36 v2=36              failed  14 v2:500=14
+ 26s  ok  33 v2=33              failed  17 v2:500=17
+ 27s  ok  24 v2=24              failed  26 v2:500=26
+ 28s  ok  25 v2=25              failed  25 v2:500=25
+ 29s  ok  29 v1=7 v2=22         failed  21 v2:500=21
+ 30s  ok  36 v1=24 v2=12        failed  14 v2:500=14
+ 31s  ok  45 v1=32 v2=13        failed   5 v2:500=5
+total: 1619 ok, 180 failed
+```
+
+(Cut as before.) The canary passed with 0 of 40: it was judged at 8 s of uptime, before the bug existed. The roll went ahead, and the **bake** caught it: 53 of 403 requests failed (13.1%), against v1's 0 of 464, and the script rolled back.
+
+The 180 failed requests came from three places, and each one teaches something:
+
+| Seconds | Failed | Where from |
+|---|---|---|
+| 12–16 | 31 | the canary, now past 10 s of uptime, still in the pool during the roll |
+| 22–26 | 58 | the rolled instances, each reaching 10 s of uptime during the bake |
+| 27–31 | 91 | the rollback itself: a roll back, one instance at a time, while v2 kept failing |
+
+Half the damage happened **after** the decision, while the rollback rolled. Rolling back a rolling deploy is another rolling deploy. With S31's blue-green, the old version would still have been running, and the rollback a single `caddy reload`. That's the strongest argument for blue-green in an automatic deploy: the gate's decision takes effect at once.
+
+The canary's first failures, at 12 s, also show a gap in `ship.sh`: once the canary passed, nobody watched it again. A tighter script keeps checking the canary during the roll, or makes the canary window longer than the slowest bug it should catch. The workbook's advice on duration: "It should be sizeable and last long enough to be representative of the overall deployment." Every second added there is added to every deploy, so teams pick the windows from the bugs they've actually had.
+
+<Think id="pf-s33-think-bg" prompt="Redesign ship.sh's roll as blue-green (S31): green v2 on 9011-9013 beside blue v1. Where do the gates go, and how many of scenario D's 180 failures would you expect?" revealLabel="Check">
+Start green; the **health gate** applies to all three green instances before any traffic (a broken start costs nothing, as now). The **canary** can be green taking one request in ten, via weights across blue and green, judged against blue. Then switch all traffic to green and **bake**, keeping blue running. A failed bake is one reload back to blue. In scenario D: the canary failures in seconds 12–16 depend on how long the canary runs, the bake would still see green fail from 10 s of uptime, but the 91 failures during the rollback roll mostly disappear, because switching back takes a tenth of a second. The cost is running six instances until the bake passes.
+</Think>
+
+### What a gate can't undo
+
+`rollback` puts the old **code** back. It can't undo a migration (S32): a v2 that ran a one-step schema change leaves v1 broken, and the automatic rollback then breaks everything, automatically. So an automated deploy only ships migrations that keep the previous version working, the expand steps, and the contract runs as its own later release, after the bake has passed. The same goes for anything else v2 changed outside itself: messages sent, files written, external APIs called.
+
+## 📖 Primary source
+
+Alec Warner and Štěpán Davidovič, [*Canarying Releases*](https://sre.google/workbook/canarying-releases/), chapter 16 of Google's *The Site Reliability Workbook*. About 40 minutes. Read especially *Release Engineering Principles*, *Before/After Evaluation Is Risky*, *Selecting and Evaluating Metrics* and *Choosing a Canary Population and Duration*, and compare each with a line of `ship.sh`.
+
+## Hands-on
+
+<Steps>
+
+1. In `~/s33`, copy S31's app, add `/stats` and `-failafter`, write `lab.sh`, `ship.sh` and `run.sh`, `shellcheck -x` them, and run the good v2. Then run `ship.sh v1 v2` again with nothing wrong and `MIN_REQ=100`. What happens, and why?
+
+2. Run the slow start (`-startup 30s`). Then fix the app so SIGTERM during startup exits at once (hint: `select` on `ctx.Done()` and `time.After(*startup)`), rebuild, and run again. How long does the rollback take now?
+
+3. Run `-fail 0.2`, then `-fail 0.05`, then `-fail 0.02`, three times each. Which ones does the canary catch? Change `CANARY` and `MAX_PCT` until `-fail 0.05` is caught every time, and note what it costs every deploy.
+
+4. Run the slow bug (`-fail 0.5 -failafter 10s`) and count the failures by phase yourself. Then add a check of the canary (9004) to the roll loop: after each instance, `verdict` the canary's numbers so far. Run it again. How many failures now?
+
+5. Change `rollback` in a copy of `ship.sh` so v2 is judged as blue-green: keep v1 running on 9001–9003, roll v2 onto 9011–9013, switch with `proxy`, bake, and switch back on failure. Run scenario D and compare the totals.
+
+6. Make v1 itself fail 3% (`serve` with `-fail 0.03` in `run.sh`), and ship a v2 with `-fail 0.03` too. Does the canary pass? Then try the same with a fixed rule (fail above 2% errors, no baseline). Which is right?
+
+7. For Dristi: write down its health gate (`/actuator/health`, Spring Boot Actuator, which its `application.properties` already configures), `HEALTH_WAIT` from its real startup time, and which number it would judge the canary by. Then check the last ten migrations in its repo: would each be safe under an automatic rollback? S34 puts this together.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="Why does ship.sh compare the canary with the old instances over the same seconds, not with yesterday's error rate?"
+  options={[
+    'Yesterday\'s numbers are not kept by the app between restarts',
+    'Conditions change over time; only the same seconds compare fairly',
+    'The old instances are faster, so their numbers arrive first',
+  ]}
+  answer={1}
+>
+Traffic, dependencies and load all change with time, so a before/after comparison can blame the new version for a bad hour, or miss a real regression on a quiet one. The control, the old version serving the same traffic at the same moment, has faced exactly the same conditions.
+</Quiz>
+
+<Quiz
+  question="HEALTH_WAIT is 10 s, and a healthy new version of the app takes 25 s to start. What happens on each deploy?"
+  options={[
+    'The deploy waits the 25 s anyway, since the app is healthy',
+    'Users get errors for 15 s before the instance is ready',
+    'It rolls back every time, with nothing wrong with the version',
+  ]}
+  answer={2}
+>
+The gate gives up at 10 s and rolls back. Nothing reaches users (the canary has no traffic yet), but nothing ships either, and a gate that always fails gets switched off. The deadline must be longer than a healthy start, with a margin.
+</Quiz>
+
+<Quiz
+  question="The canary passed, and the bake failed. What does that say about the bug?"
+  options={[
+    'It needed more time or traffic than the canary window gave it',
+    'The canary instance was a different build from the rolled ones',
+    'The bake is too strict and should use the canary thresholds',
+  ]}
+  answer={0}
+>
+Same build, same thresholds: what changed was time and load. The bug showed after 10 s of uptime, and the canary was judged at 8 s. A longer canary window, or watching the canary during the roll, would have caught it earlier and with fewer failures.
+</Quiz>
+
+<Quiz
+  question="Why does ship.sh refuse to judge a canary that got fewer than MIN_REQ requests?"
+  options={[
+    'Caddy needs a minimum number of requests before it routes',
+    'A rate from a handful of requests is mostly noise',
+    'The app only reports its stats after 30 requests',
+  ]}
+  answer={1}
+>
+With 2 requests, one error is 50%, and none is 0%: neither says much. Requiring a minimum sample keeps the decision from being luck, and also fails safe when the canary got no traffic at all.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s33-teachback" prompt="Explain to a teammate, in 5–6 sentences, how a deploy can roll itself back safely, using: gate, health deadline, grace period, canary, control, minimum sample, bake, rollback speed, migrations." revealLabel="Compare with a model answer">
+*Model answer:* An automated deploy is a sequence of gates, each a check with a deadline and a threshold, and any failing gate puts the old version back and exits non-zero. The first gate waits for the new version's health check, but only up to a deadline set a little above a healthy start, and stopping it uses a grace period followed by SIGKILL, so nothing hangs. Then a canary takes a small share of traffic, and its error rate is compared with the control, the old version over the same seconds, with a minimum number of requests so the decision isn't noise. After the roll, a bake watches the new version everywhere, for bugs that need time or load to appear. How fast the rollback takes effect matters as much as the decision, which favours blue-green, where switching back is one reload. And the rollback only covers code, so an automated deploy ships only migrations the previous version can live with.
+</Think>
+
+**Next:** S34, review #5 and the junior milestone: a zero-downtime deploy of Dristi that rolls itself back when the new version fails its health check.
