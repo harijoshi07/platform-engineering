@@ -1,0 +1,105 @@
+---
+title: 'Sheet · Containers'
+description: "Phase 4 on one page: namespaces, cgroup v2 files, the OCI image format and overlayfs, what a runtime does in order, PID 1 and signals, and image and runtime hygiene."
+sidebar:
+  label: 'Sheet · Containers'
+  order: 29
+---
+
+From sessions [S23](../s23-namespaces/) to [S27](../s27-image-hygiene/). Fedora 45, cgroup v2, podman 6 (rootless unless `sudo`).
+
+## A container is (S23–S26)
+
+A process with **namespaces** (what it can see) + a **cgroup** (what it can use) + an **image's files as `/`** + fewer **privileges**. No other kernel object called "container" exists.
+
+## Namespaces (S23)
+
+| Namespace | Isolates | By hand |
+|---|---|---|
+| UTS | hostname | `unshare --uts` |
+| PID | process IDs; first process is PID 1 | `unshare --pid --fork --mount-proc` |
+| mount | mount table (so `/` can differ) | `unshare --mount` |
+| network | interfaces, routes, ports; new one has `lo` only, down | `unshare --net`; veth: `ip link add a type veth peer name b; ip link set b netns PID` |
+| IPC | System V IPC, POSIX queues | `unshare --ipc` |
+| cgroup | which cgroup looks like `/` | `unshare --cgroup` |
+| user | uid/gid mapping (rootless) | `podman unshare cat /proc/self/uid_map` |
+
+See them: `lsns -p PID`, `ls -l /proc/PID/ns`. Enter them: `nsenter -t PID -n ip addr`.
+
+## cgroup v2 (S24)
+
+```bash
+sudo mkdir /sys/fs/cgroup/demo
+echo 100M | sudo tee /sys/fs/cgroup/demo/memory.max
+echo 0 | sudo tee /sys/fs/cgroup/demo/memory.swap.max     # else it swaps instead of dying
+echo "50000 100000" | sudo tee /sys/fs/cgroup/demo/cpu.max  # 0.5 CPU
+echo $$ | sudo tee /sys/fs/cgroup/demo/cgroup.procs        # move this shell in
+```
+
+| Read | Tells you |
+|---|---|
+| `memory.current`, `memory.peak` | usage now, highest so far |
+| `memory.events` | `max` (hit the limit), `oom_kill` (killed) |
+| `cpu.stat` | `usage_usec`, `nr_throttled`, `throttled_usec` |
+| `cgroup.procs` | PIDs inside |
+
+OOM kill = SIGKILL = exit **137**. Same files from `systemd-run -p MemoryMax=…` and `podman run --memory … --cpus …`.
+
+## Images (S25)
+
+Tag → **index** (per platform) → **manifest** (config + layers, by sha256 of bytes) → **config** (`Env`, `Entrypoint`, `Cmd`, `User`, `WorkingDir`, `diff_ids` = sha256 of *uncompressed* layers). Layers only add; a delete is a whiteout `.wh.NAME` (opaque dir: `.wh..wh..opq`).
+
+```bash
+podman save --format oci-dir -o DIR IMAGE        # the layout on disk
+podman image inspect --format '{{json .Config}}' IMAGE
+C=$(podman create IMAGE); podman export $C | sudo tar x -C rootfs; podman rm $C
+```
+
+Overlayfs: `mount -t overlay overlay -o lowerdir=TOP:…:BOTTOM,upperdir=U,workdir=W MERGED`. Writes → `upper` (copy-up of the whole file first); deletes → char device 0/0 in `upper`.
+
+## A runtime, in order (S26)
+
+Parent: cgroup dir + `memory.max`, `memory.swap.max`, `cpu.max` → re-exec `/proc/self/exe child` with `Cloneflags` (UTS, PID, NS, NET, IPC, CGROUP) and `CgroupFD` (born inside the cgroup) → wait → report → `rmdir` cgroup.
+
+Child (PID 1): hostname → `/` `MS_PRIVATE|MS_REC` → overlay on `merged` → `pivot_root(merged, merged/.oldroot)`, `chdir /`, unmount `/.oldroot` (`MNT_DETACH`) → `/proc`, tmpfs `/dev` + `mknod` null 1,3 · zero 1,5 · random 1,8 · urandom 1,9 → ro `/sys` + ro `cgroup2` at `/sys/fs/cgroup` → `lo` up → `setgroups`, `setgid`, `setuid` → `execve` the command.
+
+A real runtime also: seccomp filter, capability drop (11 kept for root), `/dev/pts`, `/dev/shm`, masked paths (`/proc/kcore` → `/dev/null`), read-only `/proc/sys`, a user namespace (rootless).
+
+## PID 1 (S23, S26)
+
+| | PID 1 of a namespace |
+|---|---|
+| signals | only those it has a **handler** for; SIGKILL/SIGSTOP from the parent namespace always |
+| `podman stop` | SIGTERM, wait 10 s, SIGKILL → "stop takes exactly 10 s" = no handler |
+| orphans | adopted by PID 1, which must `wait()` for them, or they stay **zombies** (`Z`, `<defunct>`) |
+| fix | handle SIGTERM in the app (S19), or `--init` (catatonit, tini) |
+
+Exit codes: `128 + signal` (137 KILL, 143 TERM); 127 command not found.
+
+## Image hygiene (S27)
+
+```dockerfile
+FROM docker.io/library/golang:1.27 AS build
+WORKDIR /src
+COPY go.mod ./
+COPY cmd ./cmd
+RUN CGO_ENABLED=0 go build -trimpath -ldflags=-s -o /server ./cmd/server
+
+FROM scratch                      # or gcr.io/distroless/static (CA certs, tzdata, nonroot)
+COPY --from=build /server /server
+USER 10001                        # numeric, so runAsNonRoot can check it
+ENTRYPOINT ["/server"]
+```
+
+- `.containerignore` for the build context; never `COPY` a secret (a later `rm` leaves it in the layer). Build secrets: `RUN --mount=type=secret,id=X` + `podman build --secret id=X,src=FILE`.
+- Pin bases by digest, rebuild on a schedule, not only on code changes.
+- Debug a shell-less container: `podman run --rm --pid container:C --network container:C alpine …`.
+- Run with less: rootless; `--user`; `--cap-drop=all`; `--read-only` (podman adds tmpfs `/tmp`, `/run`).
+
+| Scan | Command |
+|---|---|
+| vulnerabilities | `trivy image --image-src podman --scanners vuln IMAGE` |
+| CI gate | `--severity HIGH,CRITICAL --ignore-unfixed --exit-code 1` |
+| secrets in layers | `--scanners secret` |
+
+Read findings by status: `fixed` (upgrade), `affected` (no fix yet), `will_not_fix`. Ask "is it reachable?" (kernel headers in a build image: no). The cheapest fix is not shipping the package.

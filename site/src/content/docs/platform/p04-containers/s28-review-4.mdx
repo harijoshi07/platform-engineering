@@ -1,0 +1,187 @@
+---
+title: 'S28 · Review #4 and the phase 4 gate'
+description: "A cumulative check of sessions 23 to 27 from memory, mixed questions, a teach-back of podman run syscall by syscall, and the phase 4 gate: teach box to run OCI images with layers, whiteouts, config, networking and an init, then trace crun and explain every line it does that box doesn't."
+sidebar:
+  label: 'S28 · Review #4 + gate'
+  order: 28
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: review ≈1 h · the gate in its own sittings (expect 6–10 h)">
+**recall without notes** → **mixed questions** → **teach-back and retro** → **the gate**. Win: your own runtime runs the images you built in S27, straight from an OCI layout, and you can read a real runtime's system calls and say what each one is for. The [containers sheet](../sheet-containers/) is the one page to keep.
+</Aside>
+
+<Aside type="note" title="How review works">
+Same as [S22](../../p03-go/s22-review-3/): do the recall boxes **before** opening any session or the sheet, then check, and reread only what you got wrong.
+</Aside>
+
+## Part 1 · Recall, from memory
+
+<Think id="pf-s28-recall-ns" prompt="S23: name the namespaces box creates, what each one isolates, and the one-line command that shows a process's namespaces from the host." revealLabel="Check">
+UTS (hostname), PID (process IDs; the first process is PID 1), mount (the mount table, so `/` can differ), network (interfaces, routes, ports; a new one has only `lo`, down), IPC (System V IPC and POSIX message queues), cgroup (which cgroup looks like the root). Not made by box: user (uid mapping, S27's rootless podman) and time. From the host: `sudo lsns -p PID`, or `ls -l /proc/PID/ns`.
+</Think>
+
+<Think id="pf-s28-recall-cg" prompt="S24: the three files box writes to limit a container, what happens when each limit is hit, and where you read that it happened." revealLabel="Check">
+`memory.max`: past it, the kernel reclaims, and when it can't, the OOM killer kills a process in the cgroup (SIGKILL, exit 137); `memory.events` counts `oom_kill`. `memory.swap.max` = 0: without it the excess goes to swap and nothing is killed (S24's 900 MB). `cpu.max` = "quota period": the cgroup gets `quota` µs of CPU per `period` µs, then waits; `cpu.stat` counts `nr_throttled`. Nothing is killed for CPU, it's only slowed.
+</Think>
+
+<Think id="pf-s28-recall-img" prompt="S25: from a tag to a running root filesystem: which JSON documents, in which order, what's named by which hash, and what overlayfs does with the layers." revealLabel="Check">
+Tag → **index** (one manifest per platform) → **manifest** (a config and a list of layers, each by the SHA-256 of its bytes, usually gzip-compressed) → **config** (Env, Cmd, User, WorkingDir, and `diff_ids`: the hashes of the *uncompressed* layer tars). Each layer is unpacked into its own directory, OCI whiteouts (`.wh.NAME`) becoming overlayfs whiteouts (character device 0/0). Overlayfs stacks them read-only as `lowerdir`, top layer first, with an empty `upperdir` for the container's writes.
+</Think>
+
+<Think id="pf-s28-recall-box" prompt="S26: list, in order, what box's child does between starting and running the command, and say why the order of the last three matters." revealLabel="Check">
+Set the hostname; make `/` private (recursively); mount the overlay on `merged`; `pivot_root` into it and unmount the old root; mount `/proc`, a tmpfs `/dev` with four device nodes, read-only `/sys` and the cgroup; bring `lo` up; drop groups, set gid, set uid; `exec` the command. Order at the end: `Setgroups` and `Setgid` need root, so they must come before `Setuid`; and the `exec` comes last so the command, not box, is PID 1.
+</Think>
+
+<Think id="pf-s28-recall-hyg" prompt="S27: four changes that took the S19 server from 1.04 GB with 2,965 known vulnerabilities to 5.5 MB with none, and two runtime flags that take privileges away." revealLabel="Check">
+A multi-stage build (the Go toolchain stays in the build stage); `FROM scratch` for the final stage (a static binary needs nothing else); `COPY` only what the build needs instead of `COPY . .`; `USER 10001`. At run time: `--cap-drop=all` (no capabilities, even as root) and `--read-only` (no changes to the image's files). Running rootless adds a user namespace, so even container root is you on the host.
+</Think>
+
+## Part 2 · Mixed questions
+
+<Quiz
+  question="sudo unshare --pid sh (no --fork): the shell starts, but its first command fails with 'Cannot allocate memory'. Why?"
+  options={[
+    'The first child became PID 1 and has exited',
+    'The new namespace has no memory cgroup yet',
+    'unshare ran out of PIDs in the new namespace',
+  ]}
+  answer={0}
+>
+`unshare(CLONE_NEWPID)` puts the caller's *children* in the new namespace. The first one, run for the first command, became PID 1; when it exited, the namespace was finished and no new process can be created in it (ENOMEM). `--fork` makes unshare's child the shell, which then stays as PID 1.
+</Quiz>
+
+<Quiz
+  question="A cgroup has memory.max = 100M and the default swap settings. A process allocates 900 MB and keeps running. Why?"
+  options={[
+    'memory.max only counts the file cache, not anon',
+    'The OOM killer skips processes started as root',
+    'The excess went to swap: memory.swap.max was not 0',
+  ]}
+  answer={2}
+>
+`memory.max` limits RAM; above it the kernel swaps the cgroup's memory out, and swap has its own limit, `memory.swap.max`, unlimited by default. Set it to 0 for a prompt OOM kill, which is what Kubernetes gives workloads by default.
+</Quiz>
+
+<Quiz
+  question="In a running container, rm /etc/hostname deletes a file that came from the image. What appears in the overlay's upper directory?"
+  options={[
+    'Nothing: the file is removed from its image layer',
+    'A character device 0/0 named hostname',
+    'A file named .wh.hostname, as in the image format',
+  ]}
+  answer={1}
+>
+Lower layers are never changed. Overlayfs records the deletion as a whiteout in `upper`, a character device with device number 0/0. `.wh.hostname` is the *image* format's spelling of the same thing, converted when a layer is unpacked.
+</Quiz>
+
+<Quiz
+  question="Your runtime sets memory.max to 512M, yet the JVM inside picks a 1.2 GB maximum heap. What's the most likely cause?"
+  options={[
+    'MaxRAMPercentage is ignored inside containers',
+    'The JVM reads memory.max only after it starts',
+    'No cgroup is visible inside, so it uses host RAM',
+  ]}
+  answer={2}
+>
+The JVM finds its limits through `/proc/self/cgroup` and the cgroup2 mount. With no cgroup mount (box's first version, or the S26 demo's `umount`) it falls back to the machine's memory and sizes the heap from that: 60% of 2 GB.
+</Quiz>
+
+<Quiz
+  question="A FROM scratch Go image runs fine but every outbound HTTPS call fails: x509: certificate signed by unknown authority. The fix?"
+  options={[
+    'Add CA certificates, or use distroless/static',
+    'Build with CGO_ENABLED=1 so it uses the libc',
+    'Set USER 0 so the program can read /etc/ssl',
+  ]}
+  answer={0}
+>
+`scratch` has no files at all, including the CA bundle Go looks for in `/etc/ssl/certs`. `COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/` or a `distroless/static` base (which has them) fixes it; the binary itself is fine.
+</Quiz>
+
+<Quiz
+  question="podman stop takes exactly 10 seconds for your container, every time. What does that tell you?"
+  options={[
+    'The program is flushing its buffers before exit',
+    'PID 1 ignored SIGTERM, so SIGKILL came at 10 s',
+    'Podman always waits 10 s for the cgroup to empty',
+  ]}
+  answer={1}
+>
+`podman stop` sends SIGTERM, waits 10 seconds (`-t`), then sends SIGKILL. PID 1 only receives signals it has a handler for, so a program with no SIGTERM handler waits out the timeout. Handle SIGTERM (as S19's server does), or run with `--init`.
+</Quiz>
+
+## Part 3 · Teach-back and retro
+
+<Think id="pf-s28-teachback" prompt="Explain to a new teammate what happens, system call by system call, between podman run --rm alpine:3.22 true and true running, and what happens after it exits. Use: index, manifest, layers, overlay, clone, namespaces, cgroup, mount, root switch, /proc, capabilities, seccomp, execve, PID 1, exit code." revealLabel="Compare with a model answer">
+*Model answer:* podman resolves the tag to an index, picks the manifest for this CPU, downloads the config and any layers it doesn't have, checks each against its digest, and unpacks each into its own directory. For the container it mounts an overlay: the layers as read-only `lowerdir`s, a new empty `upperdir`. It asks systemd for a cgroup with the limits and starts conmon, which runs the OCI runtime, crun. crun `clone`s a child with new UTS, IPC, PID and network namespaces, adds a cgroup namespace, and builds a mount namespace whose root is the overlay; inside it mounts `/proc`, a tmpfs `/dev` with device nodes, `/dev/pts`, `/dev/shm`, `/sys` and the cgroup, and covers sensitive paths like `/proc/kcore` with `/dev/null`. It sets the hostname, installs a seccomp filter that blocks dangerous system calls, drops all but eleven capabilities, sets the user, and `execve`s `true`, which is now PID 1. When `true` exits, the PID namespace ends, conmon records the exit code, podman reports it as its own and, because of `--rm`, unmounts the overlay and deletes the upper directory and the cgroup.
+</Think>
+
+<Think id="pf-s28-retro" prompt="Retro, honestly: which phase 4 session was hardest, which hands-on did you skip, and did your Dristi jar get anywhere in box (S26) or your image scan show anything surprising (S27)?" revealLabel="Done">
+Write it, then say it in the chat too (describe Dristi's errors and findings in your own words; don't paste its logs or your registry path). Ideas that usually stay slippery: why PID 1 ignores signals (S23, S26), why deleting a file doesn't shrink an image (S25), and the difference between container root in rootful and rootless podman (S27).
+</Think>
+
+## Part 4 · The phase 4 gate
+
+### Gate A · box runs images
+
+Extend your S26 box (a copy, in `~/s28/box`) with a second command:
+
+```
+sudo ./box image [flags] OCIDIR [ARGS...]
+```
+
+`OCIDIR` is an OCI image layout, as written by `podman save --format oci-dir -o DIR IMAGE` (S25). Standard library only; you may run the host's `ip` and `nsenter` from the parent for networking.
+
+**What it does.**
+
+1. Read `index.json`, the manifest and the config, checking each against its digest.
+2. Unpack each layer **once** into `/var/lib/box/layers/<digest>` (a cache: a second run unpacks nothing), checking the digest as you go, and refusing a layer that doesn't match without leaving a half-unpacked directory behind. Handle directories, files, symlinks, hard links, owners and modes. Turn `.wh.NAME` into an overlayfs whiteout and `.wh..wh..opq` into an opaque directory (the `trusted.overlay.opaque` xattr). Reject entries that would land outside the layer directory (`../../etc/passwd`).
+3. Mount all layers as overlay `lowerdir`s, top layer first, instead of S26's single rootfs.
+4. Take the command from the config's `Entrypoint` + `Cmd` (`ARGS` replace `Cmd`), the environment from `Env`, the directory from `WorkingDir`, the user from `User` (numeric `uid` or `uid:gid`; a name is an error that says so). `-user`, `-e`, `-mem`, `-cpus` still work and win over the image.
+5. `-net`: a veth pair, host side `10.200.0.1/24`, container side renamed `eth0` with `10.200.0.2/24` and a default route. The child must not start the command until the network is ready (hint: a pipe in `cmd.ExtraFiles`, which the child reads until the parent closes it).
+6. `-init`: box's child stays PID 1, starts the command as a child, passes on SIGTERM, SIGINT and SIGHUP, reaps *every* child that exits, and exits with the command's status.
+7. A SIGTERM or SIGINT sent to box itself goes to the container's PID 1, as with `podman stop`.
+
+**Pass when** each of these does what it says, in the lab VM:
+
+| # | Run | Must see |
+|---|---|---|
+| 1 | `podman save --format oci-dir -o img-web s27-multi`, then `sudo ./box image -net img-web`; in another shell `curl http://10.200.0.2:8080/health`, then `sudo kill -TERM` box's PID | `ok`; the server's shutdown lines; exit 0; `ip link` shows no veth left |
+| 2 | `sudo ./box image ~/s25/layers/oci /bin/sh -c 'ls -l /big; cat /etc/alpine-release'` | `/big: No such file or directory` (the whiteout worked) and the Alpine version |
+| 3 | `sudo ./box image -mem 512M -user 10001 img-jre java -XshowSettings:system -version` (`img-jre` from `eclipse-temurin:25-jre`), with **no** `-e` | `Memory Limit: 512.00M` and the version: `PATH` and `JAVA_HOME` came from the config |
+| 4 | `sudo ./box image -init -cpus 0.5 img-alpine timeout 3 sha256sum /dev/zero` | exits 143 after about 3 s (without `-init`: never, as in S26) |
+| 5 | `sudo ./box image [-init] img-alpine sh -c '(sleep 1 &); exec sleep 3'`, and from the host at 2 s, `ps -o pid,ppid,stat,args --ppid PID` for the container's PID 1 | without `-init` a `Z` zombie `sleep`; with `-init` none, and box says it reaped it |
+| 6 | `sh -c 'exit 7'`; `-mem 32M … tail /dev/zero` | exit 7; exit 137 with `oom_kill 1` |
+| 7 | Change one byte in a layer blob (`dd … conv=notrunc`, as in S25), remove that layer from the cache, run | an error naming the layer; nothing new in the cache |
+| 8 | After all of the above | no `box-*` in `/sys/fs/cgroup` or `/tmp`, no `vbox*` interfaces |
+
+`gofmt` and `go vet` clean. Sketch the parent, the child and the init on paper first; the pipe and the init are where the bugs live.
+
+### Gate B · Read a real runtime
+
+Trace rootful podman starting a container:
+
+```bash
+sudo strace -f -qq -s 100 -o trace.txt \
+  -e trace=clone,clone3,unshare,setns,mount,sethostname,execve,setresuid,setresgid,setgroups,capset,seccomp,mknodat,symlinkat,fsopen,fsconfig,fsmount,move_mount,open_tree,mount_setattr,chdir \
+  podman run --rm --network none alpine:3.22 true
+```
+
+A few hundred lines. Find the `execve` lines first to get the process tree, then follow crun's container process. Explain, quoting the trace lines:
+
+1. **The processes**: which programs run, which is whose child, and why crun runs three times (look at their arguments and at `exec.fifo`).
+2. **Namespaces**: the `clone` flags, the namespace made separately with `unshare`, and how the mount namespace is made. Compare with box's `Cloneflags`.
+3. **The root filesystem**: who mounts the overlay (look at which process calls `mount("overlay", …)`), and where the container's root changes. There is no `pivot_root` in my trace on this kernel; find what replaces it and say what you can tell about it from the trace and the kernel's documentation.
+4. **The mounts inside**: each `fsopen` and what it becomes in the container, and what crun does with `/dev/null` and `proc/acpi`, `proc/scsi`, `sys/firmware`.
+5. **Privileges**: the `seccomp` call, the capabilities dropped and kept (compare with S27's `CapEff`), and the `setgroups` list (where do those group numbers come from?).
+6. **What box lacks**: five things crun does that box doesn't, and for each, one thing a process in box can do that it couldn't in podman's container.
+
+**Pass when** every step is answered from your own trace, and you can answer my follow-up questions from it, as in the phase 3 gate. Paste only trace lines (no `.env`, tokens or host details; container IDs and paths under `/var/lib/containers` are fine).
+
+When both parts pass, phase 4 is done: you know what a container is, down to the system calls, and that's the ground everything in phases 5–7 stands on.
+
+**Next:** Phase 5, delivery pipelines: getting a change to production often, safely and reversibly. S29, branching and trunk-based development: small batches, feature flags, and why long-lived branches hurt.
