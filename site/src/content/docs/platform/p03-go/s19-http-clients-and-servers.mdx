@@ -1,0 +1,475 @@
+---
+title: 'S19 · HTTP clients and servers'
+description: A Go HTTP service and client that never hang. The default client's missing timeout, deadlines with context, the four server timeouts and the one that doesn't do what it sounds like, and a graceful shutdown on SIGTERM that finishes requests instead of cutting them off.
+sidebar:
+  label: 'S19 · HTTP clients and servers'
+  order: 19
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**a server in a page** → **clients that can't hang** → **server timeouts** → **graceful shutdown**. Win: you watch a client hang forever, a half-sent request hold a connection, and a restart cut off a request, and then you make each of them impossible.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s19-recall-syn" prompt="S10: a SYN to an address that drops packets. With no timeout of its own, how long does a Linux program wait before connect fails?" revealLabel="Check">
+About two minutes: with `tcp_syn_retries` at 6, ip-sysctl says the final timeout comes "after 131seconds". S10 ended with "Always set a connect timeout in anything you write (phase 3)". This is phase 3. ([S10](../../p02-networks/s10-tcp-you-can-see/))
+</Think>
+
+<Think id="pf-s19-recall-gate" prompt="S16's gate: a backend is killed with SIGKILL in the middle of a slow request behind HAProxy. What does the client get, and why can't HAProxy just retry it?" revealLabel="Check">
+A `502 Bad Gateway`: the server accepted the request and died before sending headers (log `SH--`). HAProxy can't safely replay a request that may already have done something. The fix isn't at the load balancer: it's an app that, when asked to stop, finishes what it started. That's brick 4. ([S16](../../p02-networks/s16-review-2/))
+</Think>
+
+## The problem
+
+Every service you run talks to others over HTTP: APIs, health checks, the cloud's own APIs, Kubernetes' API server. Two things go wrong again and again. A **client waits forever** for a server that's stuck, and the waiting piles up until the caller falls over too. And a **server is restarted** (a deploy, a scale-down, a node drain) and cuts off whatever requests were in the middle. Neither shows up in testing, where everything is fast and nothing restarts. Today you'll cause both on purpose, then fix them with three things from Go's standard library: deadlines, contexts and `Shutdown`.
+
+## Brick 1 · A server in a page
+
+Go's `net/http` is a production web server; Caddy and much of Kubernetes' API machinery are built on it. A **handler** is a function that gets the request and a `ResponseWriter` to answer on. A `ServeMux` maps patterns to handlers:
+
+```go
+mux := http.NewServeMux()
+mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+	fmt.Fprintln(w, "ok")
+})
+mux.HandleFunc("GET /slow", slow)
+```
+
+`"GET /health"` matches that method and path only. `fmt.Fprintln(w, …)` works because `ResponseWriter` is an `io.Writer`, the same interface netpeek wrote to in S18. The project has two programs, so it uses the layout most Go projects (Kubernetes included) use, one folder per program under `cmd/`:
+
+```
+~/s19/web
+├── go.mod                module web
+└── cmd
+    ├── server/main.go    the service
+    └── get/main.go       a client, like a tiny curl
+```
+
+```console
+$ go build -o server ./cmd/server && go build -o get ./cmd/get
+$ ./server &
+19:36:26 listening on 127.0.0.1:8080
+$ ./get http://127.0.0.1:8080/health
+ok
+get: ok (after 4ms)
+$ ./get http://127.0.0.1:8080/nope
+get: http://127.0.0.1:8080/nope: 404 Not Found (after 1ms)
+$ ./get 'http://127.0.0.1:8080/slow?d=soon'
+get: http://127.0.0.1:8080/slow?d=soon: 400 Bad Request (after 2ms)
+```
+
+`/slow?d=5s` waits that long before answering: today's stand-in for a stuck database or a slow dependency. (Full code for both programs is after brick 4.)
+
+## Brick 2 · Clients that can't hang
+
+Ask for a one-hour answer with no deadline, and give up after 10 seconds from outside with `timeout`:
+
+```console
+$ timeout 10 ./get -timeout 0 'http://127.0.0.1:8080/slow?d=1h'; echo "[exit $?]"
+[exit 124]
+```
+
+Nothing, then `timeout` killed it (124 is `timeout`'s "I had to kill it"). Left alone, it would have waited the full hour, because the client Go gives you by default has no deadline. `go doc net/http.Client`: "A Timeout of zero means no timeout." `http.Get` and `http.DefaultClient` have zero. There's one limit inside: the default transport gives up **connecting** after 30 seconds. Against an address that drops every packet (a namespace whose only route goes to a dummy device, which discards everything):
+
+```console
+$ sudo ip netns exec bh ./get -timeout 0 http://192.0.2.1/
+get: Get "http://192.0.2.1/": dial tcp 192.0.2.1:80: i/o timeout (after 30.017s)
+```
+
+That's the `Timeout: 30 * time.Second` in `go doc net/http.DefaultTransport`. Better than S10's 131 seconds, but a connect limit does nothing once a server has accepted and gone quiet, as the hour-long request showed.
+
+**The fix is a deadline on every outbound call**, carried by a **context**. `go doc context`: "Package context defines the Context type, which carries deadlines, cancellation signals, and other request-scoped values across API boundaries and between processes." You derive a context with a deadline, attach it to the request, and everything working on that request (DNS, connect, TLS, waiting for headers, reading the body) stops when it expires:
+
+```go
+ctx, cancel = context.WithTimeout(ctx, timeout)
+defer cancel() // always release the timer, even on success
+…
+req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+resp, err := http.DefaultClient.Do(req)
+```
+
+```console
+$ ./get -timeout 2s 'http://127.0.0.1:8080/slow?d=5s'
+get: Get "http://127.0.0.1:8080/slow?d=5s": context deadline exceeded (after 2.002s)
+$ ./get -timeout 3s http://192.0.2.1/
+get: Get "http://192.0.2.1/": context deadline exceeded (after 3.004s)
+```
+
+One deadline covered both the slow server and the unreachable one. Why `defer cancel()`? The context doc again: "Failing to call the CancelFunc leaks the child and its children until the parent is canceled. The go vet tool checks that CancelFuncs are used on all control-flow paths." And the convention you'll see in every Go codebase: "The Context should be the first parameter, typically named ctx", which is why `get` has `fetch(ctx context.Context, url string, out io.Writer)`.
+
+(Setting `http.Client{Timeout: 10 * time.Second}` once is the other way, for a client whose every call has the same limit. A context is per call, and it passes through to whatever else the call does.)
+
+**The other end of the wire.** When the client gave up, the server noticed:
+
+```console
+19:36:27 slow: working for 1h0m0s
+19:36:37 slow: stopped after 10.003s: context canceled
+19:36:37 slow: working for 5s
+19:36:39 slow: stopped after 2.003s: context canceled
+```
+
+Every request comes with its own context, `r.Context()`, which net/http cancels when the client goes away. `slow` waits for whichever comes first, its timer or the end of the context:
+
+```go
+select { // whichever happens first (S20 covers select)
+case <-time.After(d):
+	fmt.Fprintf(w, "done after %s\n", d)
+case <-r.Context().Done():
+	log.Printf("slow: stopped after %s: %v", …, r.Context().Err())
+}
+```
+
+A real handler passes `r.Context()` on to its database query or its own HTTP calls, so when the user gives up, the whole chain stops working on an answer nobody will read. That's the doc's rule: "Incoming requests to a server should create a Context, and outgoing calls to servers should accept a Context."
+
+## Brick 3 · Server timeouts
+
+Clients misbehave too. Open a connection, send half the headers, and never finish (the old "slowloris" attack, which ties up a server with almost no traffic):
+
+```console
+$ exec 3<>/dev/tcp/127.0.0.1/8080
+$ printf 'GET /health HTTP/1.1\r\nHost: x\r\n' >&3
+$ cat <&3
+[server closed it after 5.00 s]
+```
+
+(`/dev/tcp/HOST/PORT` is a bash feature: redirecting to it opens a TCP connection. The bracketed line is from my timing wrapper.) The server hung up after 5 seconds, because of `ReadHeaderTimeout`. Like the client, an `http.Server` has **no** timeouts unless you set them; `go doc net/http.Server` says of `ReadHeaderTimeout` that "If negative, or if zero and ReadTimeout is zero or negative, there is no timeout." So this server sets all four:
+
+```go
+srv := &http.Server{
+	// A handler gets 20s; then the client gets a 503 and the handler's context ends.
+	Handler:           http.TimeoutHandler(mux, 20*time.Second, "timed out\n"),
+	ReadHeaderTimeout: 5 * time.Second,  // to send the request headers
+	ReadTimeout:       10 * time.Second, // to send the whole request
+	WriteTimeout:      30 * time.Second, // to receive the response (must exceed 20s)
+	IdleTimeout:       60 * time.Second, // an unused keep-alive connection stays open
+}
+```
+
+**The one that isn't what it sounds like.** My first version had no `TimeoutHandler`, only `WriteTimeout: 30s`, which I expected to stop a handler after 30 seconds. A 35-second request with a patient client:
+
+```console
+$ ./get -timeout 0 'http://127.0.0.1:8080/slow?d=35s'
+get: Get "http://127.0.0.1:8080/slow?d=35s": EOF (after 35.009s)
+```
+
+```console
+19:34:14 slow: working for 35s
+19:34:49 slow: done
+```
+
+The handler ran all 35 seconds; then its write failed, and the client got a bare `EOF`, no status, no message. The doc is precise about it: `WriteTimeout` "is the maximum duration before timing out writes of the response … it does not let Handlers make decisions on a per-request basis." What actually limits a handler is `http.TimeoutHandler`: "if a call runs for longer than its time limit, the handler responds with a 503 Service Unavailable error and the given message in its body." With it in place:
+
+```console
+$ ./get -timeout 0 'http://127.0.0.1:8080/slow?d=35s'
+get: http://127.0.0.1:8080/slow?d=35s: 503 Service Unavailable (after 20.014s)
+```
+
+```console
+19:35:53 slow: working for 35s
+19:36:13 slow: stopped after 20.011s: context deadline exceeded
+```
+
+A clear 503 the client can act on, and the handler stopped too, through its context: `deadline exceeded` this time, where a client leaving gave `canceled`. `WriteTimeout` stays as the outer net, and must be longer than the handler's limit, or the 503 itself can't be written.
+
+<Think id="pf-s19-think-chain" prompt="Your service has a 20s handler limit and calls a payment API using the request's context. The user's browser gives up after 8s. What happens to the payment call, and why is that usually what you want?" revealLabel="Check">
+At 8s the client disconnects, net/http cancels `r.Context()`, and since the payment call was made with that context (or one derived from it), it's cancelled too. No more work, connections or memory spent on an answer nobody will read. (The exception is work that must finish once started, like recording a payment that went through: that's when you deliberately detach from the request's context, and Go has `context.WithoutCancel` for it.)
+</Think>
+
+## Brick 4 · Graceful shutdown
+
+When `systemctl stop` or Kubernetes stops your service, it doesn't kill it at once; it asks first. From the Kubernetes docs: the kubelet asks the container runtime to stop each container "by first sending a TERM (aka. SIGTERM) signal, with a grace period timeout, to the main process in each container. Once the grace period has expired, the KILL signal is sent to any remaining processes" ([Pod lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination)), and the grace period "defaults to 30 seconds". A program that ignores SIGTERM gets killed mid-request 30 seconds later; a Go program that doesn't handle it dies at once, which is no better. Here's that, with SIGKILL 1 second into a 5-second request:
+
+```console
+$ ./get -timeout 0 'http://127.0.0.1:8080/slow?d=5s'
+get: Get "http://127.0.0.1:8080/slow?d=5s": EOF (after 1.011s)
+```
+
+The fix has three parts in `run`:
+
+```go
+// ctx is cancelled when SIGINT (Ctrl-C) or SIGTERM (systemctl stop, kill) arrives.
+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+…
+go func() { srv.Serve(ln) … }()   // serve in the background
+
+<-ctx.Done() // wait here until a signal arrives
+…
+shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+defer cancel()
+if err := srv.Shutdown(shutdownCtx); err != nil {
+```
+
+`signal.NotifyContext` turns a signal into a cancelled context. `go func() { … }()` runs the server in a **goroutine**, a function running alongside the rest (S20), so `main` is free to wait. And `Shutdown`, per its doc, "works by first closing all open listeners, then closing all idle connections, and then waiting indefinitely for connections to return to idle and then shut down", bounded here by a 10-second context, well inside Kubernetes' 30. The doc's warning is why `main` waits for it: "Make sure the program doesn't exit and waits instead for Shutdown to return."
+
+The same test as above, with SIGTERM 1 second into the request, and a second client 0.5 s later:
+
+```console
+$ ./get http://127.0.0.1:8080/health          # sent during shutdown
+get: Get "http://127.0.0.1:8080/health": dial tcp 127.0.0.1:8080: connect: connection refused (after 0s)
+$ # meanwhile, the slow request:
+done after 5s
+get: ok (after 5.003s)
+```
+
+```console
+19:36:13 slow: working for 5s
+19:36:14 shutting down: no new connections, finishing open requests
+19:36:18 slow: done
+19:36:19 stopped
+```
+
+The listener closed at once (new connections refused, so a load balancer's health check fails and it sends traffic elsewhere); the request in flight finished with a 200; then the server exited 0. Same deploy, no errors. (In Kubernetes there's one more step, taking the pod out of the Service before it stops accepting. That's phase 7.)
+
+### The whole of cmd/server/main.go
+
+```go
+// server is a small HTTP service with timeouts and a graceful shutdown.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+func main() {
+	log.SetFlags(log.Ltime)
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	addr := flag.String("addr", "127.0.0.1:8080", "listen on `host:port`")
+	flag.Parse()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok")
+	})
+	mux.HandleFunc("GET /slow", slow)
+
+	srv := &http.Server{
+		// A handler gets 20s; then the client gets a 503 and the handler's context ends.
+		Handler:           http.TimeoutHandler(mux, 20*time.Second, "timed out\n"),
+		ReadHeaderTimeout: 5 * time.Second,  // to send the request headers
+		ReadTimeout:       10 * time.Second, // to send the whole request
+		WriteTimeout:      30 * time.Second, // to receive the response (must exceed 20s)
+		IdleTimeout:       60 * time.Second, // an unused keep-alive connection stays open
+	}
+
+	// ctx is cancelled when SIGINT (Ctrl-C) or SIGTERM (systemctl stop, kill) arrives.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		return err
+	}
+	log.Printf("listening on %s", ln.Addr())
+	go func() {
+		// Serve runs until Shutdown is called, then returns ErrServerClosed.
+		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("serve: %v", err)
+		}
+	}()
+
+	<-ctx.Done() // wait here until a signal arrives
+	stop()       // from now on, a second Ctrl-C kills at once
+	log.Print("shutting down: no new connections, finishing open requests")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	log.Print("stopped")
+	return nil
+}
+
+// slow answers after ?d= (default 5s), unless its context ends first.
+func slow(w http.ResponseWriter, r *http.Request) {
+	d := 5 * time.Second
+	if v := r.URL.Query().Get("d"); v != "" {
+		var err error
+		if d, err = time.ParseDuration(v); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	start := time.Now()
+	log.Printf("slow: working for %s", d)
+
+	select { // whichever happens first (S20 covers select)
+	case <-time.After(d):
+		fmt.Fprintf(w, "done after %s\n", d)
+		log.Printf("slow: done")
+	case <-r.Context().Done():
+		log.Printf("slow: stopped after %s: %v", time.Since(start).Round(time.Millisecond), r.Context().Err())
+	}
+}
+```
+
+### The whole of cmd/get/main.go
+
+```go
+// get fetches a URL with a deadline and reports how long it took.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"time"
+)
+
+func main() {
+	timeout := flag.Duration("timeout", 3*time.Second, "give up after `duration` (0 means never)")
+	flag.Parse()
+	if flag.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: get [-timeout duration] URL")
+		os.Exit(2)
+	}
+
+	start := time.Now()
+	err := run(flag.Arg(0), *timeout)
+	took := time.Since(start).Round(time.Millisecond)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "get: %v (after %s)\n", err, took)
+		os.Exit(1)
+	}
+	fmt.Fprintf(os.Stderr, "get: ok (after %s)\n", took)
+}
+
+// run sets the deadline; fetch does the work within it.
+func run(url string, timeout time.Duration) error {
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel() // always release the timer, even on success
+	}
+	return fetch(ctx, url, os.Stdout)
+}
+
+// fetch GETs url and copies the body to out, giving up when ctx ends.
+func fetch(ctx context.Context, url string, out io.Writer) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: %s", url, resp.Status)
+	}
+	_, err = io.Copy(out, resp.Body)
+	return err
+}
+```
+
+## 📖 Primary source
+
+The [`context` package documentation](https://pkg.go.dev/context): the overview (about 15 minutes), then the `WithTimeout` and `WithCancel` examples. Then the `Server` type and `Shutdown` in [`net/http`](https://pkg.go.dev/net/http#Server), reading the comment on each timeout field. Optional, for the why: the Go blog's [Go Concurrency Patterns: Context](https://go.dev/blog/context).
+
+## Hands-on
+
+<Steps>
+
+1. `mkdir -p ~/s19/web && cd ~/s19/web && go mod init web`, then write `cmd/server/main.go` and `cmd/get/main.go`. `gofmt -l .` and `go vet ./...` print nothing. Build both.
+
+2. Run `./server &` and reproduce brick 1 and brick 2: health, 404, 400, the hang under `timeout 10`, the 2-second deadline. Watch the server's log lines appear as each client gives up.
+
+3. The black hole: make the `bh` namespace (`sudo ip netns add bh`, `sudo ip -n bh link set lo up`, `sudo ip -n bh link add d0 type dummy`, `sudo ip -n bh link set d0 up`, `sudo ip -n bh route add default dev d0`), run `get -timeout 0` against `192.0.2.1` inside it and time it, then `sudo ip netns del bh`.
+
+4. Slowloris with `/dev/tcp`. Then set `ReadHeaderTimeout` and `ReadTimeout` to 0, rebuild, and leave the half-request open for a minute. What happens now? Put them back.
+
+5. Remove the `TimeoutHandler` (use `mux` as the handler) and reproduce the 35-second `EOF`; put it back and get the 503.
+
+6. Graceful shutdown: start `./get -timeout 0 'http://127.0.0.1:8080/slow?d=5s' &`, then send the server SIGTERM (`jobs` shows its number; `kill -TERM %1` if it's job 1), then `./get` the health check. Then repeat with `kill -KILL`. Compare what each client sees.
+
+7. Add a middleware: a function `logRequests(h http.Handler) http.Handler` that logs method, path, status and duration for every request, and wrap the mux with it. (Hint: `http.HandlerFunc`, and a small struct that wraps `ResponseWriter` to remember the status.)
+
+8. Stretch: add `/ready`, returning 200 normally and 503 as soon as shutdown begins, while the server keeps serving for 5 more seconds before calling `Shutdown`. That's what a Kubernetes readiness probe will want in phase 7.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="Code calls http.Get(url). The server accepts the connection and never answers. What happens?"
+  options={[
+    'It fails after the 30 s connect timeout',
+    'It waits forever: there is no deadline',
+    'It fails after the kernel gives up, ≈131 s',
+  ]}
+  answer={1}
+>
+The default client has no overall timeout. The 30 s limit is only for connecting, and the connection succeeded.
+</Quiz>
+
+<Quiz
+  question="A server sets WriteTimeout to 30 s. A handler takes 35 s. What happens?"
+  options={[
+    'The handler is stopped at 30 s with a 503',
+    'The handler is stopped at 30 s; client gets EOF',
+    'The handler runs 35 s; then the client gets EOF',
+  ]}
+  answer={2}
+>
+`WriteTimeout` limits writing the response, not the handler. To limit the handler, wrap it in `http.TimeoutHandler` and let it watch its context.
+</Quiz>
+
+<Quiz
+  question="During srv.Shutdown, a new client connects. What does it get?"
+  options={[
+    'Connection refused: the listener is closed',
+    'A 503 response with a shutdown message',
+    'It waits until the old requests finish',
+  ]}
+  answer={0}
+>
+`Shutdown` closes the listeners first. In-flight requests finish; new connections are refused, which a load balancer treats as "send it elsewhere".
+</Quiz>
+
+<Quiz
+  question="Why do you call cancel() from context.WithTimeout even when the call succeeded?"
+  options={[
+    'Otherwise the HTTP response body stays open',
+    'It releases the timer and the derived context',
+    'It tells the server the request is complete',
+  ]}
+  answer={1}
+>
+Until the deadline passes or `cancel` is called, the child context and its timer stay referenced. `defer cancel()` right after creating it is the habit, and `go vet` checks for it.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s19-teachback" prompt="Explain to a teammate, in 4–5 sentences, why every outbound call needs a deadline, which server timeouts to set, and what a service must do when it gets SIGTERM." revealLabel="Compare with a model answer">
+*Model answer:* Go's default HTTP client never gives up on a server that has accepted the connection, so one stuck dependency can tie up every request you're serving; give every outbound call a deadline with `context.WithTimeout`, and pass the incoming request's context down so work stops when the caller leaves. A server has no timeouts by default either: set `ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout` and `IdleTimeout`, and limit handlers themselves with `http.TimeoutHandler`, since `WriteTimeout` doesn't stop a handler. On SIGTERM, which is how systemd and Kubernetes ask a process to stop, call `Shutdown`: it stops accepting, finishes what's in flight, and returns, all inside the grace period (30 s by default in Kubernetes) before SIGKILL arrives. Without that, every deploy drops requests.
+</Think>
+
+**Next:** S20, concurrency: goroutines, channels, `select` and worker pools. You'll check a hundred URLs at once without opening a hundred connections at once, and see the `select` from today's handler properly.
