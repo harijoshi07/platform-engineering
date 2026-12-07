@@ -1,0 +1,381 @@
+---
+title: 'S35 · Why code, from a bash script'
+description: "Dristi's server, security group and Elastic IP, built against a local AWS emulator three ways: clicks written down as a script (works once), an idempotent plan/apply script that finds and fixes drift, and the two cases no such script can handle, which is why infrastructure tools keep state."
+sidebar:
+  label: 'S35 · Why code'
+  order: 35
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**clicks, written down** → **converge, don't create** → **drift** → **what a script can't know**. Win: you write the core of an infrastructure tool in 76 lines of bash, with a plan mode that catches a hand-made change and puts it right. Then you find the two cases it gets wrong, and they show what S36's tool does differently.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s35-recall-dristi" prompt="Dristi lessons 4 and 5: which AWS resources did you click into existence for the server, with which settings, and which port is open to whom?" revealLabel="Check">
+An EC2 instance (`t4g.small`, Amazon Linux 2023 for Arm), a security group with 80 and 443 open to everyone and 22 only to your own address, and an Elastic IP attached to the instance, so the address survives a stop and start. Later lessons added an S3 bucket for backups and IAM users, roles and policies. All of it lives in the console's memory and yours. ([Dristi lesson 4](../../../lessons/0004-renting-a-computer/), [lesson 5](../../../lessons/0005-doors/))
+</Think>
+
+<Think id="pf-s35-recall-script" prompt="S5: what do set -euo pipefail do, and why do they matter for a script that changes things?" revealLabel="Check">
+`-e` stops at the first failing command, `-u` makes an unset variable an error instead of an empty string, and `pipefail` makes a pipeline fail if any part fails, not just the last. Without them, a script that changes infrastructure carries on after a failure, with empty IDs, and reports success. ([S5](../../p01-linux/s05-bash-for-operators/))
+</Think>
+
+## The problem
+
+Dristi's AWS was built by clicking, following lessons 4 to 12. It works. Now try these: build a second copy for testing. Say exactly what's different between the server and the lessons. Find out who opened port 22 to the world last month, and when. Rebuild everything after someone deletes the security group. With clicks, each of these is an afternoon of careful work and some guessing.
+
+Fowler's definition of the alternative: "Infrastructure as code is the approach to defining computing and network infrastructure through source code that can then be treated just like any software system." Reviewed, versioned, tested, repeatable. Before using a tool for it (S36), you'll write one in bash, to see what the job is.
+
+**The lab.** No real AWS account today, and no bill: **Moto** is an AWS emulator that answers the same API calls, from memory, in a container on the lab VM. The AWS CLI talks to it when `AWS_ENDPOINT_URL` points there:
+
+```bash title="aws.env"
+# aws.env: point the AWS CLI at Moto, a local AWS emulator. Source it: . ~/s35/aws.env
+# The keys are Moto's placeholders; nothing here can reach a real AWS account.
+export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test
+export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-ap-south-1}
+export AWS_ENDPOINT_URL=http://127.0.0.1:5000
+export AWS_PAGER=""
+```
+
+```bash title="moto.sh"
+#!/bin/bash
+# moto.sh: start a fresh, empty Moto on 127.0.0.1:5000 (everything is in memory).
+podman rm -f -t 0 moto >/dev/null 2>&1
+podman run -d --name moto -p 127.0.0.1:5000:5000 docker.io/motoserver/moto:5.2.6 >/dev/null
+until curl -fs -o /dev/null http://127.0.0.1:5000/moto-api/; do sleep 0.5; done
+```
+
+(`sudo dnf install awscli2 jq`. Moto 5.2.6 has a list of Amazon's AMIs by name and knows the instance types, so the commands below are the ones you'd run against AWS. Since it keeps everything in memory, `moto.sh` gives you an empty account each time.)
+
+## Brick 1 · Clicks, written down
+
+The obvious first step: write the console clicks down as commands.
+
+```bash title="create.sh"
+#!/bin/bash
+# create.sh: Dristi's server, as the console clicks from lessons 4 and 5, in a script.
+set -euo pipefail
+# shellcheck source=aws.env
+. ~/s35/aws.env
+ami=$(aws ec2 describe-images --owners amazon \
+  --filters 'Name=name,Values=al2023-ami-2023.*-kernel-6.1-arm64' \
+  --query 'sort_by(Images, &CreationDate)[-1].ImageId' --output text)
+sg=$(aws ec2 create-security-group --group-name dristi-web \
+  --description 'Dristi web server' --query GroupId --output text)
+aws ec2 authorize-security-group-ingress --group-id "$sg" --protocol tcp --port 80 --cidr 0.0.0.0/0 >/dev/null
+aws ec2 authorize-security-group-ingress --group-id "$sg" --protocol tcp --port 443 --cidr 0.0.0.0/0 >/dev/null
+aws ec2 authorize-security-group-ingress --group-id "$sg" --protocol tcp --port 22 --cidr 203.0.113.10/32 >/dev/null
+instance=$(aws ec2 run-instances --image-id "$ami" --instance-type t4g.small \
+  --security-group-ids "$sg" --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=dristi}]' \
+  --query 'Instances[0].InstanceId' --output text)
+eip=$(aws ec2 allocate-address --tag-specifications 'ResourceType=elastic-ip,Tags=[{Key=Name,Value=dristi-ip}]' \
+  --query AllocationId --output text)
+aws ec2 associate-address --allocation-id "$eip" --instance-id "$instance" >/dev/null
+echo "created $sg $instance $eip"
+```
+
+```
+$ bash moto.sh
+$ . ./aws.env
+$ ./create.sh
+created sg-c0a983d078b2310cd i-38f5215508809206d eipalloc-94c528b6257a27037
+$ ./create.sh; echo "exit $?"
+
+aws: [ERROR]: An error occurred (InvalidGroup.Duplicate) when calling the CreateSecurityGroup operation: The security group 'dristi-web' already exists
+exit 254
+$ aws ec2 describe-instances --query 'Reservations[].Instances[].[InstanceId,State.Name]' --output text
+i-38f5215508809206d	running
+$ AWS_DEFAULT_REGION=ap-southeast-1 ./create.sh
+created sg-e6868b2065ddb23d9 i-accfb1c111eeb6350 eipalloc-e9636276a713af2ab
+```
+
+It worked once. The second run stopped at its first command: the security group exists, AWS refuses a second with the same name, and `set -e` ended the script there. That's lucky. Had the instance come first, the second run would have started a **second server**, each billed by the hour. And in an empty region it worked again, which is the one thing it's good for.
+
+A script like this is a recording of one path: from nothing to everything. Real accounts are never empty. Something already exists, something half-exists after a failed run, someone changed something by hand. "Run it again" has to be safe, or nobody will dare.
+
+## Brick 2 · Converge, don't create
+
+Turn it around. Write down what **should exist**, and let the script work out the difference:
+
+```json title="desired.json"
+{
+  "security_group": {
+    "name": "dristi-web",
+    "description": "Dristi web server",
+    "ingress": [
+      { "port": 80, "cidr": "0.0.0.0/0" },
+      { "port": 443, "cidr": "0.0.0.0/0" },
+      { "port": 22, "cidr": "203.0.113.10/32" }
+    ]
+  },
+  "instance": {
+    "name": "dristi",
+    "type": "t4g.small",
+    "ami_name": "al2023-ami-2023.*-kernel-6.1-arm64"
+  },
+  "eip": { "name": "dristi-ip" }
+}
+```
+
+Then, for each resource: find it (by name, since AWS IDs are made up when things are created), create it if it's missing, and fix it if it differs. And make it able to say what it *would* do without doing it, so a person can check before anything changes:
+
+```bash title="apply.sh"
+#!/bin/bash
+# apply.sh plan|apply DESIRED.json: compare AWS with the file. plan prints what
+# would change; apply changes it. Every resource is found by its name, never assumed.
+set -euo pipefail
+# shellcheck source=aws.env
+. ~/s35/aws.env
+mode=$1 file=$2
+[[ $mode == plan || $mode == apply ]] || { echo "usage: apply.sh plan|apply FILE" >&2; exit 2; }
+want() { jq -r "$1" "$file"; }
+changes=0
+# change DESCRIPTION: count and print one change. run CMD...: run CMD only in apply mode.
+change() { changes=$((changes + 1)); echo "  $*"; }
+run() { if [[ $mode == apply ]]; then "$@"; fi; }
+
+# --- security group: find by name, create if missing --------------------------
+sg_name=$(want .security_group.name)
+sg=$(aws ec2 describe-security-groups --filters "Name=group-name,Values=$sg_name" \
+  --query 'SecurityGroups[0].GroupId' --output text)
+if [[ $sg == None ]]; then
+  change "+ security group $sg_name"
+  sg=$(run aws ec2 create-security-group --group-name "$sg_name" \
+    --description "$(want .security_group.description)" --query GroupId --output text)
+  sg=${sg:-"(new)"}
+fi
+
+# --- its rules: "PORT CIDR" lines, wanted vs actual ---------------------------
+wanted=$(want '.security_group.ingress[] | "\(.port) \(.cidr)"' | sort)
+actual=""
+if [[ $sg == sg-* ]]; then
+  actual=$(aws ec2 describe-security-groups --group-ids "$sg" --output json |
+    jq -r '.SecurityGroups[0].IpPermissions[] | .FromPort as $p | .IpRanges[] | "\($p) \(.CidrIp)"' | sort)
+fi
+while read -r port cidr; do
+  [[ -n $port ]] || continue
+  change "+ ingress tcp/$port from $cidr"
+  run aws ec2 authorize-security-group-ingress --group-id "$sg" --protocol tcp --port "$port" --cidr "$cidr" >/dev/null
+done < <(comm -13 <(echo "$actual") <(echo "$wanted"))
+while read -r port cidr; do
+  [[ -n $port ]] || continue
+  change "- ingress tcp/$port from $cidr"
+  run aws ec2 revoke-security-group-ingress --group-id "$sg" --protocol tcp --port "$port" --cidr "$cidr" >/dev/null
+done < <(comm -23 <(echo "$actual") <(echo "$wanted"))
+
+# --- instance: find a running one by its Name tag ------------------------------
+name=$(want .instance.name)
+read -r instance type < <(aws ec2 describe-instances \
+  --filters "Name=tag:Name,Values=$name" 'Name=instance-state-name,Values=pending,running' \
+  --query 'Reservations[].Instances[0].[InstanceId,InstanceType]' --output text) || true
+if [[ -z ${instance:-} ]]; then
+  change "+ instance $name ($(want .instance.type))"
+  ami=$(aws ec2 describe-images --owners amazon --filters "Name=name,Values=$(want .instance.ami_name)" \
+    --query 'sort_by(Images, &CreationDate)[-1].ImageId' --output text)
+  instance=$(run aws ec2 run-instances --image-id "$ami" --instance-type "$(want .instance.type)" \
+    --security-group-ids "$sg" --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$name}]" \
+    --query 'Instances[0].InstanceId' --output text)
+  instance=${instance:-"(new)"}
+elif [[ $type != "$(want .instance.type)" ]]; then
+  change "! instance $name is $type, want $(want .instance.type): this script can't change that"
+fi
+
+# --- elastic IP: find by Name tag, allocate if missing, attach to the instance ---
+eip_name=$(want .eip.name)
+read -r eip attached < <(aws ec2 describe-addresses --filters "Name=tag:Name,Values=$eip_name" \
+  --query 'Addresses[0].[AllocationId,InstanceId]' --output text) || true
+if [[ -z ${eip:-} || $eip == None ]]; then
+  change "+ elastic IP $eip_name"
+  eip=$(run aws ec2 allocate-address --tag-specifications "ResourceType=elastic-ip,Tags=[{Key=Name,Value=$eip_name}]" \
+    --query AllocationId --output text)
+  attached=None
+fi
+if [[ $attached != "$instance" ]]; then
+  change "~ attach $eip_name to $instance"
+  run aws ec2 associate-address --allocation-id "$eip" --instance-id "$instance" >/dev/null
+fi
+
+echo "$mode: $changes change(s)"
+```
+
+The security group rules show the idea most clearly. `wanted` and `actual` are both turned into sorted `PORT CIDR` lines, and `comm`, a standard tool that compares two sorted lists, splits them into lines only in `wanted` (add) and lines only in `actual` (remove).
+
+```
+$ bash moto.sh
+$ ./apply.sh plan desired.json
+  + security group dristi-web
+  + ingress tcp/22 from 203.0.113.10/32
+  + ingress tcp/443 from 0.0.0.0/0
+  + ingress tcp/80 from 0.0.0.0/0
+  + instance dristi (t4g.small)
+  + elastic IP dristi-ip
+  ~ attach dristi-ip to (new)
+plan: 7 change(s)
+$ ./apply.sh apply desired.json
+  + security group dristi-web
+  + ingress tcp/22 from 203.0.113.10/32
+  + ingress tcp/443 from 0.0.0.0/0
+  + ingress tcp/80 from 0.0.0.0/0
+  + instance dristi (t4g.small)
+  + elastic IP dristi-ip
+  ~ attach dristi-ip to i-8640a5c1b157c8d64
+apply: 7 change(s)
+$ ./apply.sh apply desired.json
+apply: 0 change(s)
+```
+
+The plan listed seven changes and made none. `apply` made the same seven, and running `apply` again changed nothing. That last property has a name: **idempotent**. Running it once or ten times gives the same result, so "run it again" is always safe, and the script can run on a schedule, in CI, or after a failure halfway through. Everything else in this phase builds on it.
+
+<Think id="pf-s35-think-plan" prompt="Why is the plan mode worth having, even if you always apply right after? Think about who reads it, and when." revealLabel="Check">
+The plan is the change, written out before it happens. A person (or a reviewer in a pull request, S40) can read "- ingress tcp/22 from 0.0.0.0/0" and ask why, before anything changes. And when the plan shows something you didn't expect, like the instance being replaced or a rule disappearing, that's the cheapest moment to find out. With clicks there's no plan: you learn what a click did by seeing what broke.
+</Think>
+
+## Brick 3 · Drift
+
+**Drift** is the difference between what the code says and what's really there, usually from someone fixing something by hand. Here are three such fixes: port 22 opened to the world while debugging, the instance resized during a slow week, and the Elastic IP detached by accident:
+
+```
+$ aws ec2 authorize-security-group-ingress --group-id sg-99d57f79a3ea496d7 --protocol tcp --port 22 --cidr 0.0.0.0/0 >/dev/null
+$ aws ec2 stop-instances --instance-ids i-8640a5c1b157c8d64 >/dev/null
+$ aws ec2 modify-instance-attribute --instance-id i-8640a5c1b157c8d64 --instance-type t4g.medium
+$ aws ec2 start-instances --instance-ids i-8640a5c1b157c8d64 >/dev/null
+$ aws ec2 disassociate-address --association-id eipassoc-87adc294027f1776f
+$ ./apply.sh plan desired.json
+  - ingress tcp/22 from 0.0.0.0/0
+  ! instance dristi is t4g.medium, want t4g.small: this script can't change that
+  ~ attach dristi-ip to i-8640a5c1b157c8d64
+plan: 3 change(s)
+$ ./apply.sh apply desired.json
+  - ingress tcp/22 from 0.0.0.0/0
+  ! instance dristi is t4g.medium, want t4g.small: this script can't change that
+  ~ attach dristi-ip to i-8640a5c1b157c8d64
+apply: 3 change(s)
+$ ./apply.sh plan desired.json
+  ! instance dristi is t4g.medium, want t4g.small: this script can't change that
+plan: 1 change(s)
+```
+
+The plan found all three. Apply closed port 22 and reattached the IP. The instance type it could only report: changing it means stop, modify, start, a few minutes of downtime, and the script (rightly) doesn't do that on its own. Fowler's description of the server this protects you from: "The result is a unique snowflake - good for a ski resort, bad for a data center." A plan run every night, failing when it shows any change, would have caught each of these the next morning. That's S40.
+
+The `!` line also shows something every real tool has to know: which changes can be made in place (a rule, an association), which need a stop, and which need the resource **replaced**. AWS won't change a security group's description at all, for instance. The group has to be deleted and recreated, and the instance has to be moved off it first. The tool needs that knowledge for every attribute of every resource type, and the order to do things in.
+
+## Brick 4 · What a script can't know
+
+Two ordinary edits to `desired.json`. Rename the server, and remove the Elastic IP:
+
+```
+$ jq '.instance.name = "dristi-app"' desired.json > renamed.json
+$ ./apply.sh plan renamed.json
+  + instance dristi-app (t4g.small)
+  ~ attach dristi-ip to (new)
+plan: 2 change(s)
+$ jq 'del(.eip)' desired.json > no-eip.json
+$ ./apply.sh plan no-eip.json
+  ! instance dristi is t4g.medium, want t4g.small: this script can't change that
+  + elastic IP null
+  ~ attach null to i-8640a5c1b157c8d64
+plan: 3 change(s)
+$ wc -l apply.sh
+76 apply.sh
+```
+
+The rename plans a **new** instance, `dristi-app`, and moves the IP to it. But nothing in the plan touches the old `dristi`. It would keep running, and keep being billed, forever, because the script finds resources by the name in the file, and the old name isn't in the file anymore. Removing the IP from the file is worse: `jq` returns `null` for the missing field, so the script plans to create an Elastic IP called `null`. Removing a resource from the file should *delete* it, and the script can't, for the same reason as the rename: it has no record of what it created.
+
+That record is called **state**: a list of every resource this code manages, with its real ID. With it, a tool can tell "in the file but not in AWS" (create), "in both" (compare), and "in state but not in the file" (delete), and a rename becomes "delete this one, create that one", shown in the plan. Without it, every resource the code ever made is a possible orphan. S37 is about state.
+
+Add up what's left for a real tool:
+
+- **State**, as above.
+- **A dependency graph.** The script creates the group, then the instance, then the IP, because I wrote it in that order. With fifty resources, the order (and what can run in parallel, and what to delete first) has to be worked out from the references between them.
+- **Knowledge of every resource type**: how to find, create, compare, change, replace and delete it. This script covers three types in 76 lines. AWS has hundreds.
+- **Locking**, so two people applying at once don't both create the server.
+
+That's OpenTofu, from S36: the same plan/apply loop, with all four.
+
+## 📖 Primary source
+
+Martin Fowler, [*InfrastructureAsCode*](https://martinfowler.com/bliki/InfrastructureAsCode.html) (2016): a single page, 10 minutes, listing the practices ("Use Definition Files", "Version all the things", "Small changes rather than batches", and more). Then [*SnowflakeServer*](https://martinfowler.com/bliki/SnowflakeServer.html) (2012), 5 minutes, for what you're avoiding.
+
+## Hands-on
+
+<Steps>
+
+1. Start Moto, source `aws.env`, run `aws ec2 describe-vpcs`, and look at what an empty Moto account already has (a default VPC per region, like a real account).
+
+2. Write `create.sh` and run it twice. Then move the `run-instances` command above `create-security-group` (with a default group) and run it twice on a fresh Moto. Count the instances.
+
+3. Write `desired.json` and `apply.sh`, `shellcheck -x` it, and repeat brick 2 and brick 3. Then make three hand changes of your own, and check that the plan shows each of them.
+
+4. Kill `apply.sh` halfway through an apply on an empty Moto (add a `sleep 5` after the security group, and Ctrl-C). Run `apply` again. Does it finish the job? Why?
+
+5. Add an S3 bucket to `desired.json` and `apply.sh`: find it by name, create it if it's missing, and make sure versioning is on (`aws s3api get-bucket-versioning`). Run the plan, apply, change versioning by hand, and plan again.
+
+6. Add the security group's description to the comparison. What should the script do when it differs, given that AWS can't change it? Write the steps a tool would have to take, in order, including the instance that uses the group.
+
+7. Write down every AWS resource Dristi uses today (from lessons 4 to 12 and the console), with how you'd find each one by name. This list is S38's work plan.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="What makes apply.sh idempotent, where create.sh isn't?"
+  options={[
+    'It checks what exists before acting, and only acts on differences',
+    'It runs every command with set -e, so failures stop it',
+    'It creates resources in a fixed order every time',
+  ]}
+  answer={0}
+>
+create.sh assumes nothing exists and creates everything. apply.sh compares the file with what's there and acts only on the differences, so a second run finds nothing to do, and a run after a half-failed one finishes the job.
+</Quiz>
+
+<Quiz
+  question="The plan shows - ingress tcp/22 from 0.0.0.0/0, and the file was not changed. What happened?"
+  options={[
+    'The script has a bug in how it reads the file',
+    'Someone opened port 22 by hand: it drifted',
+    'AWS adds that rule to every security group by default',
+  ]}
+  answer={1}
+>
+The code says port 22 is open only to one address. Something else, usually a person in the console, added a rule. The plan proposes removing it, and before applying, it's worth asking who added it and why.
+</Quiz>
+
+<Quiz
+  question="You rename the instance in desired.json and apply. Why does the old instance keep running?"
+  options={[
+    'AWS does not allow deleting instances that have tags',
+    'apply.sh only deletes resources in plan mode',
+    'The script has no record that it created the old one',
+  ]}
+  answer={2}
+>
+apply.sh finds resources by the names in the file. The old name isn't in the file anymore, so the script never looks for it. A tool needs state, a record of what it manages, to know that the old instance is its own and should be deleted.
+</Quiz>
+
+<Quiz
+  question="Why does the instance-type drift print a ! instead of being fixed?"
+  options={[
+    'Changing it needs a stop and start, which the script should not do alone',
+    'AWS never allows an instance type to change after launch',
+    'Moto does not support changing the instance type',
+  ]}
+  answer={0}
+>
+AWS allows it, but only on a stopped instance, so fixing it means downtime. Some changes are in place, some need a stop, some need a replacement; a tool has to know which is which for every attribute, and say so in the plan.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s35-teachback" prompt="Explain to a teammate who clicks in the console, in 5–6 sentences, why infrastructure should be code, using: desired state, idempotent, plan, apply, drift, state, orphan." revealLabel="Compare with a model answer">
+*Model answer:* Clicking leaves the only record of what exists in the console and in people's memories, so it can't be reviewed, repeated or compared. Instead, we write down the desired state in files in the repo, and a tool makes reality match: idempotently, so running it twice is the same as running it once, and a failed run can just be run again. Its plan shows exactly what it will change before it changes anything, which is what a reviewer reads. Running the plan regularly also catches drift, the hand-made changes nobody wrote down. A script can't do it all: it doesn't know which resources it created, so renamed or removed ones become orphans that keep costing money. Real tools keep state, a record of what they manage, plus a graph of dependencies and knowledge of every resource type, and that's what we'll use next.
+</Think>
+
+**Next:** S36, OpenTofu basics: the same three resources as providers, resources and references, the plan and apply loop, and the dependency graph it builds from them.
