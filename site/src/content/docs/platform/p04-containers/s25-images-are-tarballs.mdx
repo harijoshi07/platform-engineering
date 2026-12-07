@@ -1,0 +1,405 @@
+---
+title: 'S25 · Images are tarballs'
+description: Pull an image from Docker Hub with curl and jq, check every file against its digest, read the config and the layers, unpack them into a root filesystem and run it with S23's namespaces and chroot. Then see why deleting a file in a Dockerfile doesn't shrink the image, and stack layers yourself with overlayfs.
+sidebar:
+  label: 'S25 · Images are tarballs'
+  order: 25
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**pull an image with curl** → **config and layers** → **layers, and deleting that doesn't delete** → **overlayfs by hand**. Win: you pull Alpine without any container tool, run it in namespaces with `chroot`, and can explain exactly what's in every byte of an image.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s25-recall-ns" prompt="S23: your hand-made container had its own hostname, PIDs and network. What did ls / show inside it, and which namespace would let it have a different root without changing the host's?" revealLabel="Check">
+The host's own files: it was Fedora inside. A **mount** namespace lets a process change its mounts, including what's at `/`, without the host seeing it. Today supplies the other half: the files to put there, which is all an image is. ([S23](../s23-namespaces/))
+</Think>
+
+<Think id="pf-s25-recall-sha" prompt="S21: what did sha256sum -c SHA256SUMS prove about a downloaded release, and what didn't it prove?" revealLabel="Check">
+That each file is byte-for-byte the one the checksum was made from: any change gives a different hash. Not *who* made it: anyone who can change the file can change the checksum list too. Today every part of an image is named by its sha256, the same idea built into the format. ([S21](../../p03-go/s21-testing-and-shipping/))
+</Think>
+
+## The problem
+
+`docker pull`, `podman build`, "the image is 1.2 GB", "it works with `latest` but not with the digest", "why is my image still huge after I deleted the build files": all of it is about one format, and it's much simpler than the tools make it look. An image is a few JSON files and some tar archives, each named by its SHA-256, defined by the **OCI image spec** that Docker, podman, containerd, Kubernetes and every registry follow. Today you take one apart with `curl`, `jq`, `tar` and `mount`.
+
+## Brick 1 · Pull an image with curl
+
+A registry is an HTTP API. `pull.sh` fetches an image for this machine's CPU from Docker Hub with nothing else:
+
+```bash
+#!/bin/bash
+# pull.sh REPO TAG DIR: pull one image for this machine's CPU from Docker Hub
+# with nothing but curl and jq, checking every file against its digest.
+set -euo pipefail
+repo=${1:?usage: pull.sh REPO TAG DIR}
+tag=${2:?usage: pull.sh REPO TAG DIR}
+dir=${3:?usage: pull.sh REPO TAG DIR}
+case $(uname -m) in
+  aarch64) arch=arm64 ;;
+  x86_64) arch=amd64 ;;
+  *) echo "unknown CPU $(uname -m)" >&2; exit 1 ;;
+esac
+[[ $repo == */* ]] || repo=library/$repo # official images live under library/
+reg=https://registry-1.docker.io/v2/$repo
+
+# Docker Hub wants a (free, anonymous) token, even for public images.
+token=$(curl -fsS "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull" | jq -r .token)
+get() { curl -fsSL -H "Authorization: Bearer $token" -H "Accept: $1" "$2"; }
+
+mkdir -p "$dir/blobs"
+
+# 1. The index: one manifest per platform.
+get application/vnd.oci.image.index.v1+json "$reg/manifests/$tag" > "$dir/index.json"
+digest=$(jq -r --arg a "$arch" \
+  '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest' \
+  "$dir/index.json" | head -1)
+echo "linux/$arch manifest: $digest"
+
+# 2. The manifest for this platform: a config and a list of layers, each named by its digest.
+get application/vnd.oci.image.manifest.v1+json "$reg/manifests/$digest" > "$dir/manifest.json"
+echo "${digest#sha256:}  $dir/manifest.json" | sha256sum -c --quiet
+
+# 3. Every blob, fetched by digest and checked against it.
+for d in $(jq -r '.config.digest, .layers[].digest' "$dir/manifest.json"); do
+  get '*/*' "$reg/blobs/$d" > "$dir/blobs/${d#sha256:}"
+  echo "${d#sha256:}  $dir/blobs/${d#sha256:}" | sha256sum -c --quiet
+  echo "ok $d"
+done
+```
+
+```console
+$ bash pull.sh alpine 3.22 alpine
+linux/arm64 manifest: sha256:e233f2058b0628266762f745a2c17e623b418e0090f47d223909d1f9a7d4367e
+ok sha256:062964a69725bb96611dae2ac911a5a1ab3f8d32fe6f096f267d77f09e55a99c
+ok sha256:fea5b91588ca539ff8a89d7d5df6c6d65d6ab7bd89145ba57f32c302cf02ffbe
+$ ls -l alpine alpine/blobs
+alpine:
+ 256 Dec  7 22:30 blobs
+9218 Dec  7 22:30 index.json
+1025 Dec  7 22:30 manifest.json
+
+alpine/blobs:
+    627 Dec  7 22:30 062964a69725bb96611dae2ac911a5a1ab3f8d32fe6f096f267d77f09e55a99c
+4127385 Dec  7 22:30 fea5b91588ca539ff8a89d7d5df6c6d65d6ab7bd89145ba57f32c302cf02ffbe
+```
+
+(Owner columns trimmed.) Three levels, each pointing to the next by digest:
+
+1. **The index** (`index.json`, served as `application/vnd.oci.image.index.v1+json`): "a higher-level manifest which points to specific image manifests, ideal for one or more platforms". Alpine's has 16 entries: 8 platforms (386, amd64, arm64 v8, arm v6 and v7, ppc64le, riscv64, s390x) and 8 build attestations, records of how each was built, marked `unknown/unknown` so no client runs them. That's how `alpine:3.22` means the right thing on a Mac, a Graviton server and a PC.
+2. **The manifest** for one platform: "an image manifest provides a configuration and set of layers for a single container image for a specific architecture and operating system."
+3. **The blobs**, named by their digest: here a 627-byte config and one 4 MB layer.
+
+```console
+$ jq . alpine/manifest.json
+{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.manifest.v1+json",
+  "config": {
+    "mediaType": "application/vnd.oci.image.config.v1+json",
+    "digest": "sha256:062964a69725bb96611dae2ac911a5a1ab3f8d32fe6f096f267d77f09e55a99c",
+    "size": 627
+  },
+  "layers": [
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:fea5b91588ca539ff8a89d7d5df6c6d65d6ab7bd89145ba57f32c302cf02ffbe",
+      "size": 4127385
+    }
+  ],
+  "annotations": { … "org.opencontainers.image.version": "3.22.8" }
+}
+```
+
+Every `sha256sum -c` in `pull.sh` passed: each file is exactly what its name says. That's **content addressing**, and the spec's manifest page names it as the first goal: "content-addressable images, by supporting an image model where the image's configuration can be hashed to generate a unique ID for the image and its components." You've seen that ID before:
+
+```console
+$ podman images --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}' | grep alpine
+sha256:062964a69725bb96611dae2ac911a5a1ab3f8d32fe6f096f267d77f09e55a99c docker.io/library/alpine:3.22
+```
+
+An image's ID is its config's digest. A tag (`3.22`) is a name someone can move to another manifest tomorrow; a digest (`alpine@sha256:e233…`) can only ever mean these bytes. That's why production deploys pin digests (phase 5).
+
+## Brick 2 · Config and layers
+
+The config is what to run and how:
+
+```console
+$ jq . alpine/blobs/062964a6…
+{
+  "architecture": "arm64",
+  "config": {
+    "Env": [
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    ],
+    "Cmd": [
+      "/bin/sh"
+    ],
+    "WorkingDir": "/"
+  },
+  "created": "2026-11-05T18:01:07.081961554Z",
+  "history": [
+    {
+      "created": "2026-11-05T18:01:07.081961554Z",
+      "created_by": "ADD alpine-minirootfs-3.22.8-aarch64.tar.gz / # buildkit",
+      "comment": "buildkit.dockerfile.v0"
+    },
+    {
+      "created": "2026-11-05T18:01:07.081961554Z",
+      "created_by": "CMD [\"/bin/sh\"]",
+      "comment": "buildkit.dockerfile.v0",
+      "empty_layer": true
+    }
+  ],
+  "os": "linux",
+  "rootfs": {
+    "type": "layers",
+    "diff_ids": [
+      "sha256:d0af45c05d06b9fef7731c3ddeeb7141f22477266bb3895a68d3492af49d191b"
+    ]
+  },
+  "variant": "v8"
+}
+```
+
+`Cmd`, `Env`, `WorkingDir`: the Dockerfile's instructions, as data. `history`: one entry per instruction (`CMD` made no layer, so `empty_layer`). And `diff_ids`, which the spec defines: "A layer DiffID is the digest over the layer's uncompressed tar archive". The layer itself is a gzipped tar of files:
+
+```console
+$ file alpine/blobs/fea5b915…
+alpine/blobs/fea5b915…: gzip compressed data, …
+$ gunzip -c alpine/blobs/fea5b915… | sha256sum
+d0af45c05d06b9fef7731c3ddeeb7141f22477266bb3895a68d3492af49d191b  -
+$ tar tzvf alpine/blobs/fea5b915… | head -5
+drwxr-xr-x 0/0               0 2026-11-05 15:05 bin/
+lrwxrwxrwx 0/0               0 2026-11-05 15:05 bin/arch -> /bin/busybox
+lrwxrwxrwx 0/0               0 2026-11-05 15:05 bin/ash -> /bin/busybox
+lrwxrwxrwx 0/0               0 2026-11-05 15:05 bin/base64 -> /bin/busybox
+lrwxrwxrwx 0/0               0 2026-11-05 15:05 bin/bbconfig -> /bin/busybox
+$ tar tzf alpine/blobs/fea5b915… | wc -l
+519
+```
+
+The uncompressed digest matches `diff_ids`, so the two names (compressed for the registry, uncompressed for the config) both check out. 519 files, owned by 0/0 (root). Unpack them, and you have a root filesystem:
+
+```console
+$ mkdir rootfs && sudo tar xzf alpine/blobs/fea5b915… -C rootfs --numeric-owner
+$ ls rootfs
+bin  dev  etc  home  lib  media  mnt  opt  proc  root  run  sbin  srv  sys  tmp  usr  var
+$ sudo du -sh rootfs
+9.7M	rootfs
+```
+
+(`--numeric-owner` keeps the archive's numeric owners instead of mapping names through the host's `/etc/passwd`.) Now S23's command, with one addition: `chroot`, which runs a program with a different directory as its `/`.
+
+```console
+$ sudo chroot rootfs /bin/sh -c 'cat /etc/os-release | head -2'
+NAME="Alpine Linux"
+ID=alpine
+$ sudo unshare --pid --fork --uts --mount --net --ipc chroot rootfs /bin/sh -c 'mount -t proc proc /proc; hostname alpine-box; echo hostname: $(hostname); ps; ip link; cat /etc/alpine-release; id'
+hostname: alpine-box
+PID   USER     TIME  COMMAND
+    1 root      0:00 /bin/sh -c mount -t proc proc /proc; hostname alpine-box; echo hostname: $(hostname); ps; ip link; cat /etc/alpine-release; id
+    5 root      0:00 ps
+1: lo: <LOOPBACK> mtu 65536 qdisc noop state DOWN qlen 1000
+    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+3.22.8
+uid=0(root) gid=0(root) groups=0(root)
+```
+
+That's a container. Alpine's files, Alpine's BusyBox `ps` and `ip`, its own PID 1, hostname and network, and no container tool anywhere: `curl`, `tar`, `unshare` and `chroot`. Missing compared with podman: a cgroup (S24), a network connection (S23's veth), and the safer `pivot_root` instead of `chroot` (S26), but the core is here.
+
+## Brick 3 · Layers, and deleting that doesn't delete
+
+Most images have several layers, one per instruction that changes files. Build one with a lesson in it:
+
+```console
+$ cat Containerfile
+FROM alpine:3.22
+RUN head -c 20000000 /dev/urandom > /big
+RUN rm /big
+$ podman build -q -t s25-layers .
+4ec43bb2b6d01b65494b716310b3fdf9d9bebfbfe57222c0f097bec69cda20a2
+$ podman history --format '{{.ID}} {{.Size}} {{.CreatedBy}}' s25-layers
+4ec43bb2b6d0 1.54kB /bin/sh -c rm /big
+7ecd15e2ba91 20MB /bin/sh -c head -c 20000000 /dev/urandom >...
+062964a69725 0B CMD ["/bin/sh"]
+<missing> 8.82MB ADD alpine-minirootfs-3.22.8-aarch64.tar.g...
+$ podman image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E 's25|alpine'
+localhost/s25-layers:latest 28.8 MB
+docker.io/library/alpine:3.22 8.83 MB
+```
+
+`/big` was deleted, and the image is still 20 MB bigger than Alpine. Save it in OCI layout (the same index, manifests and blobs as on the registry) and look inside each layer:
+
+```console
+$ podman save --format oci-dir -o oci s25-layers
+$ jq '.layers' oci/blobs/sha256/675026fe…
+[
+  { "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": "sha256:c7f15cf146e13612efb7407bbc7876b2c0817d6263cd5f08016b3193ae71eadd", "size": 4220739 },
+  { "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": "sha256:10089c16a91f48b9b410a6055c7d2d74e5adc9e6beaefa5bcb93d7b7623c38e5", "size": 20002460 },
+  { "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": "sha256:972126b41aa5ba77552db7120a3019bfdbc4bbf96192b6d3802c5d896a337894", "size": 90 }
+]
+$ tar tzvf oci/blobs/sha256/10089c16…        # layer 2
+-rw-r--r-- 0/0        20000000 2026-12-07 22:31 big
+$ tar tzvf oci/blobs/sha256/972126b4…        # layer 3
+---------- 0/0               0 2026-12-07 22:31 .wh.big
+```
+
+(The `jq` output is compacted onto one line per layer.) Layer 2 holds the 20 MB file; random data doesn't compress. Layer 3 is 90 bytes and holds one empty file, `.wh.big`. The spec: "A whiteout file is an empty file with a special filename that signifies a path should be deleted. A whiteout filename consists of the prefix `.wh.` plus the basename of the path to be deleted." Layers are only ever **added**: a later layer can hide a file, never remove the bytes of an earlier one. Every pull still downloads layer 2. That's why a Dockerfile installs and cleans up in the *same* `RUN`, and why S27's multi-stage builds exist.
+
+One more thing in that list: the base layer's digest is `c7f15cf1…`, not the `fea5b915…` you pulled. podman compressed it again when saving, and gzip output varies. Its uncompressed digest didn't change:
+
+```console
+$ gunzip -c oci/blobs/sha256/c7f15cf1… | sha256sum
+d0af45c05d06b9fef7731c3ddeeb7141f22477266bb3895a68d3492af49d191b  -
+```
+
+The same `d0af45c0…` as Alpine's `diff_ids`. Compressed digests name the download; DiffIDs name the content.
+
+## Brick 4 · Overlayfs by hand
+
+A container doesn't unpack its layers into one directory; it stacks them with **overlayfs**. The kernel's docs: "An overlay filesystem combines two filesystems - an ‘upper’ filesystem and a ‘lower’ filesystem. When a name exists in both filesystems, the object in the ‘upper’ filesystem is visible while the object in the ‘lower’ filesystem is either hidden or, in the case of directories, merged with the ‘upper’ object." It can have several lower layers, which "will be stacked beginning from the rightmost one and going left". Extract each of the three layers into its own directory and stack them:
+
+```console
+$ mkdir -p ovl/{l1,l2,l3,upper,work,merged}   # then tar xzf each layer into l1, l2, l3
+$ ls -A ovl/l2 ovl/l3
+ovl/l2:
+big
+
+ovl/l3:
+.wh.big
+$ cd ovl
+$ sudo mount -t overlay overlay -o lowerdir=l3:l2:l1,upperdir=upper,workdir=work merged
+$ ls -A merged
+big bin dev etc home lib media mnt opt proc root run sbin srv sys tmp usr var .wh.big
+```
+
+`big` is back, and `.wh.big` is just a file: overlayfs doesn't speak OCI. Its own whiteout is different: "A whiteout is created as a character device with 0/0 device number". Converting one to the other is part of what a runtime does when it unpacks a layer:
+
+```console
+$ sudo umount merged
+$ sudo rm l3/.wh.big && sudo mknod l3/big c 0 0 && ls -l l3
+total 0
+crw-r--r--. 1 root root 0, 0 Dec  7 22:31 big
+$ sudo mount -t overlay overlay -o lowerdir=l3:l2:l1,upperdir=upper,workdir=work merged
+$ ls -A merged
+bin dev etc home lib media mnt opt proc root run sbin srv sys tmp usr var
+$ ls merged/big
+ls: cannot access 'merged/big': No such file or directory
+```
+
+Gone from the view; still 20 MB in `l2`. The **upper** directory is the container's own writable layer. Change things through `merged`:
+
+```console
+$ echo hello | sudo tee merged/new.txt >/dev/null
+$ echo 'changed' | sudo tee -a merged/etc/motd >/dev/null
+$ sudo rm merged/etc/hostname
+$ sudo find upper | sort
+upper
+upper/etc
+upper/etc/hostname
+upper/etc/motd
+upper/new.txt
+$ ls -l upper/etc
+total 4
+c---------. 2 root root 0, 0 Dec  7 22:31 hostname
+-rw-r--r--. 1 root root  292 Dec  7 22:31 motd
+$ wc -c l1/etc/motd upper/etc/motd
+284 l1/etc/motd
+292 upper/etc/motd
+```
+
+Three rules, all visible. A new file goes to `upper`. Changing a lower file first copies it up whole: "the file is first copied from the lower filesystem to the upper filesystem (copy_up)" (so changing one byte of a 1 GB file in a container copies 1 GB). Deleting a lower file writes a whiteout in `upper`. The lower layers never change, which is why a hundred containers can share one copy of an image's layers, and why everything a container wrote disappears with its `upper` directory when you delete the container. Data you want to keep goes in a volume (phase 5).
+
+<Think id="pf-s25-think-cache" prompt="Two images both start FROM alpine:3.22. On a machine that already has one, how much of the other has to be downloaded for that base, and what makes that safe?" revealLabel="Check">
+Nothing for the base: its layer has the same digest in both manifests, and the runtime already has a blob with that digest, so it reuses it. Safe because the name *is* the hash of the content: if the bytes were different, so would the digest be. The same goes for any shared layer, which is why ordering Dockerfile instructions from least to most frequently changed makes pulls and builds faster.
+</Think>
+
+## 📖 Primary source
+
+The [OCI Image Format Specification](https://github.com/opencontainers/image-spec) (v1.1.1): *Image Manifest* (`manifest.md`), *Image Index* (`image-index.md`), the *Changesets* and *Whiteouts* sections of *Image Layer Filesystem Changeset* (`layer.md`), and the `rootfs` field in *Image Configuration* (`config.md`). About 40 minutes. For brick 4, the [overlayfs](https://docs.kernel.org/filesystems/overlayfs.html) page's *Upper and Lower*, *whiteouts and opaque directories* and *Non-directories* sections.
+
+## Hands-on
+
+<Steps>
+
+1. `pull.sh`: write it, `shellcheck` it, pull `alpine 3.22`. Open `index.json` with `jq` and list every entry (`jq -r '.manifests[].platform | "\(.os)/\(.architecture)"'`). Which are images, and which are attestations?
+
+2. Change one byte of the layer blob (`printf 'x' | dd of=FILE bs=1 seek=100 conv=notrunc`) and check it with `sha256sum -c`. What would a runtime do with that layer?
+
+3. Brick 2: unpack, `chroot`, and the `unshare … chroot` container. Inside it, `apk --version` works; `apk add curl` doesn't. Why not? (S23 has the answer, and the hands-on step 3 there the fix.)
+
+4. Brick 3: build `s25-layers`, read `podman history`, save as `oci-dir`, and find the whiteout. Then rewrite the Containerfile so `/big` never reaches a layer (one `RUN` that creates and deletes it), rebuild, and compare sizes.
+
+5. Brick 4: overlayfs by hand, including both mounts and all three kinds of change in `upper`. Unmount and `sudo rm -rf ovl` when done.
+
+6. Pull a bigger image with several layers, e.g. `pull.sh library/python 3.14-alpine py`, and match every layer in the manifest to an entry in the config's `history` (`empty_layer` entries have no layer).
+
+7. Stretch: Docker Hub limits anonymous pulls. `pull.sh` prints none of the response headers; add `-D headers.txt` to the index request and find the rate-limit headers. **Don't paste that file anywhere**: one of the headers contains your public IP address.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="docker pull alpine:3.22 on an arm64 machine. How does the registry give it arm64 files rather than amd64?"
+  options={[
+    'The client sends its CPU in a header',
+    'The tag points to an index; the client picks the manifest',
+    'Docker Hub stores one image per CPU and tag',
+  ]}
+  answer={1}
+>
+The tag resolves to an image index listing one manifest per platform. The client chooses the one matching its OS and architecture, as `pull.sh` does with `jq`.
+</Quiz>
+
+<Quiz
+  question="A Dockerfile has RUN download-sdk.sh then RUN rm -rf /sdk on the next line. How big is the final image?"
+  options={[
+    'As big as with the SDK: a later layer only hides it',
+    'As big as without the SDK: it was deleted',
+    'Smaller than both: deleting compacts the layers',
+  ]}
+  answer={0}
+>
+Layers only add. The `rm` creates a layer with whiteouts; the SDK's bytes stay in the earlier layer and are pulled every time. Do both in one `RUN`, or use a multi-stage build.
+</Quiz>
+
+<Quiz
+  question="The same base layer shows a different digest in a podman save than on Docker Hub. What stayed the same?"
+  options={[
+    'Its size in the manifest',
+    'Nothing: it is now a different layer',
+    'Its DiffID, the hash of the uncompressed tar',
+  ]}
+  answer={2}
+>
+The manifest names the compressed blob; recompressing gives different bytes and a different digest. The config's `diff_ids` name the uncompressed content, which didn't change.
+</Quiz>
+
+<Quiz
+  question="In a running container, a process appends one line to a 500 MB log file that came from the image. What happens on disk?"
+  options={[
+    'The line is appended to the file in the image layer',
+    'The whole 500 MB file is copied to the upper layer first',
+    'Only the new line is written to the upper layer',
+  ]}
+  answer={1}
+>
+Lower layers are read-only. Writing to a lower file triggers copy-up of the whole file into `upper`, then the change. Logs and data belong in volumes or on stdout, not in the image's files.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s25-teachback" prompt="Explain to a teammate, in 4–5 sentences, what happens between podman pull alpine:3.22 and a shell running inside it, using: index, manifest, digest, config, layer, DiffID, overlayfs, upper." revealLabel="Compare with a model answer">
+*Model answer:* The tag `alpine:3.22` resolves to an image index, from which the client picks the manifest for its platform; the manifest names a config and a list of layers, each by the SHA-256 digest of its bytes, and the client downloads each blob and checks it against its digest. The config holds what to run (`Cmd`, `Env`, `WorkingDir`) and the DiffIDs, the hashes of each layer's uncompressed tar. The runtime unpacks each layer into its own directory, turning `.wh.` files into overlayfs whiteouts, and to start a container it mounts them with overlayfs as read-only lower layers under a fresh, empty upper directory. Then it creates the namespaces and cgroup, makes that merged directory the process's root, and starts `Cmd`: every change the shell makes lands in `upper`, which disappears when the container is removed.
+</Think>
+
+**Next:** S26, a runtime in Go: about 200 lines that do what `podman run` did for you here, namespaces, a cgroup with limits, and `pivot_root` into a root filesystem, and run your Dristi image's files with it.
