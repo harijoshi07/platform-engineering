@@ -1,0 +1,348 @@
+---
+title: 'S23 · Namespaces'
+description: A container is a process, and the kernel has no 'container' object. With unshare and nsenter, give a shell its own hostname, process IDs, mounts and network, see the two classic PID-namespace mistakes, then find the same namespaces around a real podman container, and learn why it takes 10 seconds to stop.
+sidebar:
+  label: 'S23 · Namespaces'
+  order: 23
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**what a namespace is** → **PIDs** → **mounts and network** → **a real container, and PID 1**. Win: you build most of a container by hand with one command, find the identical pieces around a podman container, and fix the 10-second `stop` that every container platform hits.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s23-recall-proc" prompt="S02: how does a new process start on Linux, what is its parent, and where in /proc would you look to see a process's command line and open files?" revealLabel="Check">
+A process calls `fork` (a copy of itself, the child), and the child usually calls `exec` to become another program; the forking process is its parent (PPID). `/proc/PID/cmdline` and `/proc/PID/fd/`. Today you'll see `/proc/PID/ns/`, and why `ps` inside a container needs its *own* `/proc`. ([S02](../../p01-linux/s02-processes-from-the-inside/))
+</Think>
+
+<Think id="pf-s23-recall-netns" prompt="S13: how did the firewall lab give each machine its own interfaces and routing table on one VM, and what joined two of them?" revealLabel="Check">
+`ip netns add NAME` made a network namespace each, and a **veth pair** (two interfaces joined like a cable) with one end moved into each namespace connected them; `ip netns exec NAME …` ran commands inside. That was one namespace type used on its own. ([S13](../../p02-networks/s13-firewalls-and-nat/))
+</Think>
+
+## The problem
+
+From phase 5 on, everything you deploy runs in containers, and when one misbehaves (won't stop, can't see the network, sees the wrong files, gets killed for memory) "it's a container" explains nothing. The kernel has no such thing. What it has are **namespaces**, which change what a process can *see*, and **cgroups**, which limit what it can *use* (S24). A runtime like Docker, podman or containerd is a program that sets those up and then starts your process. This phase builds each piece by hand, ending in S26 with your own small runtime in Go. Today: namespaces.
+
+## Brick 1 · What a namespace is
+
+From today's primary source: "A namespace wraps a global system resource in an abstraction that makes it appear to the processes within the namespace that they have their own isolated instance of the global resource. Changes to the global resource are visible to other processes that are members of the namespace, but are invisible to other processes." ([namespaces(7)](https://man7.org/linux/man-pages/man7/namespaces.7.html))
+
+Every process is in one namespace of each type, all the time. They're listed under `/proc`:
+
+```console
+$ ls -l /proc/$$/ns
+cgroup -> cgroup:[4026531835]
+ipc -> ipc:[4026531839]
+mnt -> mnt:[4026531832]
+net -> net:[4026531833]
+pid -> pid:[4026531836]
+pid_for_children -> pid:[4026531836]
+time -> time:[4026531834]
+time_for_children -> time:[4026531834]
+user -> user:[4026531837]
+uts -> uts:[4026531838]
+```
+
+(Trimmed to the name and target.) The number is the namespace's identity: two processes showing the same number share it. Eight types, from the man page's table:
+
+| Namespace | Isolates |
+|---|---|
+| Cgroup | Cgroup root directory |
+| IPC | System V IPC, POSIX message queues |
+| Network | Network devices, stacks, ports, etc. |
+| Mount | Mount points |
+| PID | Process IDs |
+| Time | Boot and monotonic clocks |
+| User | User and group IDs |
+| UTS | Hostname and NIS domain name |
+
+`unshare` runs a program in new namespaces of the types you name; `nsenter` runs a program inside the namespaces of a process that's already running (that's `docker exec`). The simplest is **UTS**, which per [uts_namespaces(7)](https://man7.org/linux/man-pages/man7/uts_namespaces.7.html) isolates "two system identifiers: the hostname and the NIS domain name":
+
+```console
+$ readlink /proc/$$/ns/uts
+uts:[4026531838]
+$ sudo unshare --uts bash -c 'hostname box; echo "inside: $(hostname) $(readlink /proc/$$/ns/uts)"'
+inside: box uts:[4026532407]
+$ hostname
+lima-lab
+```
+
+A different namespace number, a different hostname, and the machine's own is untouched. That's why every container has its own hostname.
+
+## Brick 2 · Process IDs
+
+A **PID namespace** gives processes their own numbering, starting at 1. Done right:
+
+```console
+$ sudo unshare --pid --fork --mount-proc bash -c 'echo "my PID: $$"; ps -ef; exit 0'
+my PID: 1
+UID          PID    PPID  C STIME TTY          TIME CMD
+root           1       0  0 22:20 ?        00:00:00 bash -c echo "my PID: $$"; ps -ef; exit 0
+root           2       1  0 22:20 ?        00:00:00 ps -ef
+```
+
+bash is PID 1 and sees only itself and its child. (The `exit 0` keeps bash alive: given one last command, bash `exec`s it instead of forking, and `ps` would have been PID 1.) Both flags are there for a reason, and leaving either out is a classic mistake. Without **`--fork`**:
+
+```console
+$ sudo unshare --pid bash -c 'echo "my PID: $$"; /bin/true; /bin/true; echo after'
+my PID: 53061
+bash: fork: Cannot allocate memory
+```
+
+A new PID namespace applies to the **children** of the process that creates it, not to that process itself. So bash kept its normal PID, its first child (`/bin/true`) became PID 1 of the new namespace, and exited. [pid_namespaces(7)](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html): "If the "init" process of a PID namespace terminates, the kernel terminates all of the processes in the namespace via a SIGKILL signal", and then "a subsequent fork(2) into this PID namespace fail with the error ENOMEM". ENOMEM is "Cannot allocate memory": a misleading message for "this namespace is dead". `--fork` makes `unshare` fork first, so your program is that first child, PID 1. Without **`--mount-proc`**:
+
+```console
+$ sudo unshare --pid --fork bash -c 'echo "my PID: $$"; ps -e | head -4'
+my PID: 1
+    PID TTY          TIME CMD
+      1 ?        00:00:06 systemd
+      2 ?        00:00:00 kthreadd
+      3 ?        00:00:00 pool_workqueue_release
+```
+
+bash *is* PID 1, but `ps` shows the host: `ps` reads `/proc`, and that's still the host's `/proc`. `--mount-proc` mounts a fresh one for the new namespace, which the `unshare` man page notes "also implies creating a new mount namespace since the /proc mount would otherwise mess up existing programs on the system".
+
+**One process, two PIDs.** Start one in the background and look from both sides:
+
+```console
+$ sudo unshare --pid --fork --mount-proc sleep 300 &
+$ ps -o pid,ppid,user,cmd -C unshare,sleep
+    PID    PPID USER     CMD
+  53175   53172 root     unshare --pid --fork --mount-proc sleep 300
+  53176   53175 root     sleep 300
+$ sudo nsenter --target 53176 --pid --mount ps -ef
+UID          PID    PPID  C STIME TTY          TIME CMD
+root           1       0  0 22:20 ?        00:00:00 sleep 300
+root           2       0  0 22:20 ?        00:00:00 ps -ef
+$ sudo readlink /proc/53176/ns/pid /proc/self/ns/pid
+pid:[4026532409]
+pid:[4026531836]
+```
+
+The host calls it 53176; inside it's 1. The host sees everything in the child namespace; the child sees nothing outside. That's how `ps` on a server lists every container's processes, and why `kill` on the host works on them.
+
+## Brick 3 · Mounts and network
+
+A **mount namespace** gives a process its own list of mounts. Mount a `tmpfs` inside one:
+
+```console
+$ mkdir -p /tmp/box
+$ sudo unshare --mount bash -c 'mount -t tmpfs none /tmp/box && echo hello > /tmp/box/inside.txt && findmnt /tmp/box && ls /tmp/box'
+TARGET   SOURCE FSTYPE OPTIONS
+/tmp/box none   tmpfs  rw,relatime,seclabel,inode64
+inside.txt
+$ findmnt /tmp/box; echo "[exit $?]"
+[exit 1]
+$ ls -A /tmp/box
+$
+```
+
+Outside, there's no mount and no file. (By default `unshare` makes the new namespace's mounts **private**, per its man page: "The default is to set the propagation to private." Without that, a mount inside could show up outside.) This is how a container gets its own root filesystem: a mount namespace, then a different `/` mounted in it. That's S25 and S26.
+
+A **network namespace** starts with nothing but a loopback interface, and that's down. [network_namespaces(7)](https://man7.org/linux/man-pages/man7/network_namespaces.7.html): they isolate "network devices, IPv4 and IPv6 protocol stacks, IP routing tables, firewall rules, the /proc/net directory…":
+
+```console
+$ sudo unshare --net bash -c 'ip -br link; ip route; ping -c1 -W1 192.168.5.2'
+lo               DOWN           00:00:00:00:00:00 <LOOPBACK>
+ping: connect: Network is unreachable
+```
+
+No routes at all: S09's "Network is unreachable" at once. To connect it, do what S13 did, but by PID instead of by name: create a veth pair with one end placed straight into the process's namespace.
+
+```console
+$ sudo unshare --net --uts bash -c 'hostname box; sleep 300' &
+$ P=$(pgrep -x sleep -n)
+$ sudo ip link add veth-host type veth peer name veth-box netns $P
+$ sudo ip addr add 10.99.0.1/24 dev veth-host && sudo ip link set veth-host up
+$ sudo nsenter --target $P --net ip addr add 10.99.0.2/24 dev veth-box
+$ sudo nsenter --target $P --net ip link set veth-box up
+$ sudo nsenter --target $P --net ip link set lo up
+$ sudo nsenter --target $P --net --uts bash -c 'hostname; ip -br addr; ping -c1 -W1 10.99.0.1 | head -2'
+box
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+veth-box@if44    UP             10.99.0.2/24 fe80::2422:64ff:fed7:ffe0/64
+PING 10.99.0.1 (10.99.0.1) 56(84) bytes of data.
+64 bytes from 10.99.0.1: icmp_seq=1 ttl=64 time=0.070 ms
+$ sudo kill $P
+$ ip link show veth-host
+Device "veth-host" does not exist.
+```
+
+When the last process in the namespace ended, the namespace was freed and took the cable with it: "When a namespace is freed, the veth(4) devices that it contains are destroyed." (S13's `ip netns add` keeps a namespace alive with no processes by bind-mounting it to a file in `/run/netns`; that's the only difference.) A container runtime does exactly this, plus a bridge on the host side and NAT out (S13 again), which is how a container reaches the internet.
+
+**All at once.** Every namespace from today, in one command:
+
+```console
+$ sudo unshare --uts --pid --fork --mount-proc --net --mount bash -c 'hostname box; …'
+hostname: box
+processes:
+    PID TTY          TIME CMD
+      1 ?        00:00:00 bash
+      4 ?        00:00:00 ps
+links:
+lo               DOWN           00:00:00:00:00:00 <LOOPBACK>
+root filesystem:
+afs
+bin
+boot
+…
+NAME="Fedora Linux"
+VERSION="45 (Cloud Edition)"
+```
+
+Own hostname, own processes, own network, and the **host's** files: it's Fedora in there, not your image. Namespaces control what a process sees; nothing yet changes its `/` (S25, S26) or limits its memory and CPU (S24).
+
+## Brick 4 · A real container, and PID 1
+
+Here's a podman container, from the outside:
+
+```console
+$ podman run -d --name s23a alpine:3.22 sleep 300
+$ podman inspect --format '{{.State.Pid}}' s23a
+53469
+$ podman exec s23a ps
+PID   USER     TIME  COMMAND
+    1 root      0:00 sleep 300
+    2 root      0:00 ps
+$ lsns -p 53469 -o NS,TYPE,PID,COMMAND
+        NS TYPE     PID COMMAND
+4026531834 time     841 /usr/lib/systemd/systemd --user
+4026532407 user   53274 catatonit -P
+4026532410 net    53469 sleep 300
+4026532561 uts    53469 sleep 300
+4026532562 ipc    53469 sleep 300
+4026532563 pid    53469 sleep 300
+4026532564 cgroup 53469 sleep 300
+4026532565 mnt    53469 sleep 300
+$ podman exec s23a hostname
+49242cd03689
+```
+
+`sleep` with six namespaces of its own (net, uts, ipc, pid, cgroup, mnt), the hostname set to the container ID, PID 1 inside. The user namespace belongs to podman's helper because this is **rootless** podman, running as your user: inside, root is mapped to you outside (S04; hands-on step 6). It's the same thing you just built, done by a program.
+
+Now stop it:
+
+```console
+$ podman stop s23a          # took 10.12 s
+… level=warning msg="StopSignal SIGTERM failed to stop container s23a in 10 seconds, resorting to SIGKILL"
+s23a
+```
+
+Ten seconds, every time. The reason is the special rule for PID 1, from pid_namespaces(7): "Only signals for which the "init" process has established a signal handler can be sent to the "init" process by other members of the PID namespace. This restriction applies even to privileged processes" and, from the parent namespace, likewise "only if the "init" process has established a handler for that signal", except that "SIGKILL or SIGSTOP are treated exceptionally: these signals are forcibly delivered when sent from an ancestor PID namespace." I checked each case against the `sleep 300` from brick 2:
+
+| Signal to PID 1 (`sleep`, no handlers) | From | Result |
+|---|---|---|
+| SIGTERM | inside (`nsenter … kill -TERM 1`) | ignored |
+| SIGKILL | inside | ignored |
+| SIGTERM | outside (`kill -TERM 53176`) | ignored |
+| SIGKILL | outside | killed |
+
+For any other process, SIGTERM with no handler means "terminate". For PID 1 of a namespace, it means nothing. `sleep` never installs a handler, so podman's SIGTERM did nothing, it waited its default (`podman stop --help`: "Seconds to wait for stop before killing the container (default 10)"), and then sent SIGKILL. Every deploy, every scale-down, every node drain pays those 10 seconds per container, and the app never gets to finish its requests (S19's graceful shutdown never runs).
+
+Two fixes. Either PID 1 handles SIGTERM itself (S19's Go server does: `signal.NotifyContext` installs a handler, so as PID 1 it would get the signal and shut down gracefully), or a tiny **init** runs as PID 1 and passes signals on. podman has one built in, `--init`, which its man page describes as "an init inside the container that forwards signals and reaps processes":
+
+```console
+$ podman run -d --init --name s23b alpine:3.22 sleep 300
+$ podman exec s23b ps
+PID   USER     TIME  COMMAND
+    1 root      0:00 /run/podman-init -- sleep 300
+    2 root      0:00 sleep 300
+    3 root      0:00 ps
+$ podman stop s23b          # took 0.11 s
+s23b
+```
+
+0.11 s. `sleep` is PID 2 now, an ordinary process, so SIGTERM ends it. (Docker's `--init` does the same with a program called tini; in Kubernetes, which has no such flag, the image or the app has to handle it. Phase 7.)
+
+<Think id="pf-s23-think-shell" prompt="A Dockerfile ends with CMD python app.py (shell form, no brackets), which runs as /bin/sh -c &quot;python app.py&quot;. The app handles SIGTERM correctly. Why might docker stop still take 10 seconds?" revealLabel="Check">
+PID 1 is the shell, not Python. Depending on the shell, it either has no SIGTERM handler (so as PID 1 it ignores the signal) or doesn't pass it to its child; either way the app never hears it and gets SIGKILLed after 10 s. Fixes: exec form, `CMD ["python", "app.py"]`, so Python is PID 1 and its handler counts; or `exec python app.py` in a script; or an init (`--init`). You'll check your Dristi image for this in S27.
+</Think>
+
+## 📖 Primary source
+
+[namespaces(7)](https://man7.org/linux/man-pages/man7/namespaces.7.html): the description, the table, and *The /proc/pid/ns/ directory* (about 15 minutes). Then [pid_namespaces(7)](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html): *The namespace "init" process* (10 minutes). Fedora doesn't install section 7 pages by default; `sudo dnf install man-pages` adds them, so `man 7 namespaces` works offline.
+
+## Hands-on
+
+<Steps>
+
+1. `ls -l /proc/$$/ns`, then `lsns`. Which processes on the practice machine are *not* in your namespaces, and who started them?
+
+2. UTS and PID: reproduce brick 2, including both mistakes. Then start the background `sleep`, find both of its PIDs, and run `nsenter` into it. Try the four signals from the table and see each result yourself.
+
+3. Mount and network: reproduce brick 3. Then give the namespace a route out: a default route via `10.99.0.1` inside, forwarding and a masquerade rule on the host (S13's `gw-nat.nft` pattern, with `oifname "eth0"`), and `ping -c1 192.168.5.2` from inside. Clean up afterwards.
+
+4. Podman: `podman pull alpine:3.22`, reproduce brick 4: `lsns`, the 10-second stop, `--init`. Then `sudo nsenter --target PID --net ip -br addr` into the container's network namespace from the host, using the PID from `podman inspect`.
+
+5. Write a 5-line shell script that ends in `trap 'echo bye; exit 0' TERM; while true; do sleep 1; done`, run it in a container as PID 1 (`podman run --rm -d -v ./t.sh:/t.sh:Z alpine:3.22 sh /t.sh`), and time `podman stop`. Explain the result with the man page quote.
+
+6. User namespace, without sudo: `unshare --user --map-root-user bash -c 'id; touch /etc/s23-test; cat /proc/self/uid_map'`. You're `uid=0(root)`, and the `touch` gets `Permission denied`. The last line, `0 502 1` here, says "uid 0 inside is uid 502 (you) outside". That's rootless podman's trick.
+
+7. Stretch, a preview of S26: in Go, `exec.Command("/bin/sh")` with `cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID}`, run as root. Inside, `echo $$` and `hostname x`. Which namespace is missing compared with brick 2's command, and how does `ps` show it?
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="sudo unshare --pid bash -c 'ls; ls' prints the first listing, then 'fork: Cannot allocate memory'. Why?"
+  options={[
+    'The new namespace ran out of PIDs at once',
+    'The first ls was PID 1, and its exit ended the namespace',
+    'unshare needs --mount-proc before any fork',
+  ]}
+  answer={1}
+>
+Without `--fork`, bash stays outside; its first child becomes the namespace's init. When init exits, every later fork into that namespace fails with ENOMEM.
+</Quiz>
+
+<Quiz
+  question="Inside sudo unshare --pid --fork bash, echo $$ prints 1, but ps shows systemd and all the host's processes. Why?"
+  options={[
+    'ps reads /proc, which is still the host\'s /proc',
+    'The PID namespace failed silently',
+    'ps always shows the host from inside a container',
+  ]}
+  answer={0}
+>
+`ps` has no special view of namespaces: it lists `/proc`. `--mount-proc` mounts a new one for the new PID namespace (and creates a mount namespace so the host's `/proc` isn't affected).
+</Quiz>
+
+<Quiz
+  question="A container's command is sleep 300. podman stop takes exactly 10 seconds. What happened?"
+  options={[
+    'sleep caught SIGTERM and finished its sleep',
+    'podman waits 10 s before sending any signal',
+    'PID 1 ignores SIGTERM without a handler; SIGKILL at 10 s',
+  ]}
+  answer={2}
+>
+The kernel delivers only handled signals to a namespace's init (SIGKILL from outside excepted). `sleep` has no handler, so SIGTERM did nothing until podman's default 10-second timeout.
+</Quiz>
+
+<Quiz
+  question="The last process in a network namespace exits. What happens to the veth pair connecting it to the host?"
+  options={[
+    'Both ends stay; the host end goes DOWN',
+    'The namespace is freed and the pair destroyed',
+    'The inside end moves back to the host',
+  ]}
+  answer={1}
+>
+"When a namespace is freed, the veth(4) devices that it contains are destroyed", and destroying one end of a pair destroys both. Physical devices would move back to the initial namespace instead.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s23-teachback" prompt="A teammate says 'containers are lightweight VMs'. In 4–5 sentences, correct them using what you built today, and say what's still missing from your hand-made container." revealLabel="Compare with a model answer">
+*Model answer:* A container isn't a machine: it's an ordinary process on the host's kernel, which `ps` on the host lists with its own PID. The runtime starts it in new namespaces, which change what it can see: its own hostname (UTS), its own process numbering where it's PID 1 (PID), its own mount list (mount), and its own interfaces and routes (network), joined to the host by a veth pair. There's no second kernel, so a container starts in milliseconds but also shares the host kernel's bugs and limits. Being PID 1 has consequences, like ignoring SIGTERM without a handler. What's still missing from the one I built: a separate root filesystem (it still sees the host's files) and limits on memory and CPU, which are cgroups.
+</Think>
+
+**Next:** S24, cgroups v2: limit a process's memory and CPU yourself by writing to files under `/sys/fs/cgroup`, watch the kernel throttle it, then make it run out of memory on purpose and read the OOM kill in the kernel log.
