@@ -1,0 +1,469 @@
+---
+title: 'S27 · Image hygiene'
+description: "What ends up in an image you didn't mean to ship, and how to keep it out: multi-stage builds down to FROM scratch, running without root or capabilities, scanning with trivy and reading what it finds, and secrets that survive rm. Then a review of Dristi's Dockerfile."
+sidebar:
+  label: 'S27 · Image hygiene'
+  order: 27
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**what's in the image** → **multi-stage builds** → **run with less** → **scan, and read the results**. Win: the S19 server goes from a 1.04 GB image with 2,965 known vulnerabilities to a 5.5 MB image with none, runs as a user with no privileges, and you can say exactly what to change in Dristi's Dockerfile and why.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s27-recall-layers" prompt="S25: a Dockerfile copies a 20 MB file in one RUN and deletes it in the next. How big is the image, and where are the 20 MB?" revealLabel="Check">
+About as big as with the file: the bytes stay in the earlier layer, and the later layer only adds a whiteout (`.wh.big`) that hides it. Anyone who pulls the image downloads the 20 MB and can unpack that layer. Today the same fact matters for secrets. ([S25](../s25-images-are-tarballs/))
+</Think>
+
+<Think id="pf-s27-recall-root" prompt="S26: box ran as root unless you passed -user. Was that root the same as the VM's root, and what did that let it do?" revealLabel="Check">
+Yes: box makes no user namespace, so uid 0 inside is uid 0 on the host, with all its capabilities. Only the namespaces and the missing old root kept it in; with the old root left mounted it could have read and written every file on the VM. ([S26](../s26-a-runtime-in-go/))
+</Think>
+
+## The problem
+
+You now know an image is a root filesystem plus a little JSON. That makes its problems plain too. Every file in it is something you ship: to every server that pulls it, to anyone who can read the registry. Every program in it is something that can have a vulnerability, and something an attacker who gets in can use. And whatever user it runs as is what an attacker gets. NIST's guide to container security names these as the first risks of images: "components within an image may be missing critical security updates", "an image may not be configured with a specific user account to "run as" and thus run with greater privileges than needed", and "anyone with access to the image can easily parse it to learn these secrets."
+
+Today: the S19 server, built badly and then well, and the measurements in between.
+
+## Brick 1 · What's in the image
+
+The obvious first Containerfile, in a copy of S19's `web` module (`cp -a ~/s19/web ~/s27/web`):
+
+```dockerfile
+FROM docker.io/library/golang:1.27
+WORKDIR /src
+COPY . .
+RUN CGO_ENABLED=0 go build -o /server ./cmd/server
+EXPOSE 8080
+CMD ["/server", "-addr", ":8080"]
+```
+
+It works. Here's what it ships:
+
+```
+$ podman history --format '{{.Size}} {{.CreatedBy}}' s27-single | head -6 | cut -c1-110
+0B /bin/sh -c #(nop) CMD ["/server", "-addr",...
+0B /bin/sh -c #(nop) EXPOSE 8080
+95.9MB /bin/sh -c CGO_ENABLED=0 go build -o /serv...
+16.9MB /bin/sh -c #(nop) COPY dir:7bab536f1289931...
+0B /bin/sh -c #(nop) WORKDIR /src
+1.02kB WORKDIR /go
+$ podman run --rm s27-single sh -c 'id; ls /src; ls /usr/local/go/bin; command -v git gcc curl; du -sh /root/.cache/go-build'
+uid=0(root) gid=0(root) groups=0(root)
+Containerfile.multi
+Containerfile.single
+cmd
+get
+go.mod
+server
+server.log
+slow.out
+go
+gofmt
+/usr/bin/git
+87M	/root/.cache/go-build
+```
+
+Read it line by line:
+
+- **It runs as root.** No `USER` line, so uid 0.
+- **`COPY . .` took everything** in the directory: two 8 MB binaries left over from S19 (`get`, `server`), a log file, test output. Whatever is lying in the build directory, including a `.env`, goes in. A `.containerignore` (or `.dockerignore`) file lists what to leave out.
+- **The build cache shipped**: the `go build` layer is 95.9 MB, of which 87 MB is Go's compile cache in `/root/.cache`, useless at run time.
+- **The whole toolchain shipped**: the Go compiler, `git`, a Debian userland. An attacker who gets a shell in this container can download and build tools with what's already there.
+
+And the base it came from is the biggest part:
+
+```
+$ podman images --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -v none | sort -k2 -h
+localhost/s27-single:latest 1.04 GB
+gcr.io/distroless/static-debian12:latest 3.19 MB
+gcr.io/distroless/static-debian13:latest 3.44 MB
+localhost/s27-multi:latest 5.51 MB
+docker.io/library/alpine:3.22 8.83 MB
+localhost/s26-web:latest 17.2 MB
+localhost/s25-layers:latest 28.8 MB
+docker.io/library/node:24-bookworm-slim 255 MB
+docker.io/library/eclipse-temurin:25-jre 370 MB
+docker.io/library/eclipse-temurin:25-jdk 453 MB
+docker.io/library/golang:1.27 928 MB
+```
+
+(`sort -h` reads "1.04 GB" as 1.04 and puts it first; it's the biggest.) `golang:1.27` is 928 MB because it's a build environment. The program needs none of it: S21 showed that a `CGO_ENABLED=0` Go binary needs no libc, no shell, nothing.
+
+## Brick 2 · Multi-stage builds
+
+A Containerfile can have several `FROM`s. Each one starts a new image (a **stage**); `COPY --from=STAGE` copies files out of an earlier one; only the last stage becomes the image you tag and push.
+
+```dockerfile
+# Stage 1: everything needed to build.
+FROM docker.io/library/golang:1.27 AS build
+WORKDIR /src
+COPY go.mod ./
+COPY cmd ./cmd
+RUN CGO_ENABLED=0 go build -trimpath -ldflags=-s -o /server ./cmd/server
+
+# Stage 2: only what's needed to run.
+FROM scratch
+COPY --from=build /server /server
+USER 10001
+EXPOSE 8080
+ENTRYPOINT ["/server", "-addr", ":8080"]
+```
+
+`scratch` is the empty image: no layers at all. The result is 5.51 MB, and here is every file in it:
+
+```
+$ podman create --name x s27-multi >/dev/null && podman export x | tar t; podman rm x >/dev/null
+server
+```
+
+The build stage still needs the 928 MB `golang` image, but it stays on the build machine. `COPY go.mod` and `COPY cmd` name what the build needs instead of `COPY . .`. It runs:
+
+```
+$ podman run -d --name m -p 8080:8080 s27-multi >/dev/null
+$ curl -s localhost:8080/health
+ok
+$ podman exec m sh
+Error: crun: executable file `sh` not found in $PATH: No such file or directory: OCI runtime attempted to invoke a command that was not found
+$ podman top m user,pid,args
+USER        PID         COMMAND
+10001       1           /server -addr :8080 
+$ podman stop m >/dev/null; podman inspect --format '{{.State.ExitCode}}' m; podman logs m
+0
+17:18:06 listening on [::]:8080
+17:18:07 shutting down: no new connections, finishing open requests
+17:18:07 stopped
+```
+
+No shell to `exec` into: an attacker who gets code execution in the server can't start one either. The server is PID 1 and stops cleanly at once, because S19's `signal.NotifyContext` installed a SIGTERM handler (S26: PID 1 only gets signals it handles). To debug it, bring the tools in a separate container that joins its namespaces:
+
+```
+$ podman run --rm --pid container:m --network container:m alpine:3.22 sh -c "ps; wget -qO- localhost:8080/health"
+PID   USER     TIME  COMMAND
+    1 10001     0:00 /server -addr :8080
+    7 root      0:00 sh -c ps; wget -qO- localhost:8080/health
+    8 root      0:00 ps
+ok
+```
+
+Same PID namespace (the server is PID 1 in `ps`), same network (`localhost:8080` is the server). Kubernetes has the same idea as `kubectl debug` (phase 7).
+
+One trap: `ENTRYPOINT` vs `CMD`. With `ENTRYPOINT ["/server", …]`, `podman run s27-multi sh` doesn't run `sh`: it passes `sh` as one more argument to `/server`. (I did exactly that and the server happily ran for eight minutes.) `--entrypoint sh` replaces the entrypoint, and fails here, since there's no `sh`.
+
+`scratch` has no CA certificates, no time zone data, no `/etc/passwd`, no `/tmp`. The S19 server needs none of them. A program that makes HTTPS calls needs CA certificates; that's what `gcr.io/distroless/static` adds, in 3.4 MB, along with a `nonroot` user (uid 65532).
+
+**Dristi's image is the same idea for a JVM** (from `ops/aws/Dockerfile`):
+
+```dockerfile
+FROM node:24-bookworm-slim AS node
+
+FROM eclipse-temurin:25-jdk AS build
+COPY --from=node /usr/local/ /usr/local/
+WORKDIR /src
+COPY web ./web
+COPY backend ./backend
+WORKDIR /src/backend
+RUN ./gradlew bootJar --no-daemon -x test -Dorg.gradle.jvmargs=-Xmx1g -Dorg.gradle.configuration-cache=false \
+    && cp build/libs/*.jar /app.jar
+
+FROM eclipse-temurin:25-jre
+RUN useradd --system --uid 10001 dristi
+COPY --from=build /app.jar /app/dristi.jar
+USER dristi
+ENV SPRING_PROFILES_ACTIVE=prod
+EXPOSE 8080
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=60", "-jar", "/app/dristi.jar"]
+```
+
+Three stages. `node` exists only to lend its `/usr/local` (Node.js and npm) to the build stage, which needs them to build the admin web app that gets bundled into the jar. `build` has the JDK, Gradle, every dependency Gradle downloads, and all the source code. The last stage starts again from the JRE (370 MB instead of the JDK's 453 MB, plus none of Gradle's downloads or the source) and takes one file from the build: `/app.jar`. A JVM app can't go down to `scratch`, since it needs the JRE and the libc it's linked against, but the principle is the same.
+
+## Brick 3 · Run with less
+
+Two separate questions: which user the program runs as *inside* the container, and who that user is *on the host*.
+
+**Inside:** `USER 10001` in the image, or `--user` when running. **On the host:** with rootless podman, the container's users are mapped through a **user namespace**, the one namespace box didn't make:
+
+```
+$ podman unshare cat /proc/self/uid_map
+         0        502          1
+         1     524288 1073741824
+```
+
+Each line reads "inside, from, count": container uid 0 is host uid 502 (`lima`, you), and container uids from 1 up start at host uid 524288. So the server's uid 10001 is host uid 524288 + 10000:
+
+```
+$ ps -o user,pid,args -p $(podman inspect --format '{{.State.Pid}}' m)
+USER         PID COMMAND
+534288     63673 /server -addr :8080
+```
+
+A uid that owns nothing on the host. The difference shows up on a mounted directory (`:Z` relabels it for SELinux, which is enforcing on Fedora):
+
+```
+$ sudo podman run --rm -v ~/s27/data:/data:Z alpine:3.22 touch /data/from-rootful
+[exit 0]
+$ podman run --rm -v ~/s27/data:/data:Z alpine:3.22 touch /data/from-rootless
+[exit 0]
+$ podman run --rm --user 10001 -v ~/s27/data:/data:Z alpine:3.22 touch /data/from-10001
+touch: /data/from-10001: Permission denied
+[exit 1]
+$ stat -c '%u:%g %U %n' data/*
+0:0 root data/from-rootful
+502:1000 lima data/from-rootless
+```
+
+Rootful podman (and Docker by default): container root *is* host root, and the file is root's. Rootless: container root is you. Non-root inside rootless: someone with no rights at all.
+
+**Capabilities.** Since Linux 2.2, root's powers are split into about 40 **capabilities** (`CAP_CHOWN`, `CAP_NET_BIND_SERVICE`, …), and a process has a set of them. Podman gives a root container a short list by default:
+
+```
+$ podman run --rm alpine:3.22 grep -E 'CapEff' /proc/self/status
+CapEff:	00000000800405fb
+$ capsh --decode=00000000800405fb
+0x00000000800405fb=cap_chown,cap_dac_override,cap_fowner,cap_fsetid,cap_kill,cap_setgid,cap_setuid,cap_setpcap,cap_net_bind_service,cap_sys_chroot,cap_setfcap
+$ podman run --rm --user 10001 alpine:3.22 grep -E 'CapEff' /proc/self/status
+CapEff:	0000000000000000
+$ podman run --rm --cap-drop=all alpine:3.22 grep -E 'CapEff' /proc/self/status
+CapEff:	0000000000000000
+$ podman run --rm alpine:3.22 chown 10001 /etc/motd; echo chown-default $?
+chown-default 0
+$ podman run --rm --cap-drop=all alpine:3.22 chown 10001 /etc/motd
+chown: /etc/motd: Operation not permitted
+[exit 1]
+```
+
+Eleven capabilities for root (no `CAP_SYS_ADMIN`, so no `mount`; S26's box kept them all). A non-root user has none in effect. `--cap-drop=all` takes them away even from root: root that can't `chown`.
+
+**Read-only root filesystem.** The image's files shouldn't change at run time (S25: changes go to a throwaway upper layer anyway):
+
+```
+$ podman run --rm --read-only alpine:3.22 touch /etc/x
+touch: /etc/x: Read-only file system
+[exit 1]
+$ podman run --rm --read-only alpine:3.22 touch /tmp/x
+[exit 0]
+$ podman run --rm --read-only --read-only-tmpfs=false alpine:3.22 touch /tmp/x
+touch: /tmp/x: Read-only file system
+[exit 1]
+```
+
+Podman's `--read-only` still mounts tmpfs on `/tmp`, `/var/tmp` and `/run` unless told not to. An attacker can't change your program or drop a tool in `/usr/local/bin`. All three map to Kubernetes settings in phase 7: `runAsNonRoot`, `capabilities: drop: [ALL]`, `readOnlyRootFilesystem`.
+
+<Think id="pf-s27-think-numeric" prompt="Dristi's image says USER dristi, a name. Kubernetes can be told runAsNonRoot: true, which checks the image's user before starting it. Why could that check fail for Dristi, and what's the one-line fix?" revealLabel="Check">
+The check happens before the container starts, without looking inside the image's `/etc/passwd`, so from the name `dristi` it can't tell whether the uid is 0. Kubernetes refuses to start a container whose image user isn't numeric when `runAsNonRoot` is set (unless the pod also sets `runAsUser`). Fix: `USER 10001` (the uid `useradd` created), or `USER 10001:10001`.
+</Think>
+
+## Brick 4 · Scan, and read the results
+
+A scanner lists every package in an image (from `/lib/apk/db`, `/var/lib/dpkg`, the build info inside Go binaries, the jars inside a Java app) and looks each version up in a database of known vulnerabilities (CVEs). `trivy` is a common open-source one. Install it like S21 taught: a pinned release, checked against its published checksum.
+
+```
+$ grep Linux-ARM64.tar.gz trivy_0.76.2_checksums.txt | sha256sum -c
+trivy_0.76.2_Linux-ARM64.tar.gz: OK
+```
+
+(Release v0.76.2 from `github.com/aquasecurity/trivy/releases`; put the binary in `~/bin`. In this VM `/tmp` is a 971 MB tmpfs, too small for big images: `export TMPDIR=~/s27/tmp`. For podman's images, `systemctl --user enable --now podman.socket` once, then `--image-src podman`.) Each image, counted by severity with `jq`:
+
+```bash
+trivy image --quiet --image-src podman --scanners vuln --format json -o scan.json IMAGE
+jq -r '[.Results[]?.Vulnerabilities[]?.Severity] | group_by(.) | map("\(.[0])=\(length)") | join(" ")' scan.json
+```
+
+```
+localhost/s27-multi:latest                    none
+gcr.io/distroless/static-debian13:latest      none
+docker.io/library/alpine:3.22                 HIGH=7 LOW=10 MEDIUM=11
+docker.io/library/eclipse-temurin:25-jre      LOW=5 MEDIUM=124
+docker.io/library/eclipse-temurin:25-jdk      LOW=5 MEDIUM=204
+docker.io/library/node:24-bookworm-slim       CRITICAL=1 HIGH=42 LOW=99 MEDIUM=121 UNKNOWN=10
+docker.io/library/golang:1.27                 CRITICAL=4 HIGH=267 LOW=1087 MEDIUM=1300 UNKNOWN=307
+localhost/s27-single:latest                   CRITICAL=4 HIGH=267 LOW=1087 MEDIUM=1300 UNKNOWN=307
+```
+
+Scanned on 2026-12-07; the same images will give different numbers next week, because new CVEs are published every day. That's NIST's first point: "An image created with fully up-to-date components may be free of known vulnerabilities for days or weeks after its creation, but at some time vulnerabilities will be discovered".
+
+The scanner did look inside `s27-multi`. Run with `--list-all-pkgs`, its JSON lists two packages in the target `server` (type `gobinary`): the program (`web`) and the Go standard library it was built with (`stdlib@v1.27.4`), with no known vulnerabilities in either.
+
+Then **read the findings**, don't just count them. Every finding has a status. `fixed`: a newer package version has the fix. `affected`: no fix exists yet. `will_not_fix`: the distribution decided not to fix it, usually because it's minor. `fix_deferred`: maybe later. For `golang:1.27` (Debian 13.8) that's 1,208 fixed, 1,728 affected, 16 deferred and 13 won't-fix; for `eclipse-temurin:25-jre` (Ubuntu 26.04), 49 fixed and 80 affected. The four CRITICALs in `golang:1.27`, one line each from the JSON with `jq`:
+
+```
+CVE-2026-139281 linux-libc-dev 6.12.118-1 -> 6.12.121-1 fixed kernel: kernel: Firewall bypass via IPv6 fragment header offset trunca
+CVE-2026-143060 linux-libc-dev 6.12.118-1 -> null affected kernel: kernel: ksmbd: Unauthorized file access via improper access co
+CVE-2026-143150 linux-libc-dev 6.12.118-1 -> 6.12.121-1 fixed kernel: kernel: Denial of service via use-after-free in TCP Fast Open 
+CVE-2026-60002 openssh-client 1:10.0p1-7+deb13u4 -> null affected openssh: OpenSSH: Use-after-free vulnerability during host key re-exch
+```
+
+Three are in `linux-libc-dev`: kernel *header files* for compiling C, not a kernel. A container runs on the host's kernel (S23), so a kernel bug here affects nothing that runs. The fourth is the SSH client that `git` uses. Real, but only if something in the container connects to a malicious SSH server. Scanners report what's installed, not what's reachable: the work is deciding which findings matter, and the cheapest decision is not shipping the package at all.
+
+**Fixing what's fixable.** All seven HIGHs in `alpine:3.22` were `fixed`: busybox and OpenSSL, with newer packages already in Alpine's repository. Pulling again didn't help: the tag still pointed at the same build (digest `sha256:e233f205…`, built 2026-11-05). Upgrading in your own image does:
+
+```
+$ cat Containerfile
+FROM docker.io/library/alpine:3.22
+RUN apk upgrade --no-cache
+$ podman build -q --dns 1.1.1.1 -t s27-upgraded . >/dev/null 2>&1; podman run --rm s27-upgraded apk list --installed 2>/dev/null | grep -E '^(busybox|libssl3)-[0-9]'
+busybox-1.37.0-r21 aarch64 {busybox} (GPL-2.0-only) [installed]
+libssl3-3.5.10-r0 aarch64 {openssl} (Apache-2.0) [installed]
+```
+
+And the scan then gives `none`. The cost: a 7.09 MB layer of replaced files on top of the base's own copies (S25: layers only add), and a build that gives a different result each day. The better long-term fix is to rebuild often from a base that's maintained, and to watch it for new builds.
+
+(`--dns 1.1.1.1`: without it `apk` fails with "temporary error" in this lab. The lab's DNS answers IPv6 lookups (AAAA) with SERVFAIL, S22's 4-second stage, and Alpine's resolver gives up on the whole name when one of its two queries fails.)
+
+**As a CI gate.** `--exit-code 1` makes trivy fail when it finds anything at the given severities, like S21's tests:
+
+```
+$ trivy image --quiet --image-src podman --scanners vuln --severity CRITICAL --exit-code 1 localhost/s27-multi:latest >/dev/null
+[exit 0]
+$ trivy image --quiet --image-src podman --scanners vuln --severity CRITICAL --exit-code 1 localhost/s27-single:latest >/dev/null
+[exit 1]
+$ trivy image --quiet --image-src podman --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --format json localhost/s27-single:latest | jq -r '[.Results[]?.Vulnerabilities[]?.Severity] | group_by(.) | map("\(.[0])=\(length)") | join(" ")'
+CRITICAL=2 HIGH=133
+```
+
+`--ignore-unfixed` drops what nobody can fix yet, so the gate fails only on things you could act on. NIST describes exactly this: "a rule in the build process to prevent the progression of images that include vulnerabilities with Common Vulnerability Scoring System (CVSS) … ratings above a selected threshold."
+
+**Secrets survive `rm`.** A throwaway key, made with `ssh-keygen -t ed25519 -N '' -f deploy_key` for this test only:
+
+```
+$ cat Containerfile.leak
+FROM docker.io/library/alpine:3.22
+COPY deploy_key /root/deploy_key
+RUN wc -c /root/deploy_key
+RUN rm /root/deploy_key
+$ podman build -q -t s27-leak -f Containerfile.leak . >/dev/null 2>&1; podman run --rm s27-leak ls /root
+[exit 0]
+$ trivy image --quiet --image-src podman --scanners secret localhost/s27-leak:latest
+…
+/root/deploy_key (secrets)
+==========================
+Total: 1 (UNKNOWN: 0, LOW: 0, MEDIUM: 0, HIGH: 1, CRITICAL: 0)
+
+HIGH: AsymmetricPrivateKey (private-key)
+════════════════════════════════════════
+Asymmetric Private Key
+────────────────────────────────────────
+ /root/deploy_key:2-6 (offset: 36 bytes) (added by 'COPY file:8b7ca61f6d1ff8bdc185bba0514d30')
+────────────────────────────────────────
+   1   -----BEGIN OPENSSH PRIVATE KEY-----
+   2 ┌ **********************************************************************
+   3 │ **********************************************************************
+   4 │ **********************************************************************
+   5 │ **********************************************************************
+   6 └ ********************************************
+   7   -----END OPENSSH PRIVATE KEY-----
+────────────────────────────────────────
+```
+
+`/root` is empty in the running container, and the key is still in the image, in the `COPY` layer. (trivy prints it masked; the layer itself has it in full.) A build that needs a secret should mount it for one `RUN` only:
+
+```
+$ cat Containerfile.secret
+FROM docker.io/library/alpine:3.22
+RUN --mount=type=secret,id=deploy_key wc -c /run/secrets/deploy_key
+$ podman build -t s27-secret --secret id=deploy_key,src=deploy_key -f Containerfile.secret . 2>&1 | grep -E 'STEP|deploy_key|COMMIT'
+STEP 1/2: FROM docker.io/library/alpine:3.22
+STEP 2/2: RUN --mount=type=secret,id=deploy_key wc -c /run/secrets/deploy_key
+399 /run/secrets/deploy_key
+COMMIT s27-secret
+$ trivy image --quiet --image-src podman --scanners secret localhost/s27-secret:latest
+…
+│ localhost/s27-secret:latest (alpine 3.22.8) │ alpine │    -    │
+```
+
+The `RUN` read all 399 bytes; no layer has them. Secrets the *running* app needs (Dristi's database password) don't belong in the image at all: NIST says "Secrets should be stored outside of images and provided dynamically at runtime as needed", which is environment variables or files given at run time, and Kubernetes Secrets in phase 7. Delete the throwaway key when you're done.
+
+<Think id="pf-s27-think-rebuild" prompt="Dristi's image workflow runs on pushes that change backend/**, web/**, the Dockerfile or the workflow. Next month the JRE base gets a fix for a CRITICAL. When does Dristi's image get it?" revealLabel="Check">
+Only the next time someone changes Dristi's code. Nothing rebuilds the image when the base changes, so a quiet month means a month of a known, fixed vulnerability in production. The fix is a `schedule:` trigger (say, weekly) on the image workflow, plus a scan step so you see what changed, or a bot like Dependabot or Renovate that opens a PR when a pinned base digest has a new version.
+</Think>
+
+## 📖 Primary source
+
+[NIST SP 800-190, *Application Container Security Guide*](https://doi.org/10.6028/NIST.SP.800-190) (2017): section 3.1, *Image Risks*, and section 4.1, *Image Countermeasures*. About 25 minutes, pages 13–14 and 19–21. Then skim section 4.4.3 on runtime configuration. The tools changed since 2017; the risks didn't, and every one of them is in today's measurements.
+
+## Hands-on
+
+<Steps>
+
+1. `cp -a ~/s19/web ~/s27/web`. Write `Containerfile.single`, build it as `s27-single`, and read its `podman history` and `ls /src`. Add a `.containerignore` that leaves out the binaries and logs, rebuild, and compare the `COPY` layer's size.
+
+2. Write `Containerfile.multi`, build `s27-multi`, `podman export` it and list the files. Run it with `-p 8080:8080`, `curl` it, try `podman exec … sh`, then debug it from a second container with `--pid container:m --network container:m`.
+
+3. Try `FROM gcr.io/distroless/static-debian13` instead of `scratch`, with `USER nonroot`. What does the image gain (list it with `podman export … | tar t | head -30`), and how big is it?
+
+4. Run `podman unshare cat /proc/self/uid_map` and work out the host uid for container uids 0, 1 and 65532. Check one with `ps` while a container runs. Then the volume test with rootful, rootless and `--user 10001`.
+
+5. `CapEff` with and without `--cap-drop=all` and `--user`. Decode each with `capsh --decode`. Which of the eleven would the S19 server need? (Hint: it listens on port 8080.)
+
+6. Install trivy (checksum first). Scan `s27-single`, `s27-multi` and `eclipse-temurin:25-jre`. Pick one finding of each status (`fixed`, `affected`, `will_not_fix`) and, for each, write one line on whether it matters for a server running in that image.
+
+7. The leaked-key test: make a throwaway key, build `Containerfile.leak`, scan it, then find the key yourself with S25's tools (`podman save --format oci-dir`, the layer with the `COPY`, `tar t`). Then the `--mount=type=secret` version. **Delete the key afterwards; never use a real one.**
+
+8. **Dristi.** Pull your image (`podman pull --arch amd64 ghcr.io/<gh-user>/dristi:latest`, log in first if needed) and run `podman history` on it: which layers come from the base, and how big is the jar layer? Scan it with `--image-src podman` (trivy also reads the jars inside Spring Boot's fat jar). Then, from today, write down the changes you'd make to `ops/aws/Dockerfile` and `image.yml`: numeric `USER`, pinned base digests, a weekly `schedule:`, a scan step. Apply them when you're next working in the Dristi repo, not from this course's lab. Keep scan output that names your registry path out of the chat.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A Dockerfile has COPY .env /app/.env, then RUN load-config.sh, then RUN rm /app/.env. Who can read the .env?"
+  options={[
+    'Anyone who can pull the image, from its layers',
+    'Only someone with a shell in a running container',
+    'Nobody: rm deleted it before the image was pushed',
+  ]}
+  answer={0}
+>
+The `COPY` layer holds the file whatever later layers do; `rm` only adds a whiteout. Use `RUN --mount=type=secret` for build-time secrets, and give runtime secrets to the container when it starts.
+</Quiz>
+
+<Quiz
+  question="A scan of a golang build image shows CRITICAL CVEs in linux-libc-dev, the kernel headers. What's the most useful response?"
+  options={[
+    'Patch the host kernel the same day',
+    'Ship a runtime image without that package',
+    'Ignore scanners: their findings are noise',
+  ]}
+  answer={1}
+>
+The headers aren't a kernel, and containers use the host's kernel, so these don't affect what runs. But the image shouldn't contain a compiler's headers at all: a multi-stage build leaves the whole build environment behind, and the finding with it.
+</Quiz>
+
+<Quiz
+  question="Rootless podman, no --user. The container's root creates a file in a mounted directory. Who owns it on the host?"
+  options={[
+    'Host root, uid 0, as with Docker',
+    'Host uid 524288, the first subordinate uid',
+    'You, the user who ran podman',
+  ]}
+  answer={2}
+>
+The user namespace maps container uid 0 to your own uid (the first line of `uid_map`). Container uids from 1 up map to the subordinate range starting at 524288, which is why `--user 10001` couldn't write to your directory.
+</Quiz>
+
+<Quiz
+  question="What does trivy's --ignore-unfixed leave out of the results?"
+  options={[
+    'Findings below the chosen severity level',
+    'Findings in packages the app never loads',
+    'Findings that have no fixed version yet',
+  ]}
+  answer={2}
+>
+It drops findings whose status isn't `fixed`, so a CI gate fails only on things you can act on by upgrading. It doesn't know what your app loads; deciding that is still your job.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s27-teachback" prompt="A teammate's Spring Boot image is 1.1 GB, runs as root and has never been scanned. In 5–6 sentences, tell them what to change and why, using: multi-stage, JRE, numeric USER, capabilities, read-only, scan, rebuild schedule, secrets." revealLabel="Compare with a model answer">
+*Model answer:* Build in one stage and run from another: compile with the JDK and Gradle in a `build` stage, then start the final stage from a JRE image and `COPY --from=build` only the jar, so the compiler, caches and source never ship. Create a user and switch to it with a numeric `USER 10001`, so the app has no root powers and Kubernetes' `runAsNonRoot` can check it. At run time, drop all capabilities and make the root filesystem read-only, with a writable `/tmp` (embedded Tomcat uses it); a Spring app needs no capabilities, and an attacker gets much less. Scan the image in CI with something like trivy, failing the build on fixable CRITICAL or HIGH findings, and read the rest instead of just counting them. Rebuild on a schedule, not only when the code changes, so base-image fixes reach production, and pin the base by digest so each rebuild is deliberate. Never put secrets in the image, not even briefly: a later `rm` doesn't remove them from the layer, so use build secrets for the build and runtime config for the app.
+</Think>
+
+**Next:** S28, review #4: the phase 4 gate. Explain `podman run` from the CLI down to the syscalls (what S23–S27 built by hand), plus the containers cheat sheet.
