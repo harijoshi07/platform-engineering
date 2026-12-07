@@ -1,0 +1,94 @@
+---
+title: 'Sheet · Delivery'
+description: "Phase 5 on one page: trunk-based development and flags, CI design, deploy strategies with their measured costs, drain and retries, expand/contract migrations and lock_timeout, and the gates of an automatic rollback."
+sidebar:
+  label: 'Sheet · Delivery'
+  order: 35
+---
+
+From sessions [S29](../s29-trunk-based-development/) to [S33](../s33-automatic-rollback/). Lab: Fedora 45, Caddy 2.11, podman 6, Postgres 18, act 0.2.
+
+## Trunk-based development (S29)
+
+- Merge to trunk at least daily. Conflict work grows with the time between merges: in the simulation, 76 lines to resolve over 30 days merging daily, 758 merging once.
+- Unfinished work ships **off**, behind a flag. Rollout by stable bucket: `fnv32a(flag + ":" + user) % 100 < percent`, so 10% → 20% only adds users, and each flag picks different users.
+- A flag file that fails to parse keeps the last good flags. A kill switch is a flag at 0%.
+- Undo on trunk with `git revert` (a new commit), not by rewriting history.
+
+## CI (S30)
+
+```text
+lint ─┐
+      ├─► build (matrix: amd64, arm64) ─► smoke ─► artifact by digest
+test ─┘
+```
+
+| Rule | Why |
+|---|---|
+| Cheap checks in parallel, `build` `needs:` them | the run takes as long as the slowest, and shows every failure |
+| The runner image is part of the pipeline | `go test -race` needs gcc; "passes in CI" means "on that machine" |
+| One cache per job, key `…-JOB-hash(lockfiles)-${{ github.sha }}`, `restore-keys` on the prefix | GitHub caches are immutable; first save of a key wins |
+| Build once, pass the artifact on, deploy by digest | a rebuild of the same commit can differ |
+| `concurrency`, `timeout-minutes`, `permissions: contents: read` | no pile-ups, no hung jobs, least privilege |
+
+Run workflows locally: `act push` (on podman: `DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock`).
+
+## Deploy strategies (S31)
+
+Measured behind Caddy at 50 requests a second:
+
+| | Failed | Extra capacity | Two versions at once | Rollback |
+|---|---|---|---|---|
+| Recreate | 102 of 599 (3 s start) | none | never | another deploy, another gap |
+| Rolling | 32 with no drain and no retries; 0 with either | none (+1 for surge) | for the whole roll | another roll |
+| Blue-green | 0 | a full second copy | at the switch | one reload (0.1 s) |
+| Canary (20% bug, 1 in 10) | 14 of 699, all from v2 | one instance | on purpose | one reload |
+
+**Lossless instance removal:** drain (fail `/health` for longer than the health interval × failures needed, then `Shutdown`), and/or proxy retries of refused connections (Caddy `lb_try_duration`). Retries don't cover requests already sent, except `GET` by default.
+
+```text
+reverse_proxy 127.0.0.1:9001 127.0.0.1:9002 127.0.0.1:9004 {
+	lb_policy weighted_round_robin 3 3 1   # canary: 1 in 7
+	lb_try_duration 2s
+	health_uri /health
+	health_interval 1s
+}
+```
+
+`caddy reload` swaps the config gracefully: in-flight requests finish.
+
+## Database changes (S32)
+
+- Migrations: numbered files (`V3__backfill.sql`), applied once each, recorded in a history table with a checksum; an applied file is never edited. Postgres runs schema changes inside transactions, so a failed migration leaves nothing behind.
+- During a deploy, and after any rollback, two app versions share one schema. **Every migration must suit the version before it.** Adding is safe; dropping, renaming and tightening (`NOT NULL`) are not.
+
+| Step | Migration / release | Safe versions after |
+|---|---|---|
+| expand | add new table/column, nullable | v1, v2 |
+| migrate | v2 writes both, reads new with fallback | v1, v2 |
+| backfill | fill old rows in batches, after v2 is everywhere | v1, v2 |
+| tighten | new column `NOT NULL`, old column nullable | v2, v3 |
+| migrate | v3 uses only the new column | v2, v3 |
+| contract | drop the old column | v3 |
+
+**Locks:** an `ALTER TABLE` waiting for `ACCESS EXCLUSIVE` makes every later query on the table queue behind it. Run migrations with a short lock timeout and retry:
+
+```bash
+PGOPTIONS='-c lock_timeout=200ms' ./migrate.sh migrations   # retry until it succeeds
+```
+
+`CREATE INDEX CONCURRENTLY` (outside a transaction) instead of blocking writes. For `SET NOT NULL` on a big table: `CHECK (c IS NOT NULL) NOT VALID`, `VALIDATE CONSTRAINT`, then `SET NOT NULL` skips the scan. Find who blocks whom: `SELECT pid, pg_blocking_pids(pid), wait_event_type, query FROM pg_stat_activity`.
+
+## Automatic rollback (S33, S34)
+
+| Gate | Check | Fails when |
+|---|---|---|
+| health | new instance passes `/health` (covering what requests need) | not within a deadline set above a healthy start |
+| canary | its error rate vs the **control** (old version, same seconds) | worse by more than N points, or fewer than a minimum of requests |
+| bake | the new version everywhere, same rule (or health, in blue-green) | slow bugs: leaks, caches, timers |
+
+- Every failed gate puts the old version back and exits non-zero. Stopping uses a grace period, then SIGKILL (podman 10 s, Kubernetes 30 s).
+- Rollback speed matters as much as the decision: rolling back a roll is another roll (91 of S33's 180 failures); blue-green switches back in one reload.
+- A rollback restores code, not schema or side effects: automated releases carry only expand migrations.
+
+Blue-green on one host, in order: start the idle colour → health gate → rewrite the Caddyfile in place and `caddy reload` → bake → stop (keep) the old colour → record the live colour. Trap `INT`/`TERM` to switch back.

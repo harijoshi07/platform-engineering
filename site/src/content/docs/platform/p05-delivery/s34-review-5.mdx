@@ -1,0 +1,294 @@
+---
+title: 'S34 · Review #5 and the junior milestone'
+description: "A cumulative check of sessions 29 to 33 from memory, mixed questions, a teach-back of a change's whole path from commit to production, and the junior milestone gate: a blue-green deploy script that rolls itself back when the new version fails its health check, first in the lab, then for Dristi."
+sidebar:
+  label: 'S34 · Review #5 + milestone'
+  order: 34
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: review ≈1 h · the gate in its own sittings (expect 4–8 h)">
+**recall without notes** → **mixed questions** → **teach-back and retro** → **the milestone gate**. Win: a deploy script that ships a good version with zero failed requests, refuses a broken one before any user sees it, and switches back in a fraction of a second from one that breaks after the switch. You build it in the lab first, then use it for Dristi. The [delivery sheet](../sheet-delivery/) is the one page to keep.
+</Aside>
+
+<Aside type="note" title="How review works">
+Same as [S28](../../p04-containers/s28-review-4/): do the recall boxes **before** opening any session or the sheet, then check, and reread only what you got wrong.
+</Aside>
+
+## Part 1 · Recall, from memory
+
+<Think id="pf-s34-recall-tbd" prompt="S29: what did the merge simulation show about merging every day against every 30 days, and how does a feature flag let you merge code that isn't finished?" revealLabel="Check">
+With four developers editing the same 300-line file, merging daily meant resolving 76 lines of conflict over 30 days, against 758 for one merge at the end: the work doesn't disappear, it piles up and gets harder to resolve. A flag puts unfinished code behind a runtime check, so it ships turned off. S29's flags hash flag name and user ID with FNV-1a into one of 100 buckets, so a 10% rollout is a stable 10% of users, raising it only adds users, and a bad flag file leaves the last good flags in place.
+</Think>
+
+<Think id="pf-s34-recall-ci" prompt="S30: the shape of the CI pipeline (which jobs, in what order, and why), and the cache key design that survived GitHub's rules." revealLabel="Check">
+`lint` and `test` run in parallel (both failures show in one run), `build` `needs:` both and runs as a matrix (amd64, arm64), and `smoke` tests the built artifact. Artifacts are built once and passed on by upload/download, checked by digest. Each job has its own cache, keyed `go-OS-JOB-hash(go.mod, go.sum)-SHA`, with `restore-keys` on the prefix: GitHub caches are immutable (the first save of a key wins), so a key with the commit in it is new every run, and the prefix finds the latest. Warm, vet, the race-enabled tests and both builds each took under half a second.
+</Think>
+
+<Think id="pf-s34-recall-strat" prompt="S31: the four deploy strategies with their measured failures, and the two settings that made a rolling deploy lossless." revealLabel="Check">
+Recreate: 102 of 599 failed (a 3 s gap plus detection). Rolling: 32 with neither safety net, 0 with either: **drain** (fail `/health` for longer than the health interval, then shut down) or **proxy retries** for refused connections (`lb_try_duration`). Blue-green: 0, with a 0.1 s switch and 0.1 s rollback, at the price of double capacity. Canary: a 20% bug cost 14 of 699 requests, all from the canary's tenth of the traffic. All but recreate have two versions serving at once.
+</Think>
+
+<Think id="pf-s34-recall-db" prompt="S32: the five migrations and three app versions that moved category to category_id safely, and the rollback window after each step." revealLabel="Check">
+V1 the table. V2 expand: `categories` and a nullable `category_id` (v1 and v2 safe). App v2 writes both, reads the id with a fallback. V3 backfill in 10,000-row batches, after v2 is everywhere (v1, v2 safe). V4: `category_id` required, `category` optional (v2, v3 safe; v1's inserts now fail). App v3 uses the id only. V5 contract: drop `category` (only v3 safe). Plus `lock_timeout` on every migration: a waiting `ALTER` makes every later query queue behind it.
+</Think>
+
+<Think id="pf-s34-recall-gates" prompt="S33: ship.sh's three gates, what each compared against what, and where the 180 failures of the slow bug came from." revealLabel="Check">
+Health: the canary must pass `/health` within `HEALTH_WAIT`, or it's removed before getting any traffic (stopping it needed SIGKILL after a 10 s grace period). Canary: one request in ten for 8 s, its error rate against the old instances' over the same seconds, at least 30 requests, at most 5 points worse. Bake: the new version everywhere, 8 s, same rule. The slow bug (50% errors after 10 s of uptime): 31 failures from the canary still in the pool after it went bad, 58 from the rolled instances during the bake, and 91 during the rollback itself, because rolling back a rolling deploy is another roll.
+</Think>
+
+## Part 2 · Mixed questions
+
+<Quiz
+  question="A team merges to main once a week, behind long-lived branches, and says CI is fine because each branch's builds pass. What does S29's simulation say they're missing?"
+  options={[
+    'Their CI is too slow to run on every commit',
+    'Branch builds pass, but integration is put off',
+    'Weekly merges are fine if the branches are short',
+  ]}
+  answer={1}
+>
+A passing branch build says the branch works alone. Integration, the part that finds conflicts with everyone else's changes, happens at the merge, and the conflict work grows with the time between merges. Continuous integration means integrating, at least daily.
+</Quiz>
+
+<Quiz
+  question="A canary passes, and the rolling deploy continues. Ten minutes later, errors climb. The team's deploy script has no bake. What's the cheapest fix that would have caught it?"
+  options={[
+    'Watch the new version for a while after the roll',
+    'Run the canary on more instances at once',
+    'Raise the error threshold of the canary gate',
+  ]}
+  answer={0}
+>
+A bug that shows after a while needs someone, or something, to watch after the roll: the bake. A bigger canary wouldn't help a time-dependent bug, and a looser threshold would only let more bugs through.
+</Quiz>
+
+<Quiz
+  question="Blue-green on one server: the new colour runs a Flyway migration on startup that drops a column. The health gate passes and the bake fails. What happens when the script switches back?"
+  options={[
+    'The old colour works again, as nothing changed for it',
+    'Caddy refuses the reload because the schema changed',
+    'The old colour fails: its column was dropped by the new one',
+  ]}
+  answer={2}
+>
+The switch puts the old code back, not the old schema. The migration ran when the new colour started, so the old colour, which uses the column, now fails, and the automatic rollback makes things worse. Only expand-style migrations go out with a release; contracts go out later, on their own.
+</Quiz>
+
+<Quiz
+  question="In the lab, a rolling deploy with no drain and with Caddy's retries on had zero failures. Why add a drain at all?"
+  options={[
+    'Retries only work when there are three or more instances',
+    'Retries cover refused connections, not requests already sent',
+    'Caddy stops retrying once its health check fails',
+  ]}
+  answer={1}
+>
+A refused connection can always be retried safely: the request never reached anything. A request already sent to an instance that then shuts down is retried only for `GET` by default, since repeating a `POST` might, say, charge a card twice. A drain stops new requests from reaching the instance before it shuts down, and needs nothing from the proxy.
+</Quiz>
+
+<Quiz
+  question="CI built image abc123 and tested it. For production, a deploy script rebuilds from the same commit, then runs ship.sh. What did S30 say is wrong?"
+  options={[
+    'Production should only ever run images built on a laptop',
+    'ship.sh should run the tests again before switching',
+    'The image deployed is not the one that was tested',
+  ]}
+  answer={2}
+>
+A rebuild can pick up a newer base image or different dependencies, so the same commit can give different bytes. Build once, record the digest, and deploy exactly that image (by digest, not tag) through every stage.
+</Quiz>
+
+<Quiz
+  question="A health check for a Spring Boot app returns 200 as soon as the JVM is listening, before its database pool can connect. What happens in a blue-green switch?"
+  options={[
+    'The gate passes too early, and users get errors after the switch',
+    'Caddy waits for the database before sending traffic',
+    'The JVM refuses connections until the pool is ready',
+  ]}
+  answer={0}
+>
+A gate is only as good as the check it asks. If `/health` doesn't cover what a request needs, it says "ready" for an instance that isn't. Spring Boot Actuator's health includes the database by default when one is configured, which is why Dristi's gate uses it rather than "the port is open".
+</Quiz>
+
+## Part 3 · Teach-back and retro
+
+<Think id="pf-s34-teachback" prompt="Explain to a new teammate how a one-line change gets to production safely in a team that does all of phase 5. Use: trunk, feature flag, CI jobs, artifact, digest, migration, expand/contract, health gate, canary or blue-green, bake, automatic rollback." revealLabel="Compare with a model answer">
+*Model answer:* You commit the change to trunk within a day, behind a feature flag if it isn't ready for users. CI runs lint and tests in parallel, then builds the artifact once, an image recorded by its digest, and every later step uses that digest. If the change touches the schema, it's split: this release only expands (adds), with the app writing both old and new, and the contract comes in a later release once nothing uses the old. The deploy starts the new version beside the old and waits for its health check, which must cover what a request needs, with a deadline; a broken start never gets traffic. Then it takes traffic, as a canary judged against the old version over the same seconds or as a blue-green switch, and a bake watches it for slow bugs. Any failed gate switches back without a human, which works because the old version is still running and the schema still suits it.
+</Think>
+
+<Think id="pf-s34-retro" prompt="Retro, honestly: which phase 5 session was hardest, which hands-on did you skip, and how many seconds of errors does a Dristi deploy cost today?" revealLabel="Done">
+Write it down where you keep your notes. If the last answer is "I don't know", that's the first thing the gate below fixes.
+</Think>
+
+## Part 4 · The junior milestone gate
+
+The plan's gate for this point: **a zero-downtime Dristi deploy that rolls itself back when the new version fails its health check.** You build it twice. Gate A in the lab, against stand-in images that fail in known ways, until every row of the table passes. Gate B on Dristi's server, with its real image and health check.
+
+### Gate A · ship.sh in the lab
+
+**Setup** (`~/s34`, all given). The app is S33's, plus `-crashafter`, which makes it exit with an error after a while:
+
+```go title="app/main.go (the addition to S33's)"
+	crashAfter := flag.Duration("crashafter", 0, "exit with an error this long after starting (0: never)")
+	// …
+	if *crashAfter > 0 {
+		time.AfterFunc(*crashAfter, func() { log.Fatal("crashing, as asked") })
+	}
+```
+
+`images.sh` builds one image per "release", `FROM scratch` as in S27. Two are broken on purpose: `v2-wrongport` listens on 8081 (the health check on 8080 never passes), and `v2-crash` passes its health check and dies 10 s after starting:
+
+```bash title="images.sh"
+#!/bin/bash
+# images.sh: build the app, and one image per "release", each FROM scratch (S27).
+set -euo pipefail
+cd ~/s34/app
+CGO_ENABLED=0 go build -trimpath -ldflags=-s -o app .
+# image TAG ARGS...: an image whose command is the app with ARGS.
+image() {
+  local tag=$1 args
+  shift
+  args=$(printf '"%s", ' "$@")
+  printf 'FROM scratch\nCOPY app /app\nUSER 10001\nENTRYPOINT ["/app", "-addr", ":8080", "-drain", "2s"]\nCMD [%s]\n' "${args%, }" |
+    podman build -q -t "localhost/s34-app:$tag" -f - . >/dev/null
+  echo "built localhost/s34-app:$tag: $*"
+}
+image v1 -version v1
+image v2 -version v2
+image v2-wrongport -version v2 -addr :8081
+image v2-crash -version v2 -crashafter 10s
+image v3 -version v3
+```
+
+```
+$ bash images.sh
+built localhost/s34-app:v1: -version v1
+built localhost/s34-app:v2: -version v2
+built localhost/s34-app:v2-wrongport: -version v2 -addr :8081
+built localhost/s34-app:v2-crash: -version v2 -crashafter 10s
+built localhost/s34-app:v3: -version v3
+```
+
+Caddy runs in a container too, as in Dristi's Compose file, on a podman network where containers find each other by name. Its config is a template with the colour to fill in:
+
+```text title="Caddyfile.tmpl"
+{
+	auto_https off
+}
+:80 {
+	reverse_proxy s34-COLOUR:8080 {
+		health_uri /health
+		health_interval 1s
+		health_timeout 500ms
+		lb_try_duration 2s
+	}
+}
+```
+
+```bash title="setup.sh"
+#!/bin/bash
+# setup.sh: a fresh lab: network, Caddy container, and v1 live on blue.
+set -euo pipefail
+cd ~/s34
+podman rm -f -t 0 s34-caddy s34-blue s34-green >/dev/null 2>&1 || true
+podman network exists s34 || podman network create s34 >/dev/null
+podman run -d --name s34-blue --network s34 -p 127.0.0.1:9101:8080 localhost/s34-app:v1 >/dev/null
+sed "s/COLOUR/blue/" Caddyfile.tmpl >Caddyfile
+echo blue >live
+podman run -d --name s34-caddy --network s34 -p 127.0.0.1:8000:80 \
+  -v ./Caddyfile:/etc/caddy/Caddyfile:ro,Z docker.io/library/caddy:2.11 >/dev/null
+until curl -fs -o /dev/null 127.0.0.1:8000/; do sleep 0.5; done
+echo "v1 live on blue"
+```
+
+Each colour also publishes its port on the VM's loopback (blue 9101, green 9102), so a script on the VM can check its health directly. `run.sh` and `interrupt.sh` run your script under S31's `loadgen`:
+
+```bash title="run.sh"
+#!/bin/bash
+# run.sh SECONDS IMAGE: ship IMAGE two seconds into SECONDS of load.
+t0=$(date +%s%N)
+( sleep 2; T0=$t0 bash ~/s34/ship.sh "$2"; echo "ship.sh exit $?" ) &
+~/s31/loadgen/loadgen -d "$1s" | awk '!/ok  50 v[0-9]=50 +failed +0 $/'
+wait
+```
+
+<details>
+<summary>interrupt.sh</summary>
+
+```bash title="interrupt.sh"
+#!/bin/bash
+# interrupt.sh SECONDS IMAGE: start shipping IMAGE, then SIGTERM the deploy 4 s later (mid-bake).
+t0=$(date +%s%N)
+(
+  sleep 2
+  T0=$t0 bash ~/s34/ship.sh "$2" &
+  ship=$!
+  sleep 4
+  kill -TERM "$ship"
+  wait "$ship"
+  echo "ship.sh exit $?"
+) &
+~/s31/loadgen/loadgen -d "$1s" | awk '!/ok  50 v[0-9]=50 +failed +0 $/'
+wait
+```
+
+</details>
+
+**The task.** Write `ship.sh IMAGE`, a blue-green deploy:
+
+- Read which colour is live (a file is fine); the other is idle.
+- Start `IMAGE` as the idle colour, beside the live one.
+- **Health gate**: it must pass `/health` within `HEALTH_WAIT` seconds, polled, not slept for. If not: remove it, exit 1. The live colour never noticed.
+- Switch Caddy to it (rewrite the Caddyfile, `podman exec s34-caddy caddy reload …`). Mind the bind mount: write the file **in place**.
+- **Bake**: it must keep passing `/health` for `BAKE` seconds. If not: switch back, remove it, exit 1.
+- Only then stop (don't remove) the old colour, record the new one as live, and exit 0.
+- `SIGTERM` or Ctrl-C at any point leaves the old colour live, switching back if needed.
+
+**Pass when** (with `HEALTH_WAIT=10`, `BAKE=15`, after `setup.sh`, in this order):
+
+| # | Run | Must see |
+|---|---|---|
+| 1 | `bash run.sh 24 localhost/s34-app:v2` | exit 0; `total: … 0 failed`; v2 answers from the switch on; the old colour's container stopped, not removed |
+| 2 | `bash run.sh 16 localhost/s34-app:v2-wrongport` | exit 1 about `HEALTH_WAIT` seconds in; 0 failed; no request ever answered by the broken container; it's removed |
+| 3 | `bash run.sh 20 localhost/s34-app:v2-crash` | exit 1 within a second of the crash; switched back; failures only in the second of the crash |
+| 4 | `bash run.sh 24 localhost/s34-app:v3` | colours alternate (v3 lands on the colour v2-crash was removed from); 0 failed |
+| 5 | `bash interrupt.sh 12 localhost/s34-app:v2` | exit 1; switched back; 0 failed |
+| 6 | `shellcheck` | clean |
+
+My run of row 3, for comparison (yours will differ in detail):
+
+```
+$ bash run.sh 20 localhost/s34-app:v2-crash
+[ship  2.0s] green is live; starting localhost/s34-app:v2-crash as blue
+[ship  2.2s] blue healthy; switching
+[ship  2.3s] baking for 15s
+[ship 12.2s] ABORT: blue failed its health check after the switch
+[ship 12.4s] switched back to green
+[ship 12.4s] removed blue; green is still live
+ship.sh exit 1
+  0s  ok  49 v2=49              failed   0 
+ 12s  ok  40 v2=40              failed  10 proxy:502=10
+total: 989 ok, 10 failed
+```
+
+The crash came at 12.0 s (10 s after the container started at 2.0 s). The bake's next check failed at 12.2 s, the switch back finished at 12.4 s, and the 10 requests caught in between got a 502 from Caddy. That's the bound blue-green gives you here: failures for about as long as one health poll plus one reload.
+
+### Gate B · Dristi
+
+Same script, real service. Do it on the server Dristi runs on, at a quiet hour, with the old way of deploying written down beside you.
+
+1. **Measure first.** How long does Dristi take to start on the server (Spring Boot's `Started … in N seconds` line), and how much memory is free with one JVM running (`free -m`)? Two JVMs must fit during a deploy. If they don't, cap the heap (S26: the JVM sizes itself from the container's memory limit), or resize the server, before going on. Set `HEALTH_WAIT` to the start time plus a margin.
+2. **Two colours in Compose.** Replace the `web` service with `web-blue` and `web-green` (same image setting, different names), and point Caddy at `web-<colour>:8080` from a template, with `health_uri /actuator/health` (Actuator is already configured in Dristi's `application.properties`). The switch is `docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile`. Your Gate A script, with `podman` changed to `docker`, does the rest.
+3. **A no-op release.** Ship the image that's already running, while `loadgen -rate 5 -url https://<you>.duckdns.org/<a page served by Dristi> -d 120s` runs from the lab VM. (Dristi sends no `X-Version` header, so `loadgen` labels its answers `proxy`; only the failed count matters.) Pass: exit 0, 0 failed.
+4. **A broken release.** Ship the same image with the idle colour's environment set to `SERVER_PORT=8081` (Spring Boot reads it as `server.port`), so its health check never passes on 8080. Pass: exit 1, 0 failed, the live colour untouched.
+5. **The migration rule.** Write down, in the repo where the next person will see it, that a release may only carry migrations the previous version can live with (S32), and how to roll back by hand: `docker start` the stopped colour and switch Caddy back.
+
+Pass when steps 3 and 4 pass on the real server and step 5 is committed. That's the junior milestone: Dristi ships without downtime, and a release that can't pass its health check never reaches a user.
+
+*Optional certification, from the [plan](../../../road/plan/): LFCS (Linux Foundation Certified System Administrator). Phases 1 and 2 cover most of its topics.*
+
+**Next:** Phase 6, infrastructure as code. S35 starts where every team starts: a bash script that creates servers, and the problems (drift, review, repeatability) that make people reach for a tool.
