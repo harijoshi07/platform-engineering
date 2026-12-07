@@ -1,0 +1,489 @@
+---
+title: 'S20 · Concurrency'
+description: Goroutines, and the program that ends before they run. A data race you can see and the detector that finds it. Channels, select and deadlock. Then probe, a worker pool that checks many URLs at once with a fixed limit on connections, keeps results in order, and stops cleanly on Ctrl-C.
+sidebar:
+  label: 'S20 · Concurrency'
+  order: 20
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**goroutines and waiting** → **sharing memory is the bug** → **channels and select** → **a worker pool**. Win: `probe` checks 10 slow URLs in 1 second instead of 10, never holds more connections than you allow, and the race detector finds nothing in it.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s20-recall-select" prompt="S19: the slow handler had a select with two cases. What were they, and what made the second one fire?" revealLabel="Check">
+`<-time.After(d)` (the work finished) and `<-r.Context().Done()` (the request's context ended). The second fired when the client gave up (`context canceled`) or `TimeoutHandler`'s limit passed (`context deadline exceeded`). Today you'll see what `select` and those `<-` arrows are. ([S19](../s19-http-clients-and-servers/))
+</Think>
+
+<Think id="pf-s20-recall-s07" prompt="S07: what does a load average of 2 on a 2-CPU machine mean, and why might a program that's 'waiting on the network' still be fast if it waits on many things at once?" revealLabel="Check">
+On average two tasks were running or ready to run: the CPUs were fully used, no queue. Waiting on the network uses no CPU. A program that waits on 10 servers at once spends the same 1 second waiting as one that waits on one, so checking URLs is a job for concurrency, not for more CPUs. ([S07](../../p01-linux/s07-performance-first-look/))
+</Think>
+
+## The problem
+
+`pe-check` in S22 checks DNS, TLS and health for a list of URLs. One at a time, 50 URLs that each take a second take 50 seconds, almost all of it spent waiting. Starting them all at once is fast, but 5,000 URLs at once means 5,000 connections and file descriptors and a burst that looks like an attack to whoever's on the other end. You want **many at once, with a ceiling**. Go was built for this; the language has concurrency in its syntax, not in a library. Today you learn the three parts (goroutines, channels, `select`), the one bug they make easy (the data race), and the pattern that combines them (the worker pool).
+
+## Brick 1 · Goroutines, and waiting for them
+
+Put `go` in front of a function call and it runs **concurrently**: the caller carries on at once. From Effective Go: "A goroutine has a simple model: it is a function executing concurrently with other goroutines in the same address space. It is lightweight, costing little more than the allocation of stack space." Lightweight means you can have hundreds of thousands; they're not OS threads (Go's runtime spreads them over a few threads, one per CPU by default).
+
+The first surprise:
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	go fmt.Println("hello from a goroutine")
+}
+```
+
+```console
+$ go build -o gone . && for i in $(seq 1 1000); do ./gone; done | wc -l
+0
+```
+
+A thousand runs, no output. When `main` returns, the program ends, and running goroutines end with it, mid-sentence. **Nothing waits for a goroutine unless you make it wait.** The usual tool is `sync.WaitGroup`: `wg.Go(f)` starts `f` in a goroutine and counts it; `wg.Wait()` blocks until every one has returned.
+
+```go
+var wg sync.WaitGroup
+for range 1000 {
+	wg.Go(func() {
+		count++ // 1000 goroutines change the same variable
+	})
+}
+wg.Wait()
+fmt.Println(count)
+```
+
+(`wg.Go` arrived in Go 1.25. Older code writes `wg.Add(1)`, then `go func() { defer wg.Done(); … }()`; you'll see that form in most projects.)
+
+## Brick 2 · Sharing memory is the bug
+
+That loop should print 1000. Five runs on the 2-CPU practice machine:
+
+```console
+$ for i in 1 2 3 4 5; do go run .; done
+993
+1000
+1000
+1000
+1000
+```
+
+Seven increments vanished once in five runs. `count++` is three steps: read `count`, add one, write it back. Two goroutines on two CPUs both read 500, both write 501, and one increment is lost. This is a **data race**, and it's the worst kind of bug: it passes your tests four times in five, then shows up under load in production. The Go memory model's rule: "Programs that modify data being simultaneously accessed by multiple goroutines must serialize such access." ([The Go Memory Model](https://go.dev/ref/mem))
+
+Go ships a detector. Build or run with `-race` and it watches every memory access:
+
+```console
+$ go run -race .
+==================
+WARNING: DATA RACE
+Read at 0x00c000014108 by goroutine 8:
+  main.main.func1()
+      /home/lima.guest/s20/race/main.go:13 +0x2c
+
+Previous write at 0x00c000014108 by goroutine 9:
+  main.main.func1()
+      /home/lima.guest/s20/race/main.go:13 +0x3c
+…
+==================
+1000
+Found 2 data race(s)
+exit status 66
+```
+
+It names the line (`count++`), even on a run where the count came out right. Fix one: a **mutex**, so only one goroutine at a time is inside the guarded part:
+
+```go
+var mu sync.Mutex // guards count
+…
+wg.Go(func() {
+	mu.Lock()
+	count++
+	mu.Unlock()
+})
+```
+
+```console
+$ go run -race .
+1000
+```
+
+Fix two is Go's preferred style, from Effective Go: "Do not communicate by sharing memory; instead, share memory by communicating." Instead of many goroutines touching one variable, one goroutine owns the data and the others send it messages. Messages travel on channels.
+
+## Brick 3 · Channels and select
+
+A **channel** is a typed pipe between goroutines: `ch <- v` sends, `<-ch` receives. An unbuffered channel (`make(chan string)`) makes the sender wait until a receiver takes the value, so a send is also a meeting point. Effective Go: "Unbuffered channels combine communication—the exchange of a value—with synchronization—guaranteeing that two calculations (goroutines) are in a known state."
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	ch := make(chan string) // unbuffered: a send waits for a receiver
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		ch <- "done"
+	}()
+	fmt.Println(<-ch) // waits here until the goroutine sends
+
+	select {
+	case msg := <-ch:
+		fmt.Println(msg)
+	case <-time.After(200 * time.Millisecond):
+		fmt.Println("nothing came in 200ms")
+	}
+
+	ch <- "nobody is listening" // blocks forever: no other goroutine can receive
+}
+```
+
+```console
+$ go run .
+done
+nothing came in 200ms
+fatal error: all goroutines are asleep - deadlock!
+
+goroutine 1 [chan send]:
+main.main()
+	/home/lima.guest/s20/play/main.go:23 +0x190
+exit status 2
+```
+
+Three lessons in that output:
+
+- `<-ch` **waited** 100 ms for the goroutine, without a WaitGroup: the channel was the synchronisation.
+- `select` waits on several channel operations and runs **whichever is ready first**. `time.After` returns a channel that delivers once after the duration, which is how you put a timeout on anything. That's S19's handler: the timer or the context's `Done()` channel, whichever came first.
+- A send nobody can receive blocks forever. Here every goroutine was stuck, so the runtime noticed and crashed with the line number (`main.go:23`, `[chan send]`). In a real server other goroutines are still running, so there's no crash: the stuck goroutine just leaks, quietly, forever. Every goroutine you start needs a way to finish.
+
+Two more pieces the worker pool needs. `close(ch)` says "no more values": receivers get the remaining ones, then `for v := range ch` ends. Only the sender closes, and only once. And a context's `Done()` is a channel that's closed when the context ends, which is why `case <-ctx.Done():` works in a `select`.
+
+<Think id="pf-s20-think-leak" prompt="A handler starts a goroutine that sends its result on an unbuffered channel, then waits in a select on that channel or a 2-second timeout. The timeout wins. What happens to the goroutine, and how would you fix it?" revealLabel="Check">
+When it finishes, it tries to send, but nobody will ever receive again: it blocks forever, a leaked goroutine holding its memory. One request a second leaks 86,400 a day. Fixes: make the channel buffered with room for one (`make(chan T, 1)`), so the send succeeds with no receiver; or pass the goroutine the context and have it `select` on its send and `ctx.Done()`.
+</Think>
+
+## Brick 4 · The worker pool: probe
+
+The pattern: a fixed number of **workers** take jobs from one channel and put results on another. Three kinds of goroutine:
+
+```
+feeder ──jobs (0, 1, 2, …)──▶  worker ×N  ──results──▶  checkAll
+  closes jobs when done        each: for i := range jobs   collects until results is closed
+                               WaitGroup counts them  ──▶  then closes results
+```
+
+The number of workers is the ceiling: with 5 workers, at most 5 requests are in flight, whatever the length of the list. Each URL's position travels with its result, so output comes back in input order however the checks finish. Here's `checkAll`; the whole program is below.
+
+```go
+func checkAll(ctx context.Context, urls []string, workers int, timeout time.Duration) []result {
+	jobs := make(chan int)       // positions in urls, from the feeder to the workers
+	results := make(chan result) // from the workers back to checkAll
+
+	// The workers: each takes jobs until the jobs channel is closed.
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := range jobs {
+				results <- check(ctx, i, urls[i], timeout)
+			}
+		})
+	}
+	…
+```
+
+Against S19's server (`~/s19/web/server &`), with `/slow?d=1s` taking one second each:
+
+```console
+$ B=http://127.0.0.1:8080
+$ U10=(); for i in $(seq 1 10); do U10+=("$B/slow?d=1s&n=$i"); done
+$ U20=(); for i in $(seq 1 20); do U20+=("$B/slow?d=1s&n=$i"); done
+$ ./probe -workers 1 "${U10[@]}" | tail -3
+10 URLs, 0 failed, 1 workers, 10.04s
+200  http://127.0.0.1:8080/slow?d=1s&n=8    1.006s
+200  http://127.0.0.1:8080/slow?d=1s&n=9    1.002s
+200  http://127.0.0.1:8080/slow?d=1s&n=10   1.002s
+$ ./probe -workers 10 "${U10[@]}" | tail -3
+10 URLs, 0 failed, 10 workers, 1s
+…
+```
+
+(The summary is on stderr, so it skipped `tail` and printed first: S18's two streams again.) Ten seconds becomes one. Now 20 URLs with 5 workers, counting this machine's open connections to port 8080 two seconds in:
+
+```console
+$ ./probe -workers 5 "${U20[@]}" > p5.out &
+$ sleep 2; ss -Htn state established '( dport = :8080 )' | wc -l
+5
+20 URLs, 0 failed, 5 workers, 4.01s
+```
+
+Five connections, never more, and 20 one-second checks in 4 seconds: 20 ÷ 5. Failures are reported per URL, and any failure makes the exit code 1:
+
+```console
+$ ./probe -timeout 3s $B/health $B/nope http://127.0.0.1:9999/ "$B/slow?d=5s" "$B/slow?d=2s"; echo "[exit $?]"
+200  http://127.0.0.1:8080/health           1ms
+FAIL http://127.0.0.1:8080/nope             404 Not Found
+FAIL http://127.0.0.1:9999/                 Get "http://127.0.0.1:9999/": dial tcp 127.0.0.1:9999: connect: connection refused
+FAIL http://127.0.0.1:8080/slow?d=5s        Get "http://127.0.0.1:8080/slow?d=5s": context deadline exceeded
+200  http://127.0.0.1:8080/slow?d=2s        2.003s
+5 URLs, 3 failed, 5 workers, 3s
+[exit 1]
+```
+
+The whole run took 3 s, the longest single deadline, not the 6 s the checks add up to. And Ctrl-C (here `kill -INT`, 1.5 s into 10 checks with 2 workers):
+
+```console
+200  http://127.0.0.1:8080/slow?d=1s&n=1    1.007s
+200  http://127.0.0.1:8080/slow?d=1s&n=2    1.007s
+FAIL http://127.0.0.1:8080/slow?d=1s&n=3    Get "http://127.0.0.1:8080/slow?d=1s&n=3": interrupt signal received
+FAIL http://127.0.0.1:8080/slow?d=1s&n=4    Get "http://127.0.0.1:8080/slow?d=1s&n=4": interrupt signal received
+FAIL http://127.0.0.1:8080/slow?d=1s&n=5    not checked: interrupted
+…
+FAIL http://127.0.0.1:8080/slow?d=1s&n=10   not checked: interrupted
+10 URLs, 8 failed, 2 workers, 1.5s
+```
+
+One context reached everything: the two checks in flight stopped at once (each check's own deadline is derived from it), the feeder stopped handing out work, the workers drained, and the program still printed a complete, ordered report. Finally, the same 20-URL run built with `go build -race`:
+
+```console
+$ ./probe-race -workers 5 "${U20[@]}" > /dev/null; echo "[exit $?]"
+20 URLs, 0 failed, 5 workers, 4.03s
+[exit 0]
+```
+
+No races: no variable is touched by two goroutines. Each worker writes only its own `result` value and sends it; only `checkAll` writes to `out`.
+
+### The whole of probe/main.go
+
+```go
+// probe checks many URLs at once, never more than -workers at a time.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync"
+	"time"
+)
+
+// result is what one check found. i is the URL's position in the input,
+// so results can be printed in input order whatever order they finish in.
+type result struct {
+	i      int
+	url    string
+	status int
+	took   time.Duration
+	err    error
+}
+
+var errNotChecked = errors.New("not checked: interrupted")
+
+func main() {
+	workers := flag.Int("workers", 5, "check at most `n` URLs at the same time")
+	timeout := flag.Duration("timeout", 3*time.Second, "deadline for each URL")
+	flag.Parse()
+	urls := flag.Args()
+	if len(urls) == 0 || *workers < 1 {
+		fmt.Fprintln(os.Stderr, "usage: probe [-workers n] [-timeout d] URL...")
+		os.Exit(2)
+	}
+
+	// Ctrl-C cancels ctx, which stops every check in flight.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	start := time.Now()
+	results := checkAll(ctx, urls, *workers, *timeout)
+
+	failed := 0
+	for _, r := range results {
+		if r.err != nil {
+			failed++
+			fmt.Printf("FAIL %-38s %v\n", r.url, r.err)
+			continue
+		}
+		fmt.Printf("%-4d %-38s %s\n", r.status, r.url, r.took.Round(time.Millisecond))
+	}
+	fmt.Fprintf(os.Stderr, "%d URLs, %d failed, %d workers, %s\n",
+		len(urls), failed, *workers, time.Since(start).Round(10*time.Millisecond))
+	if failed > 0 {
+		os.Exit(1)
+	}
+}
+
+// checkAll runs a pool of workers over urls and returns one result per URL.
+func checkAll(ctx context.Context, urls []string, workers int, timeout time.Duration) []result {
+	jobs := make(chan int)       // positions in urls, from the feeder to the workers
+	results := make(chan result) // from the workers back to checkAll
+
+	// The workers: each takes jobs until the jobs channel is closed.
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := range jobs {
+				results <- check(ctx, i, urls[i], timeout)
+			}
+		})
+	}
+
+	// The feeder: hands out every position, unless ctx ends first.
+	go func() {
+		defer close(jobs) // tells the workers there's no more work
+		for i := range urls {
+			select {
+			case jobs <- i:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	// When every worker has returned, no more results can come.
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	out := make([]result, len(urls))
+	for i, u := range urls {
+		out[i] = result{i: i, url: u, err: errNotChecked}
+	}
+	for r := range results { // ends when results is closed
+		out[r.i] = r
+	}
+	return out
+}
+
+// check times one URL's GET and packs the outcome into a result.
+func check(ctx context.Context, i int, url string, timeout time.Duration) result {
+	start := time.Now()
+	status, err := get(ctx, url, timeout)
+	return result{i: i, url: url, status: status, took: time.Since(start), err: err}
+}
+
+// get fetches url within its own deadline. Anything but 2xx is an error.
+func get(ctx context.Context, url string, timeout time.Duration) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	// Read the body to the end, so the connection can be reused.
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return resp.StatusCode, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return resp.StatusCode, errors.New(resp.Status)
+	}
+	return resp.StatusCode, nil
+}
+```
+
+Two details worth a second look. The feeder sends with a `select` on `ctx.Done()`, so after Ctrl-C it stops instead of waiting forever for a worker. And `results` is closed by a separate goroutine, after `wg.Wait()`: the workers can't close it (each would try, and closing twice panics), and `checkAll` can't wait before reading (the workers would block sending, and nothing would ever finish).
+
+## 📖 Primary source
+
+[Effective Go, Concurrency](https://go.dev/doc/effective_go#concurrency): *Share by communicating*, *Goroutines*, *Channels*, *Channels of channels* and *Parallelization* (about 30 minutes). Then the opening of [The Go Memory Model](https://go.dev/ref/mem), up to "Don't be clever." Optional, the pattern in depth: the Go blog's [Pipelines and cancellation](https://go.dev/blog/pipelines).
+
+## Hands-on
+
+<Steps>
+
+1. `~/s20/gone`: the one-line program. Run it 1,000 times. Add a `time.Sleep(10 * time.Millisecond)` after the `go` line and run again. Why is sleeping the wrong fix?
+
+2. `~/s20/race`: reproduce the lost increments (run it until you see one), then `go run -race .`. Fix it with a mutex; then fix it again with `sync/atomic`'s `atomic.Int64` (`count.Add(1)`), and run `-race` on both.
+
+3. `~/s20/play`: run it, read the deadlock trace, then make the last send succeed in two different ways (a receiving goroutine; a buffer of 1).
+
+4. `~/s20/probe`: write it, `go vet`, build both normally and with `-race`. Start `~/s19/web/server &`, then reproduce the 1-, 10- and 5-worker runs and the `ss` count.
+
+5. Try 20 URLs with 20 workers, then 100 URLs with 100. Watch `ss -tan | grep -c TIME-WAIT` afterwards. Why so many? (Hint: `go doc net/http.DefaultMaxIdleConnsPerHost`: the default transport keeps only 2 idle connections per host for reuse, and closes the rest.)
+
+6. Make probe read URLs from stdin, one per line, when no arguments are given (`bufio.Scanner`), so `probe < urls.txt` works. S22's `pe-check` starts from this.
+
+7. Stretch: add `-total 10s`, a deadline for the whole run on top of each URL's. It's one line in `main`; which context does it wrap?
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="main starts 10 goroutines with go and then returns. What happens to them?"
+  options={[
+    'main waits for them to finish first',
+    'They keep running in the background',
+    'The program ends, and they end with it',
+  ]}
+  answer={2}
+>
+The program ends when `main` returns. Wait for goroutines with a WaitGroup, or with channels, before returning.
+</Quiz>
+
+<Quiz
+  question="1,000 goroutines run count++ on one shared int, then main prints it after wg.Wait(). What is printed?"
+  options={[
+    'Usually 1000, sometimes less: a data race',
+    'Always 1000, because wg.Wait() syncs them',
+    'A compile error: shared variables need a lock',
+  ]}
+  answer={0}
+>
+`wg.Wait()` waits for the goroutines to finish, but doesn't stop them racing each other. `go run -race` reports it every time, even when the number comes out right.
+</Quiz>
+
+<Quiz
+  question="probe has 10 workers and gets 100 URLs that each take 1 s. About how long does it take?"
+  options={[
+    'About 1 s: all 100 start at once',
+    'About 10 s: 10 at a time, 10 rounds',
+    'About 100 s: the URLs are queued',
+  ]}
+  answer={1}
+>
+The worker count is the ceiling on work in flight. 100 jobs ÷ 10 workers × 1 s ≈ 10 s, with at most 10 connections open.
+</Quiz>
+
+<Quiz
+  question="Why does probe close the results channel in its own goroutine, after wg.Wait()?"
+  options={[
+    'Closing a channel in a worker is a compile error',
+    'Each worker closing it would panic on the second close',
+    'Unclosed channels leak a file descriptor each',
+  ]}
+  answer={1}
+>
+A channel is closed once, by whoever knows no more values will come. Only after every worker has returned is that known, and only a goroutine that waits for that can do it without blocking `checkAll`, which is busy receiving.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s20-teachback" prompt="Explain the worker pool to a teammate in 4–5 sentences: what each of the three kinds of goroutine does, how it limits concurrency, and how Ctrl-C stops it cleanly." revealLabel="Compare with a model answer">
+*Model answer:* A feeder goroutine puts each job's position on a `jobs` channel and closes it when it's handed them all out. N workers each loop over `jobs`, do one check, and send the result on a `results` channel; since there are only N of them, at most N checks (and connections) are in flight, however long the list. When every worker has returned, a third goroutine, waiting on a WaitGroup, closes `results`, which ends the collecting loop, which stores each result at its position so the output is in input order. Ctrl-C cancels one context that everything shares: checks in flight fail at once, the feeder stops sending, the workers run out of jobs, and the program still prints a full report. Nothing is shared except through channels, so the race detector has nothing to find.
+</Think>
+
+**Next:** S21, testing and shipping: table-driven tests for netpeek and probe (including `run()` with buffers instead of stdout), a static Arm binary, and a GitHub Actions workflow that tests every push and publishes a release when you tag one.
