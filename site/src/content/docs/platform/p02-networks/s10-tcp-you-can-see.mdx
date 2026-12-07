@@ -77,12 +77,14 @@ $ sudo ip netns exec client tcpdump -nn -S -i c0 tcp
 
 Every byte TCP sends is numbered, so the other side can say exactly what arrived. Each side starts from a random number, and must tell the other. RFC 9293 lays it out as four messages:
 
-> 1) A --> B SYN my sequence number is X
-> 2) A <-- B ACK your sequence number is X
-> 3) A <-- B SYN my sequence number is Y
-> 4) A --> B ACK your sequence number is Y
->
-> Because steps 2 and 3 can be combined in a single message this is called the three-way (or three message) handshake
+```
+1) A --> B SYN my sequence number is X
+2) A <-- B ACK your sequence number is X
+3) A <-- B SYN my sequence number is Y
+4) A --> B ACK your sequence number is Y
+```
+
+"Because steps 2 and 3 can be combined in a single message this is called the three-way (or three message) handshake".
 
 Match it to the capture:
 
