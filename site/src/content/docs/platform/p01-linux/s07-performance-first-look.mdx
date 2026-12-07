@@ -1,0 +1,311 @@
+---
+title: 'S07 · Performance, first look'
+description: The USE method (utilisation, saturation, errors) as a checklist for a slow server, and the handful of tools that read it, vmstat, mpstat, pidstat, iostat, free, ss, sar and pressure stall information, practised on a machine you make sick three different ways.
+sidebar:
+  label: 'S07 · Performance, first look'
+  order: 7
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**a method, not a guess** → **a CPU that's too busy** → **memory that runs out** → **a disk that can't keep up, and errors**. Win: you make the practice machine sick three ways and name the sick resource from the numbers alone, in a minute, with a checklist you keep.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s07-recall-oom" prompt="S01's hog.service died after 42 ms. What killed it, why, and which line in the unit caused it?" revealLabel="Check">
+The kernel's out-of-memory killer, because the service hit `MemoryMax=50M` and couldn't be kept under it. The journal said `Failed with result 'oom-kill'`. Today you'll see the same killer act on the whole machine, with no limit to stop it earlier. ([S01](../s01-boot-and-systemd/))
+</Think>
+
+<Think id="pf-s07-recall-load" prompt="In S02, what did the process states R, S and Z mean? Guess what D might be." revealLabel="Check">
+`R` running (or ready to run), `S` sleeping (waiting for something, like input or a timer), `Z` zombie (dead, waiting to be reaped). `D` is *uninterruptible* sleep: waiting for the disk, and it can't even be woken by a signal. It matters today, because load average counts it. ([S02](../s02-processes-from-the-inside/))
+</Think>
+
+## The problem
+
+"The server is slow." It's the most common thing you'll hear, and the worst way to answer it is to guess: restart something, add memory, blame the database. Every guess you get wrong costs time while users wait. You need a **method**: a fixed order of checks that names the problem whether or not you've seen it before. Today's comes from Brendan Gregg, who wrote the book on Linux performance (*Systems Performance*, in the [library](../../../road/library/)).
+
+## Brick 1 · A method, not a guess
+
+The **USE method**: "For every resource, check utilization, saturation, and errors" ([Brendan Gregg: The USE Method](https://www.brendangregg.com/usemethod.html)). His definitions:
+
+- **utilization**: "the average time that the resource was busy servicing work"
+- **saturation**: "the degree to which the resource has extra work which it can't service, often queued"
+- **errors**: "the count of error events"
+
+A **resource** is a physical part of the machine: CPUs, memory, disks, network interfaces. You walk the list and fill in a 4 × 3 grid. A resource can be 100% *utilised* and fine (busy, no queue); the trouble starts with **saturation**, when work waits. And errors are the cheapest to check and the easiest to forget.
+
+The machine has a direct saturation gauge for the big three: **pressure stall information** (PSI), in `/proc/pressure/{cpu,memory,io}`. From the [kernel docs](https://docs.kernel.org/accounting/psi.html): "The "some" line indicates the share of time in which at least some tasks are stalled on a given resource. The "full" line indicates the share of time in which all non-idle tasks are stalled". `avg10` is the last 10 seconds, as a percentage. On the idle practice machine:
+
+```console
+$ cat /proc/pressure/cpu
+some avg10=0.40 avg60=0.27 avg300=0.25 total=2773730
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+```
+
+About 0%: nothing waiting. Keep this baseline in mind; you're about to break it.
+
+The tools, and which cell of the grid each fills (my summary of Gregg's [Linux checklist](https://www.brendangregg.com/USEmethod/use-linux.html)):
+
+| Resource | Utilisation | Saturation | Errors |
+|---|---|---|---|
+| CPU | `vmstat 1` us+sy, `mpstat -P ALL 1` | `vmstat 1` **r** > CPU count; PSI cpu | (rare) |
+| Memory | `free -m`, `vmstat 1` free | `vmstat 1` **si/so** (swapping); PSI memory; `sar -B` | OOM killer in `journalctl -k` |
+| Disk | `iostat -xz 1` **%util** | `iostat` **aqu-sz**, **await**; `vmstat` **b**; PSI io | `journalctl -k`, `smartctl` |
+| Network | `sar -n DEV 1` | drops, `sar -n ETCP 1` retransmits | `ip -s link` errors |
+
+`vmstat`, `mpstat`, `pidstat`, `iostat` and `sar` come from the `sysstat` package (plus `procps-ng` for `vmstat` and `free`); `ss` and `ip` from `iproute`.
+
+## Brick 2 · A CPU that's too busy
+
+I started four CPU-burning workers on this 2-CPU machine (`stress-ng --cpu 4`), then looked:
+
+```console
+$ uptime
+ 16:45:24 up 7 min,  1 user,  load average: 1.05, 0.32, 0.10
+$ vmstat 1 4
+procs -----------memory---------- ---swap-- -----io---- -system-- -------cpu-------
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st gu
+ 5  0      0 396280   2596 1313984   0    0  2264   510  447    2  6  1 93  0  0  0
+ 4  0      0 396280   2596 1313984   0    0     0     0 2033 1093 100 0  0  0  0  0
+ 4  0      0 396280   2596 1313984   0    0     0     0 2028 1086 100 0  0  0  0  0
+ 4  0      0 396280   2596 1313984   0    0     0     0 2056 1164 100 0  0  0  0  0
+```
+
+- **Ignore the first `vmstat` line**: it's the average since boot. Each line after is one second.
+- `us` 100, `id` 0: the CPUs are fully **utilised**.
+- `r` is "The number of runnable processes (running or waiting for run time)" ([vmstat(8)](https://man7.org/linux/man-pages/man8/vmstat.8.html)). It's 4 on a machine with 2 CPUs: two run, two wait. That's **saturation**, Gregg's test: "r" > CPU count.
+- The load average is still climbing to meet it: it's a 1-, 5- and 15-minute moving average, so it lags. Load counts "jobs in the run queue (state R) or waiting for disk I/O (state D)" ([proc_loadavg(5)](https://man7.org/linux/man-pages/man5/proc_loadavg.5.html)), so it mixes CPU and disk; useful as a trend, never as proof.
+
+Who's using it, and how long does each one wait?
+
+```console
+$ pidstat -u 1 1
+Average:      UID       PID    %usr %system  %guest   %wait    %CPU   CPU  Command
+Average:      502      4565   49.02    0.00    0.00   49.02   49.02     -  stress-ng-cpu
+Average:      502      4566   48.04    0.00    0.00   49.02   48.04     -  stress-ng-cpu
+Average:      502      4567   50.00    0.00    0.00   49.02   50.00     -  stress-ng-cpu
+$ cat /proc/pressure/cpu
+some avg10=84.87 avg60=27.33 avg300=6.55 total=22708158
+```
+
+Each worker ran about half the time and spent the other half in `%wait`, "Percentage of CPU spent by the task while waiting to run" ([pidstat(1)](https://man7.org/linux/man-pages/man1/pidstat.1.html)). PSI agrees: for 85% of the last 10 seconds, something was waiting for a CPU. On a web server, that wait is added to every request.
+
+## Brick 3 · Memory that runs out
+
+First, an accident worth keeping. I wrote a small program that holds a chosen amount of memory and keeps touching all of it:
+
+```python
+# memhog.py MB: hold MB megabytes of memory and keep touching all of it.
+import os, sys, time
+mb = int(sys.argv[1])
+block = os.urandom(256) * 4096              # 1 MiB: a random 256-byte pattern, repeated
+chunks = [bytearray(block) for _ in range(mb)]
+print(f"holding {mb} MiB", flush=True)
+end = time.time() + 60
+while time.time() < end:
+    for c in chunks:                        # touch one byte per 4 KiB page
+        for i in range(0, len(c), 4096):
+            c[i] = (c[i] + 1) & 0xFF
+```
+
+My first version filled memory with pure random bytes (`os.urandom(1 << 20)`), and asked for 2,300 MiB on a machine with 1,941 MiB of RAM and 1,940 MiB of swap. It should have fit. Instead:
+
+```console
+$ sudo journalctl -k | grep -i 'killed process'
+Dec 07 16:48:27 lima-lab kernel: Out of memory: Killed process 4895 (python3) total-vm:1809676kB, anon-rss:0kB, file-rss:16kB, shmem-rss:0kB, UID:502 pgtables:3576kB oom_score_adj:0
+```
+
+The swap here isn't a disk. S03's `lsblk` showed it: `zram0 … [SWAP]`. zram makes block devices whose "Pages written to these disks are compressed and stored in memory itself" ([kernel docs: zram](https://docs.kernel.org/admin-guide/blockdev/zram.html)). Random bytes don't compress, so "swapping" them saved nothing, memory ran out, and the kernel's OOM killer picked the biggest process. Lesson one: **know what your swap actually is** before trusting `free`'s Swap line. (The Dristi server has the 2 GiB swap *file* on disk from lesson 13.)
+
+With the repeated pattern above (very compressible), the same 2,300 MiB survived, and the machine started swapping hard:
+
+```console
+$ free -m
+               total        used        free      shared  buff/cache   available
+Mem:            1941        1846          65           0         125          94
+Swap:           1940         885        1055
+$ vmstat 1 5
+procs -----------memory---------- ---swap-- -----io---- -system-- -------cpu-------
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st gu
+ 1  0 907052  67664     16 128404 39870 43743 41717 44118 741   2 22  4 75  0  0  0
+ 1  0 891952  61568     16 127280 729272 714092 733480 714092 1146 180 3 48 50 0 0 0
+ 2  1 888464  61548     16 124776 735612 732376 735628 732376 1100 123 2 48 50 0 0 0
+ 2  0 907752  72884     16 123764 597584 616824 597764 619232 1548 209 3 70 27 0 0 0
+ 1  0 896340  61472     16 131540 728976 717604 735248 717604 1281 163 3 56 41 0 0 0
+$ cat /proc/pressure/memory
+some avg10=46.82 avg60=23.55 avg300=6.39 total=20726526
+full avg10=46.75 avg60=23.47 avg300=6.36 total=20575063
+```
+
+- **Utilisation:** `available` 94 MiB of 1,941. (Read `available`, not `free`: the kernel uses spare memory as a file cache, `buff/cache`, and gives it back on demand.)
+- **Saturation:** `si` and `so`, "Amount of memory swapped in from disk (/s)" and "swapped to disk": about 700 MB per second *each way*. Pages go out to make room, then are needed again at once. That's **thrashing**. `us` is near 0 and `sy` near 50%: the CPU is busy shuffling memory, not running the program.
+- **PSI memory full 47%:** for nearly half of the last 10 seconds, *everything* that wanted to run was stalled waiting for memory.
+- **Errors:** the OOM line above. `journalctl -k | grep -i 'killed process'` is the first thing to run when a process "just disappeared".
+
+`sar -B` adds the reason: `majflt/s`, "Number of major faults the system has made per second, those which have required loading a memory page from disk", was 243,899 per second, and `pgscand/s`, "pages scanned directly per second (process is stalled)" ([sar(1)](https://man7.org/linux/man-pages/man1/sar.1.html)), 246,011. Memory saturation shows up as programs stalling, not as an error message.
+
+## Brick 4 · A disk that can't keep up, a network, and errors
+
+Two workers writing as fast as they can (`stress-ng --hdd 2`):
+
+```console
+$ iostat -xz -d vda 1 3
+Device   r/s   rkB/s … w/s     wkB/s  … w_await wareq-sz … aqu-sz  %util
+vda    11.00 2308.00 … 187.00 745152.00 …  121.19  3984.77 …  23.22 100.20
+vda     0.00    0.00 … 331.00 915904.00 …  109.24  2767.08 …  36.16 100.00
+$ vmstat 1 4
+procs -----------memory---------- ---swap-- -----io---- -system-- -------cpu-------
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st gu
+ 4  0 100464 1397156    16 423116 65076 68650 66930 85993 765   2 20  6 72  1  0  0
+ 1  2 100464 1193160    16 627412    0    0     0 2332288 1749 1128 22 43 0 35 0  0
+ 0  3 100452 1095376    16 725252   12    0    12 591424 772  540  4  7  2 87  0  0
+ 0  3 100452 1068568    16 751996    0    0     0 414784 707  461  4  7  0 90  0  0
+$ cat /proc/pressure/io
+some avg10=63.63 avg60=18.44 avg300=4.23 total=14361109
+full avg10=56.31 avg60=16.25 avg300=3.70 total=12257092
+```
+
+(I cut the `iostat` columns down; you'll see about twenty.) From [iostat(1)](https://man7.org/linux/man-pages/man1/iostat.1.html):
+
+- `%util` 100: "Percentage of elapsed time during which I/O requests were issued to the device". **Careful:** "for devices serving requests in parallel, such as RAID arrays and modern SSDs, this number does not reflect their performance limits." 100% on an SSD or EBS volume may still have room; it's the next two columns that prove saturation.
+- `aqu-sz` 36: "The average queue length of the requests". Gregg's rule of thumb is a queue above 1.
+- `w_await` 109 ms: "The average time (in milliseconds) for write requests … This includes the time spent by the requests in queue and the time spent servicing them". A database waiting 109 ms per write is a slow database.
+- In `vmstat`, `b` ("processes blocked waiting for I/O") is 3, and `wa` (CPU idle *while* waiting for I/O) is 90%. The CPUs aren't busy; they have nothing to do until the disk answers. Those blocked processes are in state `D`, so **load average rises** too, with idle CPUs. That's why load alone can mislead you.
+
+`pidstat -d 1` named the writers (`stress-ng-hdd`, about 250 MB/s each).
+
+**The network**, healthy, for reference:
+
+```console
+$ ip -s link show eth0
+    RX:  bytes packets errors dropped  missed   mcast
+      10615886    8050      0       0       0       0
+    TX:  bytes packets errors dropped carrier collsns
+        131765    1596      0       0       0       0
+$ sar -n ETCP 1 1 | grep Average
+Average:     atmptf/s  estres/s retrseg/s isegerr/s   orsts/s
+Average:         0.00      0.00      0.00      0.00      0.00
+$ ss -s
+Total: 213
+TCP:   7 (estab 0, closed 0, orphaned 0, timewait 0)
+```
+
+Errors and drops at zero, no TCP retransmits (`retrseg/s`). Non-zero, growing counts there mean a bad link or a full queue. Phase 2 goes deep into TCP; for now, know where the counters are.
+
+**Errors, everywhere at once:** `sudo journalctl -k -p err -b` lists the kernel's error messages since boot: OOM kills, disk I/O errors, filesystem problems. It's the first command in any investigation, because it can end it.
+
+**History.** All of the above is *now*. For "it was slow at 3 a.m.", `sysstat` keeps a record every 10 minutes once enabled (`sudo systemctl enable --now sysstat`), and `sar -q`, `sar -B`, `sar -d` read it back for any time today. Phase 9 replaces this with Prometheus, but the questions stay the same.
+
+**The first minute on a sick server**, in order:
+
+1. `uptime`: load, and how fast it's moving.
+2. `sudo journalctl -k -p err -b | tail`: OOM kills, disk errors. Might be the whole answer.
+3. `vmstat 1 5`: `r` vs CPUs, `si`/`so`, `b` and `wa`, in one screen.
+4. `mpstat -P ALL 1 1`: one CPU at 100% while others idle means a single-threaded bottleneck.
+5. `pidstat 1 1`: which processes.
+6. `iostat -xz 1 3`: `aqu-sz`, `await`, `%util`.
+7. `free -m`: `available`, and what swap is.
+8. `cat /proc/pressure/*`: which resource has work waiting.
+9. `ip -s link`, `sar -n DEV,ETCP 1 1`: network errors, drops, retransmits.
+
+> 📖 **Primary source:** Brendan Gregg, [The USE Method](https://www.brendangregg.com/usemethod.html) (15 min), then skim his [USE Method: Linux Performance Checklist](https://www.brendangregg.com/USEmethod/use-linux.html) and keep it bookmarked.
+
+## Hands-on
+
+Inside the practice machine. You'll make it sick three times; each sickness ends by itself.
+
+<Steps>
+
+1. **Tools.** `sudo dnf install -y sysstat stress-ng`, then `sudo systemctl enable --now sysstat`. Check `nproc` (CPU count) and `free -m`.
+
+2. **Healthy baseline.** Run the first-minute list from brick 4 on the idle machine and keep the output: you can't spot "unusual" without "usual". Note `r`, `si`/`so`, `wa`, `aqu-sz` and the three PSI `some avg10` values.
+
+3. **Sick CPU.** `stress-ng --cpu 4 --timeout 60s &`, wait 10 seconds, then `uptime`, `vmstat 1 4`, `mpstat -P ALL 1 1`, `pidstat -u 1 1`, `cat /proc/pressure/cpu`. Then `uptime` once more after it ends.
+
+   <Think id="pf-s07-cpu" prompt="Which number proves saturation, not just utilisation? What was the load average while it ran, and a minute after it ended?" revealLabel="Compare">
+   `r` at about 4 on a 2-CPU machine (and pidstat's `%wait` around 50%, PSI cpu `some` high): work queued for CPUs. `us` 100 alone is only utilisation. The load average rose slowly during the minute and was still high just after it ended, falling over the next minutes: it's a moving average, so it trails what's happening.
+   </Think>
+
+4. **Sick memory.** Save brick 3's `memhog.py`. Pick a size above your RAM but below RAM + swap (mine was 2300 for 1941 + 1940). `python3 memhog.py 2300 &`, wait 30 seconds, then `free -m`, `vmstat 1 5`, `cat /proc/pressure/memory`, `sar -B 1 2`. When it ends, `sudo journalctl -k -b | grep -i 'killed process'`.
+
+   <Think id="pf-s07-mem" prompt="What were si and so doing, and what was the CPU doing (us vs sy)? Was anything OOM-killed? If you were on a call and someone said 'the app is slow but CPU is only 50%', what would you check?" revealLabel="Compare">
+   `si`/`so` in the hundreds of thousands (KB/s), both directions at once: thrashing. `us` near 0 and `sy` high: the CPU is working for the kernel's memory management, not for the app. If your size was too big, you'll find a `Killed process … (python3)` line instead. On the call: `vmstat 1` for `si`/`so` and `free -m` for `available`. "CPU 50%" can be 50% system time spent swapping.
+   </Think>
+
+5. **Sick disk.** In your home directory: `stress-ng --hdd 2 --hdd-bytes 512M --timeout 45s &`, wait 10 seconds, then `iostat -xz 1 3`, `vmstat 1 4`, `cat /proc/pressure/io`, `pidstat -d 1 1`, and `uptime`.
+
+   <Think id="pf-s07-disk" prompt="Your iostat showed %util near 100. Which two other columns tell you the disk is really saturated, and what were they? What was the CPU's id and wa? What did the load average do?" revealLabel="Compare">
+   `aqu-sz` (mine 23–36: a long queue) and `w_await` (mine ~110 ms per write). `%util` alone isn't proof on SSD-like devices. `id` near 0 but `wa` ~90: the CPUs were idle, waiting on the disk. The load average still rose, because processes waiting on disk are in state D, which load counts. High load + idle CPU + high `wa` = look at the disk.
+   </Think>
+
+6. **History.** After the three sicknesses, wait for the next 10-minute mark, then `sar -q` and `sar -B`. Can you see when each sickness happened?
+
+7. **Write your own sheet.** Copy the first-minute list into your notes and add, for each step, what "bad" looked like on your machine today. That's your page for the phase 1 gate, where I'll break the machine and you diagnose it.
+
+8. **Tidy.** `rm -f ~/memhog.py`; `stress-ng` cleaned its own files. Leave `sysstat` running.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="vmstat 1 shows r = 9 on a 4-CPU server, us + sy = 100. What's going on?"
+  options={[
+    'The disk is saturated and CPUs are waiting',
+    'CPUs are saturated: 5 tasks wait for a CPU',
+    'Memory is full and the kernel is swapping',
+  ]}
+  answer={1}
+>
+`r` counts running plus waiting-to-run tasks. 9 on 4 CPUs means about 5 wait at any moment: CPU saturation. Disk waits show in `b` and `wa`; swapping in `si`/`so`.
+</Quiz>
+
+<Quiz
+  question="Load average is 12 on a 4-CPU machine, but mpstat shows the CPUs 85% idle. Where do you look?"
+  options={[
+    'At the network interface error counters',
+    'At the CPU frequency and its throttling',
+    'At the disks, with iostat -xz 1',
+  ]}
+  answer={2}
+>
+Load counts tasks in state D (waiting for disk) as well as runnable ones. High load with idle CPUs points at I/O: check `iostat`'s `aqu-sz` and `await`, and `vmstat`'s `b` and `wa`.
+</Quiz>
+
+<Quiz
+  question="iostat says %util 100 for an EBS volume. Is the volume saturated?"
+  options={[
+    'Not by itself; check aqu-sz and await',
+    'Yes, 100% means it can do no more work',
+    'No, %util is only valid for network disks',
+  ]}
+  answer={0}
+>
+`%util` only says requests were in flight the whole time. Devices that serve requests in parallel (SSDs, EBS) can do more; a growing queue and rising await are what prove saturation.
+</Quiz>
+
+<Quiz
+  question="A process vanished overnight with nothing in its own log. What's the first command?"
+  options={[
+    'sar -q, for last night\'s load average',
+    'journalctl -k, looking for the OOM killer',
+    'iostat -xz 1, for the disk queue',
+  ]}
+  answer={1}
+>
+The OOM killer ends a process with SIGKILL, so the process can't log anything. The kernel logs it: `Out of memory: Killed process …`.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s07-teachback" prompt="Explain the USE method to a friend in 4–5 sentences, using one resource as an example, and say why utilisation alone isn't enough." revealLabel="Compare with a model answer">
+*Model answer:* The USE method says: for every resource (CPU, memory, disk, network), check its utilisation, saturation and errors, in that order, instead of guessing. Take the disk: utilisation is how much of the time it was busy (`%util`), saturation is how much work was queued waiting for it (`aqu-sz`, `await`, processes in `b`), and errors are failed I/Os in the kernel log. Utilisation alone isn't enough because a resource can be 100% busy and still keep up (an SSD at 100% `%util` with a queue of 1), while saturation means work is waiting, and waiting is what users feel. Walking the whole grid also stops you fixing the first thing you notice when the real problem is somewhere else.
+</Think>
+
+**Next:** S08, review #1: a cumulative check of sessions 1–7, a teach-back, a one-page Linux reference sheet, and the phase 1 gate: rebuild a server with your baseline script, then diagnose three faults I inject.
