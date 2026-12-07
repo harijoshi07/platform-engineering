@@ -1,0 +1,502 @@
+---
+title: 'S37 · State'
+description: "What's inside terraform.tfstate and why it holds secrets, what happens when it's lost (orphans and a half-finished apply), moving it to S3 with versioning and a lock file so a team can share it, and encrypting it with a passphrase only you hold."
+sidebar:
+  label: 'S37 · State'
+  order: 37
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2.5 h">
+**inside the state** → **losing it** → **shared and locked** → **encrypted**. Win: Dristi's state lives in an S3 bucket with versioning, a second `plan` is refused while an `apply` runs, and the file in the bucket is ciphertext that only your passphrase opens. Along the way you'll lose the state on purpose and clean up what that costs.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s37-recall-why" prompt="S35: why did apply.sh plan an Elastic IP called null when the IP was removed from desired.json, and leave the old server running after a rename?" revealLabel="Check">
+It found resources by the names in the file, and had no record of what it had created. A removed or renamed resource was simply never looked for, so the old one became an orphan. The fix is **state**: a list of every resource the code manages, with its real ID. ([S35](../s35-why-code/))
+</Think>
+
+<Think id="pf-s37-recall-address" prompt="S36: what is a resource address, and what happened in the plan when you renamed aws_instance.dristi without a moved block?" revealLabel="Check">
+An address is `TYPE.NAME`, like `aws_instance.dristi`. State maps each address to a real object's ID. Renaming the address in the code means the old address is in state but not in the configuration (destroy) and the new one is in the configuration but not in state (create): 2 to add, 2 to destroy. A `moved` block tells OpenTofu it's the same object, and the plan shows no changes. ([S36](../s36-opentofu-basics/))
+</Think>
+
+## The problem
+
+In S36, `tofu apply` wrote a file called `terraform.tfstate` next to the code, and every plan since has depended on it. It sits on one laptop, in the lab VM. Nobody else can run a plan. If two people each had a copy, both would apply, and each would think the other's resources were drift. If the laptop dies, OpenTofu forgets everything it built. And as you'll see, it holds a password in plain text.
+
+The OpenTofu docs say it plainly: "OpenTofu must store state about your managed infrastructure and configuration." Today: what's in it, what losing it costs, and where it should live instead.
+
+**The lab.** S36's configuration in a fresh directory, `~/s37/dristi`, against a fresh Moto (`bash ~/s35/moto.sh`, then `. ~/s35/aws.env`). One new file, because Dristi needs a database password and OpenTofu can make one:
+
+```hcl title="secrets.tf"
+# The database password Dristi's app will use (lesson 11 kept it in .env).
+resource "random_password" "db" {
+  length  = 24
+  special = false
+}
+
+output "db_password" {
+  value     = random_password.db.result
+  sensitive = true
+}
+```
+
+(Add the `random` provider to `versions.tf`: `source = "hashicorp/random"`, `version = "~> 3.0"`. `tofu init` fetched v3.9.1.) Then `tofu init` and `tofu apply`.
+
+## Brick 1 · Inside the state
+
+It's JSON, so `jq` (S5) can read it:
+
+```
+$ jq 'keys' terraform.tfstate
+[
+  "check_results",
+  "lineage",
+  "outputs",
+  "resources",
+  "serial",
+  "terraform_version",
+  "version"
+]
+$ jq '{version, terraform_version, serial, lineage}' terraform.tfstate
+{
+  "version": 4,
+  "terraform_version": "1.13.10",
+  "serial": 1,
+  "lineage": "742c3874-7534-d27f-6342-d38cc7955f9a"
+}
+$ jq -r '.resources[] | "\(.mode) \(.type).\(.name)"' terraform.tfstate
+data aws_ami.al2023
+managed aws_eip.dristi
+managed aws_eip_association.dristi
+managed aws_instance.dristi
+managed aws_security_group.web
+managed aws_vpc_security_group_egress_rule.all
+managed aws_vpc_security_group_ingress_rule.http
+managed aws_vpc_security_group_ingress_rule.https
+managed aws_vpc_security_group_ingress_rule.ssh
+managed random_password.db
+$ jq '.resources[] | select(.type == "aws_instance") | .instances[0].attributes | {id, instance_type, ami, tags}' terraform.tfstate
+{
+  "id": "i-971d0beb17e0c1158",
+  "instance_type": "t4g.small",
+  "ami": "ami-0ad4556e30d575c12",
+  "tags": {
+    "Name": "dristi"
+  }
+}
+$ jq -r '.resources[] | select(.type == "random_password") | .instances[0].attributes.result' terraform.tfstate | cut -c1-6
+CW2B4i
+$ jq -r '.outputs.db_password | {sensitive, type}' terraform.tfstate
+{
+  "sensitive": true,
+  "type": "string"
+}
+```
+
+Each part has a job:
+
+- **`version`** is the file format (4), and `terraform_version` the tool that wrote it.
+- **`serial`** counts writes, and **`lineage`** is a random ID made when the state was created. Together they stop an old copy overwriting a newer one, or a copy of a different state being pushed over this one.
+- **`resources`** is the map from address to real object. The `data` entry is the AMI lookup, kept so the plan can compare. Each managed one holds every attribute the provider read back: the instance's ID, type, AMI and tags, and much more.
+- **The password**, which `random_password` made on apply, is right there in the file, in plain text (the first 6 characters shown, of 24). The output is marked `sensitive`, which only hides it from plan and apply output and from a plain `tofu output` (it shows `db_password = <sensitive>`). Asking for it by name, `tofu output db_password`, prints it. And the state has to hold the real value, to know whether it changed.
+
+That last point is the one people miss. Anything OpenTofu creates or reads, it records: generated passwords, database connection strings, private keys from `tls_private_key`. **Whoever can read the state can read every secret in it.** It never goes in git (add `*.tfstate*` to `.gitignore`).
+
+Change something and the serial moves on, with the previous state kept as a backup:
+
+```
+$ sed -i 's/Name = "dristi"/Name = "dristi-web"/' main.tf
+$ tofu apply -auto-approve -no-color | tail -1
+public_ip = "127.104.22.157"
+$ jq .serial terraform.tfstate; jq .serial terraform.tfstate.backup
+2
+1
+$ sed -i 's/Name = "dristi-web"/Name = "dristi"/' main.tf
+$ tofu apply -auto-approve -no-color | tail -1
+public_ip = "127.104.22.157"
+```
+
+OpenTofu has commands for reading state, so you rarely need `jq`:
+
+```
+$ tofu state list
+data.aws_ami.al2023
+aws_eip.dristi
+aws_eip_association.dristi
+aws_instance.dristi
+aws_security_group.web
+aws_vpc_security_group_egress_rule.all
+aws_vpc_security_group_ingress_rule.http
+aws_vpc_security_group_ingress_rule.https
+aws_vpc_security_group_ingress_rule.ssh
+random_password.db
+$ tofu state show -no-color aws_eip.dristi | head -8
+# aws_eip.dristi:
+resource "aws_eip" "dristi" {
+    allocation_id     = "eipalloc-13f6cf2c65a49ae8d"
+    arn               = "arn:aws:ec2:ap-south-1::elastic-ip/eipalloc-13f6cf2c65a49ae8d"
+    association_id    = "eipassoc-0571e33b0f107d058"
+    domain            = "vpc"
+    id                = "eipalloc-13f6cf2c65a49ae8d"
+    instance          = "i-971d0beb17e0c1158"
+```
+
+There are also `tofu state mv` (rename an address, like a `moved` block but done at once and not reviewed) and `tofu state rm` (forget a resource without destroying it). Both write the state, so they're for repairs, run with care. **Editing the JSON by hand** is how you get a state that doesn't parse, or that points at the wrong object: don't.
+
+<Think id="pf-s37-think-refresh" prompt="If the state holds every attribute, why does tofu plan still call AWS for each resource?" revealLabel="Check">
+The state records what was true at the last apply. The plan reads each object again (the **refresh**) to find out what's true now, which is how S36 caught a tag changed by hand. The state supplies the ID to look up, and the last known values to compare. Without the ID, there's nothing to look up: that's brick 2.
+</Think>
+
+## Brick 2 · Losing it
+
+Move the state away, as if the laptop died, and ask for a plan:
+
+```
+$ mv terraform.tfstate /tmp/s37-saved.tfstate; rm terraform.tfstate.backup
+$ tofu plan -no-color | grep -E '^Plan:'
+Plan: 9 to add, 0 to change, 0 to destroy.
+$ tofu apply -auto-approve -no-color 2>&1 | grep -E 'Creation complete|Error:|InvalidGroup'
+random_password.db: Creation complete after 0s [id=none]
+aws_eip.dristi: Creation complete after 0s [id=eipalloc-f4fe6dd0744c49065]
+Error: creating Security Group (dristi-web): operation error EC2: CreateSecurityGroup, https response error StatusCode: 400, RequestID: Coxe2cn3BlmNPypjSVeJy9wtA2ZDXfVR40kFpZj27hzq49UK1KGT, api error InvalidGroup.Duplicate: The security group 'dristi-web' already exists
+$ aws ec2 describe-addresses --query 'Addresses[].[AllocationId,Tags[0].Value,InstanceId]' --output text
+eipalloc-13f6cf2c65a49ae8d	dristi-ip	i-971d0beb17e0c1158
+eipalloc-f4fe6dd0744c49065	dristi-ip	
+```
+
+With no state, every resource in the configuration is "in the configuration but not in state", so the plan is to create all nine. Nothing warns you that they already exist: OpenTofu has no other way to know. The apply went as far as it could before AWS refused a second security group called `dristi-web`. By then it had already done two things:
+
+- made a **new password**. Had the database been built with the old one, the app's next deploy would get a password the database doesn't know.
+- allocated a **second Elastic IP**, with no instance: an orphan, billed by the hour, which no state knows about.
+
+The security group failed only because AWS names must be unique. Instances don't have to be, so a configuration that made only an instance would have quietly started a second one.
+
+Put the state back and clean up by hand:
+
+```
+$ aws ec2 release-address --allocation-id eipalloc-f4fe6dd0744c49065
+$ tofu plan -no-color | tail -1
+No changes. Your infrastructure matches the configuration.
+```
+
+The old state still pointed at the real resources, so the plan is clean again. The new password was lost with the failed apply's state, and the old one is still in force. That was the cheap version. Without a copy, you'd be bringing every resource back under management one by one, which is S38's job, `tofu import`.
+
+## Brick 3 · Shared and locked
+
+The fix for "one laptop" is a **backend**: OpenTofu keeps the state somewhere else and reads it at the start of every command. For AWS, that's an S3 bucket:
+
+```hcl title="backend.tf"
+# State lives in S3, with a lock file next to it while anyone runs plan or apply.
+# The bucket is made once, by hand or by a separate bootstrap config: a config
+# can't create the bucket its own state goes into.
+terraform {
+  backend "s3" {
+    bucket       = "dristi-tofu-state"
+    key          = "dristi/terraform.tfstate"
+    region       = "ap-south-1"
+    use_lockfile = true
+
+    # Moto, as in provider.tf. Against real AWS, none of the lines below.
+    endpoints = {
+      s3 = "http://127.0.0.1:5000"
+    }
+    use_path_style              = true
+    access_key                  = "test"
+    secret_key                  = "test"
+    skip_credentials_validation = true
+    skip_requesting_account_id  = true
+    skip_metadata_api_check     = true
+    skip_region_validation      = true
+  }
+}
+```
+
+The bucket comes first, by hand or from a small separate configuration, with **versioning** on. The docs: "It is highly recommended that you enable Bucket Versioning on the S3 bucket to allow for state recovery in the case of accidental deletions and human error." With versioning, every write keeps the previous copy, so brick 2's disaster becomes "restore the last version".
+
+```
+$ aws s3api create-bucket --bucket dristi-tofu-state --create-bucket-configuration LocationConstraint=ap-south-1 >/dev/null
+$ aws s3api put-bucket-versioning --bucket dristi-tofu-state --versioning-configuration Status=Enabled
+$ tofu init -no-color -migrate-state -force-copy | grep -v '^$'
+Initializing the backend...
+Successfully configured the backend "s3"! OpenTofu will automatically
+use this backend unless the backend configuration changes.
+Initializing provider plugins...
+- Reusing previous version of hashicorp/random from the dependency lock file
+- Reusing previous version of hashicorp/aws from the dependency lock file
+- Using previously-installed hashicorp/random v3.9.1
+- Using previously-installed hashicorp/aws v6.75.0
+OpenTofu has been successfully initialized!
+You may now begin working with OpenTofu. Try running "tofu plan" to see
+any changes that are required for your infrastructure. All OpenTofu commands
+should now work.
+If you ever set or change modules or backend configuration for OpenTofu,
+rerun this command to reinitialize your working directory. If you forget, other
+commands will detect it and remind you to do so if necessary.
+$ aws s3 ls s3://dristi-tofu-state --recursive | awk '{print $3, $4}'
+11887 dristi/terraform.tfstate
+$ rm terraform.tfstate terraform.tfstate.backup 2>/dev/null; tofu plan -no-color | tail -1
+No changes. Your infrastructure matches the configuration.
+```
+
+`-migrate-state` copied the local state into the bucket (`-force-copy` answers the "copy it?" question with yes). With the local files deleted (the last command), the plan reads the state from S3. Anyone with the code and access to the bucket now sees the same state.
+
+Now two people can run `apply` at once, which is worse than one laptop. `use_lockfile = true` makes OpenTofu write a lock object next to the state before any command that might write it, and remove it after. The docs: "State locking happens automatically on all operations that could write state." To see it, start an `apply` with a change, and leave it waiting at its `Enter a value:` prompt. Then, from another terminal:
+
+```
+$ aws s3 ls s3://dristi-tofu-state --recursive | awk '{print $3, $4}'
+11887 dristi/terraform.tfstate
+225 dristi/terraform.tfstate.tflock
+$ tofu plan -no-color
+
+Error: Error acquiring the state lock
+
+Error message: operation error S3: PutObject, https response error
+StatusCode: 412, RequestID:
+Npf1svIKtl4modpWZg6CyvVwbiianRofMHDSigH5z8ax91cPpi8y, HostID:
+9Gjjt1m+cjU4OPvX9O9/8RuvnG41MRb/18Oux2o5H5MY7ISNTlXN+Dz9IG62/ILVxhAGI0qyPfg=,
+api error PreconditionFailed: At least one of the pre-conditions you
+specified did not hold
+Lock Info:
+  ID:        ddb6f0af-678b-012c-1b02-b686b6f9398b
+  Path:      dristi-tofu-state/dristi/terraform.tfstate
+  Operation: OperationTypeApply
+  Who:       lima@lima-lab
+  Version:   1.13.10
+  Created:   2026-12-07 19:34:42.727941804 +0000 UTC
+  Info:      
+
+
+OpenTofu acquires a state lock to protect the state from being written
+by multiple users at the same time. Please resolve the issue above and try
+again. For most commands, you can disable locking with the "-lock=false"
+flag, but this is not recommended.
+$ tail -3 /tmp/s37-apply1.txt
+
+  Enter a value: 
+Apply cancelled.
+$ aws s3 ls s3://dristi-tofu-state --recursive | awk '{print $3, $4}'
+11887 dristi/terraform.tfstate
+```
+
+(In the capture, the first `apply` ran in the background with its output in `/tmp/s37-apply1.txt`, and answered `no` after 15 seconds.)
+
+The lock is a 225-byte object, `terraform.tfstate.tflock`. OpenTofu creates it with a conditional write, which S3 accepts only if no object of that name exists. The second command's write failed with `412 PreconditionFailed`, and OpenTofu stopped: "If state locking fails, OpenTofu will not continue." The lock says who holds it, since when, and for what. When the first apply finished, the lock went away.
+
+If a run is killed and leaves a lock behind, `tofu force-unlock LOCK_ID` removes it. Only do that once you're sure the run holding it is gone: forcing it while an apply is writing is exactly the race the lock prevents.
+
+<Aside type="caution" title="Against real AWS">
+Older setups locked with a DynamoDB table (`dynamodb_table`). The lock file in S3 needs no extra table, which makes it the simpler choice for a new configuration. Either way, everyone who runs `plan` needs read access to the state bucket and every secret in it. Bucket access is the most sensitive permission in the setup: the bucket should block public access, and allow only the people and CI roles that run OpenTofu.
+</Aside>
+
+## Brick 4 · Encrypted
+
+The state is in S3 now, still in plain text:
+
+```
+$ aws s3 cp s3://dristi-tofu-state/dristi/terraform.tfstate - | jq -r '.resources[] | select(.type == "random_password") | .instances[0].attributes.result' | cut -c1-6
+CW2B4i
+```
+
+Bucket permissions are one defence. OpenTofu adds a second that Terraform doesn't have: "OpenTofu supports encrypting state and plan files at rest, both for local storage and when using a backend." It encrypts the file before it leaves your machine, with a key made from a passphrase (at least 16 characters):
+
+```hcl title="encryption.tf (while migrating)"
+# OpenTofu encrypts state and plan files with a key derived from a passphrase.
+# The passphrase comes from the environment (TF_VAR_state_passphrase), never a file in the repo.
+variable "state_passphrase" {
+  type      = string
+  sensitive = true
+}
+
+terraform {
+  encryption {
+    key_provider "pbkdf2" "main" {
+      passphrase = var.state_passphrase
+    }
+    method "aes_gcm" "main" {
+      keys = key_provider.pbkdf2.main
+    }
+    # Only while migrating: lets OpenTofu read the existing, unencrypted state once.
+    method "unencrypted" "migrate" {}
+
+    state {
+      method = method.aes_gcm.main
+      fallback {
+        method = method.unencrypted.migrate
+      }
+    }
+    plan {
+      method = method.aes_gcm.main
+    }
+  }
+}
+```
+
+The `unencrypted` method is only for the switch. On its own, OpenTofu refuses to read a plain-text state once encryption is configured, "because they could have been manipulated". The fallback lets it read the old state one last time. The passphrase is a variable with no default, set from the environment:
+
+```
+$ openssl rand -base64 24 > ~/.s37-passphrase; chmod 600 ~/.s37-passphrase
+$ export TF_VAR_state_passphrase=$(cat ~/.s37-passphrase)
+$ tofu apply -auto-approve -no-color | tail -1
+public_ip = "127.104.22.157"
+$ aws s3 cp s3://dristi-tofu-state/dristi/terraform.tfstate - | jq 'keys'
+[
+  "encrypted_data",
+  "encryption_version",
+  "lineage",
+  "meta",
+  "serial"
+]
+$ aws s3 cp s3://dristi-tofu-state/dristi/terraform.tfstate - | jq -r .encrypted_data | cut -c1-60
++EaSUjZc+8gtCQ7fAteImAADCepi8NmfheoixfAGTxaTHOS0znXsgRhIEnZF
+```
+
+The object in S3 now has an `encrypted_data` field and nothing readable. Then remove the `unencrypted` method and the `fallback` block, so nothing plain is ever accepted again:
+
+```hcl title="encryption.tf"
+# OpenTofu encrypts state and plan files with a key derived from a passphrase.
+# The passphrase comes from the environment (TF_VAR_state_passphrase), never a file in the repo.
+variable "state_passphrase" {
+  type      = string
+  sensitive = true
+}
+
+terraform {
+  encryption {
+    key_provider "pbkdf2" "main" {
+      passphrase = var.state_passphrase
+    }
+    method "aes_gcm" "main" {
+      keys = key_provider.pbkdf2.main
+    }
+
+    state {
+      method = method.aes_gcm.main
+    }
+    plan {
+      method = method.aes_gcm.main
+    }
+  }
+}
+```
+
+```
+$ grep -c unencrypted encryption.tf
+0
+$ tofu plan -no-color | tail -1
+No changes. Your infrastructure matches the configuration.
+$ TF_VAR_state_passphrase=wrong-passphrase-123456 tofu plan -no-color 2>&1 | grep -A3 '^Error'
+Error: error loading state: decryption failed for all provided methods
+attempted decryption failed for state: decryption failed: cipher: message authentication failed
+```
+
+The right passphrase reads it, and a wrong one fails: AES-GCM detects any change or wrong key ("message authentication failed"). The docs' warning cuts both ways: "When you enable encryption, your state and plan files become unrecoverable without the appropriate encryption key." Keep the passphrase in a password manager, and in CI as a secret (S40). Not in the repo, not in a `.tfvars` file, and not on the same machine as the only copy of the state.
+
+One more thing: versioning kept the old, unencrypted copies. Encrypting the current state doesn't touch them:
+
+```
+$ aws s3api list-object-versions --bucket dristi-tofu-state --prefix dristi/terraform.tfstate --query "Versions[?Key=='dristi/terraform.tfstate'].[IsLatest,Size]" --output text
+True	16190
+False	11887
+$ old=$(aws s3api list-object-versions --bucket dristi-tofu-state --prefix dristi/terraform.tfstate --query "Versions[?Key=='dristi/terraform.tfstate'] | [1].VersionId" --output text)
+$ aws s3api get-object --bucket dristi-tofu-state --key dristi/terraform.tfstate --version-id $old old.json >/dev/null
+$ jq -r '.resources[] | select(.type == "random_password") | .instances[0].attributes.result' old.json | cut -c1-6
+CW2B4i
+$ aws s3api delete-object --bucket dristi-tofu-state --key dristi/terraform.tfstate --version-id $old >/dev/null; rm old.json
+$ aws s3api list-object-versions --bucket dristi-tofu-state --prefix dristi/terraform.tfstate --query "Versions[?Key=='dristi/terraform.tfstate'].[IsLatest,Size]" --output text
+True	16190
+```
+
+Every version from before encryption has to go, or the password stays readable to anyone with bucket access. (Deleting a version can't be undone, so check you're deleting the old one.)
+
+<Think id="pf-s37-think-layers" prompt="The bucket blocks public access and only allows two IAM roles. Why encrypt the state as well?" revealLabel="Check">
+Defence in depth: two locks, each of which has to fail. Permissions are configuration, and configuration drifts: a policy widened while debugging, a role shared too broadly, a backup copied to another bucket. With encryption, reading the bucket isn't enough; you also need a passphrase that lives somewhere else entirely. The cost is that losing the passphrase loses the state, so its backup matters as much as the bucket's.
+</Think>
+
+## 📖 Primary source
+
+The OpenTofu docs: [*State*](https://opentofu.org/docs/language/state/) (5 minutes) and [*State Locking*](https://opentofu.org/docs/language/state/locking/) (5 minutes), then the [*s3* backend](https://opentofu.org/docs/language/settings/backends/s3/) page's sections on versioning and `use_lockfile`, then [*State and Plan Encryption*](https://opentofu.org/docs/language/state/encryption/) (20 minutes) up to the key providers, and its section on migrating an existing project.
+
+## Hands-on
+
+<Steps>
+
+1. Add `secrets.tf`, apply, and find the password in `terraform.tfstate` with `jq`. Run `tofu output`, `tofu output db_password` and `tofu output -raw db_password`. Which would you never put in a CI log?
+
+2. Run `tofu state list` and `tofu state show` on two resources. Then use `tofu state mv` to rename `aws_eip.dristi` to `aws_eip.web`, plan (what do you see, and why?), and move it back. Compare with S36's `moved` block: which one is reviewed in a pull request?
+
+3. Repeat brick 2: move the state away, plan, apply, and list the orphans. Then find every orphan without help from the state: which AWS commands list all instances, IPs and security groups, and how do you tell which ones should exist?
+
+4. Make the bucket, enable versioning, add `backend.tf` and migrate. Delete the state object in S3 (`aws s3 rm`), run a plan (what does it show?), then restore it from the previous version with `aws s3api get-object --version-id` and `aws s3 cp`.
+
+5. Show the lock: start an `apply` in one terminal and leave it at the prompt, then plan in another. Kill the first with `kill -9`. Is the lock still there? Remove it with `tofu force-unlock`, and check a plan works.
+
+6. Add `encryption.tf` with the migration fallback, apply, and check the object in S3. Remove the fallback, plan with the right passphrase and with a wrong one. Then delete the unencrypted versions from the bucket.
+
+7. Write down where Dristi's state and passphrase would live for real: which bucket and region, who and what may read it, where the passphrase is kept, and how you'd recover if the passphrase were lost. Keep the bucket name and account ID out of the chat.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A random_password output is marked sensitive. Where can the password still be read in plain text?"
+  options={[
+    'Only in the output of tofu plan, before it is applied',
+    'In the state file, by anyone who can read the state',
+    'Nowhere: sensitive values are never stored at all',
+  ]}
+  answer={1}
+>
+`sensitive` hides the value in the terminal, nothing more. The state must hold the real value to compare it on the next plan, so the state file is as secret as the most secret thing in it. Hence: never in git, a locked-down bucket, and encryption.
+</Quiz>
+
+<Quiz
+  question="The state file is lost, and you run tofu apply on the same code. What happens?"
+  options={[
+    'It tries to create every resource again, making orphans',
+    'It notices the resources exist and adopts them into state',
+    'It refuses to run until you restore the state from a backup',
+  ]}
+  answer={0}
+>
+With no state, everything in the configuration is new. Unique names (like a security group's) make AWS refuse, but anything created before that, and anything without a unique name, is a second copy nobody manages. Restore from a backup or a bucket version, or `tofu import` each resource (S38).
+</Quiz>
+
+<Quiz
+  question="Why does a second tofu plan fail while an apply on the same state is waiting at its prompt?"
+  options={[
+    'S3 only allows one connection per bucket at any time',
+    'The plan would change the same resources as the apply',
+    'The apply holds the lock object, so the plan cannot take it',
+  ]}
+  answer={2}
+>
+Before any command that could write the state, OpenTofu creates `terraform.tfstate.tflock` with a conditional write that fails if it already exists. The apply holds it until it ends, so the plan's write got `412 PreconditionFailed`, and OpenTofu stopped instead of reading a state that's about to change.
+</Quiz>
+
+<Quiz
+  question="You turn on state encryption. What happens to the bucket's earlier versions of the state?"
+  options={[
+    'They stay in plain text until you delete them yourself',
+    'OpenTofu re-encrypts them during the next apply as well',
+    'S3 deletes them, since versioning keeps encrypted data only',
+  ]}
+  answer={0}
+>
+OpenTofu only writes the current object. Versioning kept every earlier write exactly as it was, so the old plain-text copies, with the password in them, are still readable by anyone with bucket access until you delete those versions.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s37-teachback" prompt="Explain to a teammate, in 5–6 sentences, where OpenTofu state should live and why, using: state, secrets, orphan, backend, versioning, lock, encryption, passphrase." revealLabel="Compare with a model answer">
+*Model answer:* The state maps every resource address in our code to the real object's ID, with every attribute, so it also holds secrets like generated passwords in plain text. If it's lost, OpenTofu thinks nothing exists and creates everything again, leaving orphans that cost money and new secrets that don't match. So it doesn't live on a laptop or in git: it lives in a backend, an S3 bucket with versioning, so a bad write or a deletion can be undone from an earlier version. Every command that might write it first takes a lock, a small object next to the state, so two applies can't run at once. On top of tight bucket permissions, OpenTofu encrypts the state with a key from a passphrase that lives in a password manager and in CI's secrets. Lose the passphrase and the state is gone, and the plain-text versions from before encryption have to be deleted by hand.
+</Think>
+
+**Next:** S38, importing what exists: Dristi's resources were clicked into existence, and `import` blocks bring each one under OpenTofu's management without recreating it, until a plan shows no changes.
