@@ -1,0 +1,741 @@
+---
+title: 'S31 · Deploy strategies by hand'
+description: "Replace v1 of a service with v2 four ways behind Caddy, with a load generator counting every failed request: recreate, rolling (and the two settings that make it lossless), blue-green with a one-reload rollback, and a canary that catches a bad version on a tenth of the traffic."
+sidebar:
+  label: 'S31 · Deploy strategies'
+  order: 31
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2 h">
+**a lab that counts failures** → **rolling** → **blue-green** → **canary**. Win: the same deploy done four ways, each with a number next to it: 102 failed requests, then 32, then 0. You also see a rollback in a tenth of a second, and a bad version caught while it served one request in ten.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s31-recall-lb" prompt="S14: how does a load balancer decide which backends may get requests, and what did HAProxy's retries and redispatch hide when a backend died?" revealLabel="Check">
+Only backends that pass a **health check**, a small request the balancer sends on its own every few seconds, get traffic; between checks, a dead backend still looks alive. A retry with redispatch sends a request that failed to connect to a different backend, so the client never sees that failure. Both come back today, as the two safety nets of a rolling deploy. ([S14](../../p02-networks/s14-load-balancing/))
+</Think>
+
+<Think id="pf-s31-recall-shutdown" prompt="S19: what does http.Server.Shutdown do, in order, and what would happen to a request in flight if the process just exited on SIGTERM?" revealLabel="Check">
+It closes the listeners (no new connections), closes idle connections, then waits for active requests to finish, bounded by the context you give it. Exiting straight away would cut off in-flight requests, and the client would see a reset or an empty reply. Today's question is about the requests *just before* that: the ones the proxy is still sending to an instance that is about to stop. ([S19](../../p03-go/s19-http-clients-and-servers/))
+</Think>
+
+## The problem
+
+A deploy replaces the running version with a new one. The question every team ends up answering, usually after an incident, is **what users see while it happens**: errors, a pause, two versions at once, or nothing. Dristi today is deployed the simplest way: `docker compose up -d` with a new image stops the old container and starts the new one ([Dristi lesson 7](../../../lessons/0007-boxes/)), and a JVM takes seconds to start.
+
+There are four classic answers, and each costs something different. Today you run all four against the same service, behind the same proxy, under the same load, and count.
+
+## Brick 1 · A lab that counts failures
+
+Three small pieces, all in `~/s31` on the lab VM.
+
+**The service.** `app` stands in for any web service. It says which version it is, in the body and in an `X-Version` header, and it has three switches for today's experiments. `-startup` keeps the port closed for a while, as a JVM's is while it starts. `-fail` makes a fraction of requests return 500, which gives us a buggy version. `-drain` makes `/health` fail for a while after SIGTERM, before the S19 shutdown:
+
+```go title="app/main.go"
+// app is a stand-in service for deploy experiments: it reports its version,
+// can be told to fail some requests or start slowly, and drains on SIGTERM.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:9001", "listen on `host:port`")
+	version := flag.String("version", "v1", "version to report")
+	failRate := flag.Float64("fail", 0, "fraction of requests to / that get a 500")
+	startup := flag.Duration("startup", 0, "time before it starts listening (a slow start, like a JVM)")
+	drain := flag.Duration("drain", 0, "after SIGTERM, report unhealthy for this long before shutting down")
+	flag.Parse()
+	log.SetFlags(log.Ltime | log.Lmicroseconds)
+	log.SetPrefix(fmt.Sprintf("%s %s ", *version, *addr))
+
+	var draining atomic.Bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Version", *version)
+		time.Sleep(20 * time.Millisecond) // some work
+		if rand.Float64() < *failRate {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprintf(w, "hello from %s\n", *version)
+	})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if draining.Load() {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, "ok")
+	})
+	srv := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	log.Printf("starting (%s)", *startup)
+	time.Sleep(*startup) // the port stays closed while we "start", as a JVM's does
+	go func() {
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+	log.Print("listening")
+	<-ctx.Done()
+
+	// Fail health checks first, so the proxy stops sending new requests here,
+	// then stop accepting and finish what's in flight.
+	draining.Store(true)
+	log.Printf("draining for %s", *drain)
+	time.Sleep(*drain)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Print(err)
+	}
+	log.Print("stopped")
+}
+```
+
+**The load.** `loadgen` sends 50 requests a second for a set time, each with a 2 s timeout, and prints one line per second: how many succeeded and which version answered them, how many failed and how. `v2:500` is a 500 that v2 sent; `proxy:502` has no `X-Version` header, so the proxy itself answered; `noreply:0` means no answer came within 2 s.
+
+<details>
+<summary>loadgen/main.go (112 lines)</summary>
+
+```go title="loadgen/main.go"
+// loadgen sends GET requests at a steady rate and prints, for every second,
+// how many succeeded, which versions answered, and what failed.
+package main
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+type result struct {
+	sec     int    // second since start
+	version string // X-Version header, if any
+	status  int    // 0 = no response at all
+}
+
+func main() {
+	url := flag.String("url", "http://127.0.0.1:8000/", "URL to load")
+	rate := flag.Int("rate", 50, "requests per second")
+	dur := flag.Duration("d", 20*time.Second, "how long to run")
+	flag.Parse()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	results := make(chan result, 1000)
+	var wg sync.WaitGroup
+	start := time.Now()
+	tick := time.NewTicker(time.Second / time.Duration(*rate))
+	defer tick.Stop()
+	go func() {
+		for now := range tick.C {
+			if now.Sub(start) >= *dur {
+				break
+			}
+			sec := int(now.Sub(start) / time.Second)
+			wg.Go(func() {
+				r := result{sec: sec}
+				resp, err := client.Get(*url)
+				if err == nil {
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+					r.status, r.version = resp.StatusCode, resp.Header.Get("X-Version")
+				}
+				results <- r
+			})
+		}
+		wg.Wait()
+		close(results)
+	}()
+
+	type bucket struct {
+		ok, failed  int
+		okBy, badBy map[string]int
+	}
+	buckets := map[int]*bucket{}
+	for r := range results {
+		b := buckets[r.sec]
+		if b == nil {
+			b = &bucket{okBy: map[string]int{}, badBy: map[string]int{}}
+			buckets[r.sec] = b
+		}
+		v := r.version
+		if v == "" {
+			v = "proxy"
+		}
+		if r.status == 0 {
+			v = "noreply"
+		}
+		if r.status == http.StatusOK {
+			b.ok++
+			b.okBy[v]++
+		} else {
+			b.failed++
+			b.badBy[fmt.Sprintf("%s:%d", v, r.status)]++
+		}
+	}
+	secs := make([]int, 0, len(buckets))
+	for s := range buckets {
+		secs = append(secs, s)
+	}
+	sort.Ints(secs)
+	totOK, totBad := 0, 0
+	for _, s := range secs {
+		b := buckets[s]
+		totOK += b.ok
+		totBad += b.failed
+		fmt.Printf("%3ds  ok %3d %-18s failed %3d %s\n", s, b.ok, counts(b.okBy), b.failed, counts(b.badBy))
+	}
+	fmt.Printf("total: %d ok, %d failed\n", totOK, totBad)
+	if totBad > 0 {
+		os.Exit(1)
+	}
+}
+
+// counts formats a map as "k=n k=n" in key order.
+func counts(m map[string]int) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var parts []string
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
+	}
+	return strings.Join(parts, " ")
+}
+```
+
+</details>
+
+**The proxy and the moves.** Caddy (the proxy from [Dristi lesson 6](../../../lessons/0006-trust/), `sudo dnf install caddy`, 2.11.9, with its service left off) listens on `:8000` and forwards to whatever instances the last `proxy` call named. `deploy.sh` holds the moves every strategy is made of: start, stop, wait until healthy, point the proxy.
+
+```bash title="deploy.sh"
+#!/bin/bash
+# deploy.sh: helpers for S31's deploy experiments. Source it: . ./deploy.sh
+# Instances of ./app run as background processes, one per port; Caddy on :8000
+# sends traffic to whichever ports the last `proxy` call named.
+S31=~/s31
+export TZ=UTC # app and Caddy logs in UTC
+mkdir -p "$S31/run" "$S31/logs"
+
+# start VERSION PORT [APP FLAGS...]: start one instance in the background.
+start() {
+  local version=$1 port=$2
+  shift 2
+  nohup "$S31/app/app" -addr "127.0.0.1:$port" -version "$version" "$@" >>"$S31/logs/$port.log" 2>&1 &
+  echo $! >"$S31/run/$port.pid"
+}
+
+# stop PORT: SIGTERM the instance and wait until it has exited.
+stop() {
+  local pid
+  pid=$(cat "$S31/run/$1.pid") || return
+  kill -TERM "$pid"
+  while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+  rm -f "$S31/run/$1.pid"
+}
+
+# healthy PORT: wait until the instance's /health says ok.
+healthy() {
+  until curl -fs -o /dev/null "http://127.0.0.1:$1/health"; do sleep 0.2; done
+}
+
+# proxy PORT[=WEIGHT]...: point Caddy at these instances and reload it gracefully.
+proxy() {
+  local ups=() weights=() p
+  for p in "$@"; do
+    ups+=("127.0.0.1:${p%%=*}")
+    [[ $p == *=* ]] && weights+=("${p#*=}")
+  done
+  {
+    printf '{\n\tadmin localhost:2019\n\tauto_https off\n}\n:8000 {\n\treverse_proxy %s {\n' "${ups[*]}"
+    if ((${#weights[@]})); then printf '\t\tlb_policy weighted_round_robin %s\n' "${weights[*]}"; fi
+    printf '\t\tlb_try_duration %s\n' "${TRY:-2s}"
+    printf '\t\thealth_uri /health\n\t\thealth_interval 1s\n\t\thealth_timeout 500ms\n\t}\n}\n'
+  } >"$S31/Caddyfile"
+  if curl -fs -o /dev/null localhost:2019/config/; then
+    caddy reload --config "$S31/Caddyfile" --adapter caddyfile 2>/dev/null
+  else
+    nohup caddy run --config "$S31/Caddyfile" --adapter caddyfile >>"$S31/logs/caddy.log" 2>&1 &
+    until curl -fs -o /dev/null localhost:2019/config/; do sleep 0.2; done
+  fi
+}
+
+# at MESSAGE: print MESSAGE with the seconds since t0 (reset it with t0=$(date +%s%N)).
+t0=$(date +%s%N)
+at() { printf '[deploy %4.1fs] %s\n' "$(( ($(date +%s%N) - t0) / 100000000 ))e-1" "$*"; }
+
+# cleanup: stop every instance and Caddy.
+cleanup() {
+  local f
+  for f in "$S31"/run/*.pid; do [[ -e $f ]] && stop "$(basename "$f" .pid)"; done
+  caddy stop --address localhost:2019 2>/dev/null || true
+}
+```
+
+Three settings in the Caddyfile matter today. `health_uri /health` with `health_interval 1s` makes Caddy check every instance once a second, and only send traffic to ones that answer 2xx. `lb_try_duration` is the retry budget: Caddy's docs say it "defines how long to try selecting available backends for each request if the next available host is down", and "Clients will wait for up to this long while the load balancer tries to find an available upstream host." `caddy reload` swaps in a new config without dropping the connections in progress.
+
+### The baseline: recreate
+
+The simplest strategy is the one Dristi uses: stop the old version, start the new one.
+
+```bash title="recreate.sh"
+#!/bin/bash
+# recreate.sh: one instance; replace v1 with v2 by stopping it and starting the new one.
+# shellcheck source=deploy.sh
+. ~/s31/deploy.sh
+cleanup
+start v1 9001 && healthy 9001 && proxy 9001
+t0=$(date +%s%N)
+(
+  sleep 3
+  at "stop v1"; stop 9001
+  at "start v2 (takes 3 s to be ready)"; start v2 9001 -startup 3s; healthy 9001
+  at "v2 healthy"
+) &
+deploy=$!
+~/s31/loadgen/loadgen -d 12s
+wait "$deploy"
+cleanup
+```
+
+```
+$ bash recreate.sh
+[deploy  3.0s] stop v1
+[deploy  3.1s] start v2 (takes 3 s to be ready)
+[deploy  6.1s] v2 healthy
+  0s  ok  49 v1=49              failed   0 
+  1s  ok  50 v1=50              failed   0 
+  2s  ok  50 v1=50              failed   0 
+  3s  ok   1 v1=1               failed  49 noreply:0=49
+  4s  ok   0                    failed  50 noreply:0=50
+  5s  ok  47 v2=47              failed   3 noreply:0=3
+  6s  ok  50 v2=50              failed   0 
+  7s  ok  50 v2=50              failed   0 
+  8s  ok  50 v2=50              failed   0 
+  9s  ok  50 v2=50              failed   0 
+ 10s  ok  50 v2=50              failed   0 
+ 11s  ok  50 v2=50              failed   0 
+total: 497 ok, 102 failed
+```
+
+102 of 599 requests failed, all `noreply`: no answer within the load generator's 2 s. Nothing listened on 9001 from 3.0 s to 6.1 s, and Caddy held each request for up to 2 s (`lb_try_duration`) while it looked for an upstream. Requests sent before about 5 s couldn't be answered within 2 s, so they timed out. Later ones waited, and got v2 once it was up and Caddy's health check had seen it. Users saw two seconds of errors, then a second of very slow answers.
+
+The gap is the startup time. With Dristi's JVM, that's however many seconds Spring Boot takes to start, on every deploy. Recreate has one real advantage: two versions never run at once. When they can't, because v2 changes the data in a way v1 can't read, recreate is the honest choice, and you schedule the gap. Most of the time, you want one of the next three.
+
+## Brick 2 · Rolling
+
+Run three instances and replace them **one at a time**, waiting until each new one is healthy before touching the next. The other two always serve.
+
+```bash title="rolling.sh"
+#!/bin/bash
+# rolling.sh: three instances behind Caddy; replace them with v2 one at a time.
+# DRAIN=2s makes each instance fail its health check for 2 s before it shuts down.
+# shellcheck source=deploy.sh
+. ~/s31/deploy.sh
+cleanup
+for port in 9001 9002 9003; do start v1 $port -drain "${DRAIN:-0s}"; done
+for port in 9001 9002 9003; do healthy $port; done
+proxy 9001 9002 9003
+t0=$(date +%s%N)
+(
+  sleep 2
+  for port in 9001 9002 9003; do
+    at "stop v1 on $port"; stop $port
+    at "start v2 on $port"; start v2 $port -startup 3s -drain "${DRAIN:-0s}"; healthy $port
+    at "v2 on $port healthy"
+  done
+) &
+deploy=$!
+~/s31/loadgen/loadgen -d "${D:-16s}"
+wait "$deploy"
+cleanup
+```
+
+First with both safety nets off: no drain, and `TRY=0s`, so Caddy doesn't retry.
+
+```
+$ TRY=0s bash rolling.sh
+[deploy  2.0s] stop v1 on 9001
+[deploy  2.1s] start v2 on 9001
+[deploy  5.2s] v2 on 9001 healthy
+[deploy  5.2s] stop v1 on 9002
+[deploy  5.3s] start v2 on 9002
+[deploy  8.4s] v2 on 9002 healthy
+[deploy  8.4s] stop v1 on 9003
+[deploy  8.5s] start v2 on 9003
+[deploy 11.6s] v2 on 9003 healthy
+  0s  ok  49 v1=49              failed   0 
+  1s  ok  50 v1=50              failed   0 
+  2s  ok  39 v1=39              failed  11 proxy:502=11
+  3s  ok  50 v1=50              failed   0 
+  4s  ok  50 v1=50              failed   0 
+  5s  ok  37 v1=32 v2=5         failed  13 proxy:502=13
+  6s  ok  50 v1=26 v2=24        failed   0 
+  7s  ok  50 v1=26 v2=24        failed   0 
+  8s  ok  42 v1=8 v2=34         failed   8 proxy:502=8
+  9s  ok  50 v2=50              failed   0 
+ 10s  ok  50 v2=50              failed   0 
+ 11s  ok  50 v2=50              failed   0 
+ 12s  ok  50 v2=50              failed   0 
+ 13s  ok  50 v2=50              failed   0 
+ 14s  ok  50 v2=50              failed   0 
+ 15s  ok  50 v2=50              failed   0 
+total: 767 ok, 32 failed
+```
+
+32 failures, in three bursts of about 10, one per stop, all `502` from Caddy. When v1 on 9001 stopped, Caddy still had it on its list of healthy instances until the next health check, up to a second later. Every request it sent there in the meantime hit a closed port, and with no retry the client got a 502. The burst ended when the health check caught up.
+
+Now with Caddy's retries back on (`lb_try_duration 2s`, the default in `deploy.sh`):
+
+```
+$ bash rolling.sh
+[deploy  2.0s] stop v1 on 9001
+[deploy  2.1s] start v2 on 9001
+[deploy  5.1s] v2 on 9001 healthy
+[deploy  5.1s] stop v1 on 9002
+[deploy  5.3s] start v2 on 9002
+[deploy  8.4s] v2 on 9002 healthy
+[deploy  8.4s] stop v1 on 9003
+[deploy  8.5s] start v2 on 9003
+[deploy 11.6s] v2 on 9003 healthy
+  0s  ok  49 v1=49              failed   0 
+  1s  ok  50 v1=50              failed   0 
+  2s  ok  50 v1=50              failed   0 
+  3s  ok  50 v1=50              failed   0 
+  4s  ok  50 v1=50              failed   0 
+  5s  ok  50 v1=38 v2=12        failed   0 
+  6s  ok  50 v1=31 v2=19        failed   0 
+  7s  ok  50 v1=25 v2=25        failed   0 
+  8s  ok  50 v1=11 v2=39        failed   0 
+  9s  ok  50 v2=50              failed   0 
+ 10s  ok  50 v2=50              failed   0 
+ 11s  ok  50 v2=50              failed   0 
+ 12s  ok  50 v2=50              failed   0 
+ 13s  ok  50 v2=50              failed   0 
+ 14s  ok  50 v2=50              failed   0 
+ 15s  ok  50 v2=50              failed   0 
+total: 799 ok, 0 failed
+```
+
+None failed. The same requests still went to the closed port, but Caddy's docs on retries say: "If the connection to the upstream failed, a retry is always allowed." So Caddy quietly sent each one to another instance. The retry hides one kind of failure only: the connection being refused. A request that has already been sent to an instance that then dies is a different case: Caddy retries those only for `GET` by default ("By default, only `GET` requests are retried"), because repeating a `POST` could, say, place an order twice.
+
+The other net works at the application, and doesn't depend on the proxy's retries: **drain**. On SIGTERM the instance fails its health check first, waits long enough for the proxy to notice, and only then shuts down. Retries off again, drain on:
+
+```
+$ DRAIN=2s TRY=0s D=22s bash rolling.sh
+[deploy  2.0s] stop v1 on 9001
+[deploy  4.1s] start v2 on 9001
+[deploy  7.2s] v2 on 9001 healthy
+[deploy  7.2s] stop v1 on 9002
+[deploy  9.3s] start v2 on 9002
+[deploy 12.3s] v2 on 9002 healthy
+[deploy 12.4s] stop v1 on 9003
+[deploy 14.5s] start v2 on 9003
+[deploy 17.6s] v2 on 9003 healthy
+  0s  ok  49 v1=49              failed   0 
+  1s  ok  50 v1=50              failed   0 
+  2s  ok  50 v1=50              failed   0 
+  3s  ok  50 v1=50              failed   0 
+  4s  ok  50 v1=50              failed   0 
+  5s  ok  50 v1=50              failed   0 
+  6s  ok  50 v1=50              failed   0 
+  7s  ok  50 v1=43 v2=7         failed   0 
+  8s  ok  50 v1=27 v2=23        failed   0 
+  9s  ok  50 v1=20 v2=30        failed   0 
+ 10s  ok  50 v1=23 v2=27        failed   0 
+ 11s  ok  50 v1=21 v2=29        failed   0 
+ 12s  ok  50 v1=24 v2=26        failed   0 
+ 13s  ok  50 v2=50              failed   0 
+ 14s  ok  50 v2=50              failed   0 
+ 15s  ok  50 v2=50              failed   0 
+ 16s  ok  50 v2=50              failed   0 
+ 17s  ok  50 v2=50              failed   0 
+ 18s  ok  50 v2=50              failed   0 
+ 19s  ok  50 v2=50              failed   0 
+ 20s  ok  50 v2=50              failed   0 
+ 21s  ok  50 v2=50              failed   0 
+total: 1099 ok, 0 failed
+```
+
+None failed, with no retries at all. The instance's log shows the order:
+
+```
+$ grep -h -B1 -A1 "draining for 2s" logs/9001.log | tail -6
+v1 127.0.0.1:9001 18:19:18.734948 draining for 2s
+v1 127.0.0.1:9001 18:19:20.735655 stopped
+--
+v2 127.0.0.1:9001 18:19:23.843610 listening
+v2 127.0.0.1:9001 18:19:38.740074 draining for 2s
+v2 127.0.0.1:9001 18:19:40.743870 stopped
+```
+
+For two seconds after SIGTERM, v1 on 9001 kept serving but answered `/health` with 503. Caddy's next check, within a second, took it off the list. By the time `Shutdown` closed the port, nothing was being sent there. The drain has to be longer than the health interval, or the port closes while Caddy still sends traffic to it. (Kubernetes does the same thing in its own way, with readiness probes and a grace period, in phase 7.)
+
+Look at seconds 7 to 12 of the last run: **v1 and v2 both answered**, interleaved, for five seconds. That's the price of a rolling deploy. A user can get v2 on one request and v1 on the next. If v2 changed an API response, a stored format or a database column, v1 has to cope with it during the roll, and on a rollback, the other way round. Making that safe is S32.
+
+<Think id="pf-s31-think-drain" prompt="Predict: rolling.sh with DRAIN=0.5s and TRY=0s, with health_interval still 1s. Will any requests fail, and roughly how many?" revealLabel="Check">
+A few. In three runs, 6, 5 and 6 failed, against 32 with no drain. About half the time, Caddy's next check lands inside the 0.5 s drain and nothing fails. Otherwise the port closes while Caddy still thinks the instance is healthy, and requests fail until the check catches up, which is now at most half a second. The rule: drain for longer than health interval × the number of failed checks needed (Caddy's `health_fails`, default 1), plus a margin.
+</Think>
+
+## Brick 3 · Blue-green
+
+Fowler's definition: "The blue-green deployment approach does this by ensuring you have two production environments, as identical as possible. At any time one of them, let's say blue for the example, is live." You deploy to the idle one, test it while it takes no traffic, and switch the router. On one machine, the two environments can be two sets of ports: blue v1 on 9001–9003, green v2 on 9011–9013. The switch is one `caddy reload`.
+
+```bash title="bluegreen.sh"
+#!/bin/bash
+# bluegreen.sh: blue (v1) serves while green (v2) starts beside it;
+# one proxy reload switches all traffic, and another switches it back.
+# shellcheck source=deploy.sh
+. ~/s31/deploy.sh
+cleanup
+for port in 9001 9002 9003; do start v1 $port; done
+for port in 9001 9002 9003; do healthy $port; done
+proxy 9001 9002 9003
+t0=$(date +%s%N)
+(
+  sleep 1
+  at "start green: v2 on 9011-9013"
+  for port in 9011 9012 9013; do start v2 $port -startup 3s; done
+  for port in 9011 9012 9013; do healthy $port; done
+  at "green healthy; switch"
+  proxy 9011 9012 9013
+  at "switched"
+  sleep 4
+  at "roll back"
+  proxy 9001 9002 9003
+  at "rolled back"
+) &
+deploy=$!
+~/s31/loadgen/loadgen -d 12s
+wait "$deploy"
+cleanup
+```
+
+```
+$ bash bluegreen.sh
+[deploy  1.0s] start green: v2 on 9011-9013
+[deploy  4.1s] green healthy; switch
+[deploy  4.1s] switched
+[deploy  8.1s] roll back
+[deploy  8.2s] rolled back
+  0s  ok  49 v1=49              failed   0 
+  1s  ok  50 v1=50              failed   0 
+  2s  ok  50 v1=50              failed   0 
+  3s  ok  50 v1=50              failed   0 
+  4s  ok  50 v1=9 v2=41         failed   0 
+  5s  ok  50 v2=50              failed   0 
+  6s  ok  50 v2=50              failed   0 
+  7s  ok  50 v2=50              failed   0 
+  8s  ok  50 v1=37 v2=13        failed   0 
+  9s  ok  50 v1=50              failed   0 
+ 10s  ok  50 v1=50              failed   0 
+ 11s  ok  50 v1=50              failed   0 
+total: 599 ok, 0 failed
+```
+
+No failures. Green took 3 s to start while blue served every request, so the slow start cost users nothing. The switch at 4.1 s and the rollback at 8.1 s each took a tenth of a second, and the requests in flight at each reload finished on the instances they'd started on. That rollback is the reason people pay for blue-green: "Blue-green deployment also gives you a rapid way to rollback: if anything goes wrong you switch the router back to your blue environment." Compare it with recreate, where rolling back means another deploy and another 3-second gap, or with a JVM, its whole startup time.
+
+The price is just as visible in the script: six instances where the service needs three. For one Dristi container, that's a second JVM's memory for the length of a deploy. For a fleet, it's twice the capacity. And the rollback only works while blue is still running, so the old environment has to be kept until you're confident in the new one. Fowler names the catch that's left: "Databases can often be a challenge with this technique, particularly when you need to change the schema to support a new version of the software." Both environments share one database, so the schema has to suit both versions at once. That's S32 again.
+
+<Think id="pf-s31-think-dristi" prompt="Dristi runs Caddy and one app container under Compose, with Caddy's reverse_proxy web:8080. Sketch blue-green for it on that one server: what services, what changes in the Caddyfile, and what command does the switch?" revealLabel="Check">
+Two app services, `web-blue` and `web-green`, from the same Compose file, each with its own image tag. Only one is in Caddy's config at a time: `reverse_proxy web-blue:8080`, with a `health_uri` the app serves (with Spring Boot Actuator, `/actuator/health`). A deploy: start the idle colour with the new image (`docker compose up -d web-green`), wait until its health check passes, rewrite the Caddyfile to name it, and run `caddy reload` inside the Caddy container (`docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile`). Keep the old colour running until you're sure, then stop it. The server needs memory for two JVMs during a deploy. S33 automates the health gate, and S34 builds it for real.
+</Think>
+
+## Brick 4 · Canary
+
+Blue-green moves everyone at once. Danilo Sato's definition of the gentler alternative: "Canary release is a technique to reduce the risk of introducing a new software version in production by slowly rolling out the change to a small subset of users before rolling it out to the entire infrastructure". The name comes from coal miners: "If toxic gases leaked into the mine, it would kill the canary before killing the miners."
+
+Caddy's `weighted_round_robin` "iterates each upstream in turn, respecting the weights provided". So `proxy 9001=3 9002=3 9003=3 9004=1` sends v2 on 9004 one request in ten:
+
+```
+{
+	admin localhost:2019
+	auto_https off
+}
+:8000 {
+	reverse_proxy 127.0.0.1:9001 127.0.0.1:9002 127.0.0.1:9003 127.0.0.1:9004 {
+		lb_policy weighted_round_robin 3 3 3 1
+		lb_try_duration 2s
+		health_uri /health
+		health_interval 1s
+		health_timeout 500ms
+	}
+}
+```
+
+This v2 has a bug that tests didn't catch: `-fail 0.2`, so one answer in five is a 500. The canary goes live at 2 s. At 10 s, having seen the failures, the operator aborts:
+
+```bash title="canary.sh"
+#!/bin/bash
+# canary.sh: one v2 instance gets a tenth of the traffic. This v2 has a bug:
+# a fifth of its answers are 500s. Compare its error rate with v1's, then abort.
+# shellcheck source=deploy.sh
+. ~/s31/deploy.sh
+cleanup
+for port in 9001 9002 9003; do start v1 $port; done
+start v2 9004 -fail 0.2
+for port in 9001 9002 9003 9004; do healthy $port; done
+proxy 9001 9002 9003
+t0=$(date +%s%N)
+(
+  sleep 2
+  at "canary: v2 gets weight 1 of 10"
+  proxy 9001=3 9002=3 9003=3 9004=1
+  sleep 8
+  at "abort: v2 back to no traffic"
+  proxy 9001 9002 9003
+) &
+deploy=$!
+~/s31/loadgen/loadgen -d 14s
+wait "$deploy"
+cleanup
+```
+
+```
+$ bash canary.sh
+[deploy  2.0s] canary: v2 gets weight 1 of 10
+[deploy 10.0s] abort: v2 back to no traffic
+  0s  ok  49 v1=49              failed   0 
+  1s  ok  50 v1=50              failed   0 
+  2s  ok  49 v1=46 v2=3         failed   1 v2:500=1
+  3s  ok  48 v1=45 v2=3         failed   2 v2:500=2
+  4s  ok  48 v1=45 v2=3         failed   2 v2:500=2
+  5s  ok  48 v1=45 v2=3         failed   2 v2:500=2
+  6s  ok  48 v1=45 v2=3         failed   2 v2:500=2
+  7s  ok  48 v1=45 v2=3         failed   2 v2:500=2
+  8s  ok  48 v1=45 v2=3         failed   2 v2:500=2
+  9s  ok  49 v1=45 v2=4         failed   1 v2:500=1
+ 10s  ok  50 v1=49 v2=1         failed   0 
+ 11s  ok  50 v1=50              failed   0 
+ 12s  ok  50 v1=50              failed   0 
+ 13s  ok  50 v1=50              failed   0 
+total: 685 ok, 14 failed
+```
+
+v2 got 5 requests a second, the tenth it was weighted for. From 2 s to 10 s, it answered 40 requests and 14 of them were 500s. Over the same seconds, v1 answered 410, with no failures. The difference is clear long before the numbers are precise: 14 in 40 is 35%, not the 20% the bug really causes, because 40 is a small sample. The decision doesn't need the exact rate. It needs "v2 is clearly worse than v1", compared over the same seconds and the same traffic.
+
+What the bug cost: **14 failed requests out of 699, 2%**. Had v2 gone out with blue-green, every user would have hit it, about 80 failures over the same 8 seconds, and with recreate, on top of the startup gap. A canary is how you find bugs that only production traffic triggers without showing them to everyone. Its costs are time (the canary has to run long enough to judge) and the need for numbers per version, which is why `loadgen` splits by `X-Version`. In production, those numbers come from metrics, in phase 9.
+
+Two things decide how good a canary is. First, **who** gets it: this one is a random 10% of requests, so one user can see v1 and v2 on consecutive clicks; a canary by user (S29's flag buckets did exactly that) keeps each user on one version. Second, **who decides**: here, a person watching a table. S33 hands that decision to the deploy itself.
+
+### The four, side by side
+
+| | Recreate | Rolling | Blue-green | Canary |
+|---|---|---|---|---|
+| Failed requests, measured | 102 of 599 | 32 without drain or retries, 0 with either | 0 | 14 of 699, all from the bad v2 |
+| Extra capacity | none | none (or one extra instance, to keep full capacity) | a full second copy | one instance |
+| Two versions serve at once | never | for the whole roll | for a moment, at the switch | yes, on purpose |
+| Rollback | another deploy, another gap | another roll | one reload (0.1 s here) | one reload; only the canary's share was hit |
+
+## 📖 Primary source
+
+Martin Fowler, [*BlueGreenDeployment*](https://martinfowler.com/bliki/BlueGreenDeployment.html) (2010): a single page, about 5 minutes, including the note on databases. Then Danilo Sato, [*CanaryRelease*](https://martinfowler.com/bliki/CanaryRelease.html) (2014), about 10 minutes, for routing strategies and what a canary is good for. For the settings used today, Caddy's [*reverse_proxy*](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy) reference: *Load balancing*, *Active health checks* and *Passive health checks*.
+
+## Hands-on
+
+<Steps>
+
+1. In `~/s31`, write `app/` and `loadgen/` (each with `go mod init`), build both, write `deploy.sh` and `recreate.sh`, `shellcheck -x` them, and run `bash recreate.sh`. Then change v2's `-startup` to `10s`. How many requests fail now, and over which seconds?
+
+2. Run `rolling.sh` three ways: `TRY=0s`, the default, and `DRAIN=2s TRY=0s D=22s`. Then the Think box's `DRAIN=0.5s TRY=0s`, three times. Was your prediction right?
+
+3. In `rolling.sh`, replace `stop $port` with `kill -9 "$(cat ~/s31/run/$port.pid)"`, a crash instead of a stop, and run with `DRAIN=2s TRY=0s`. Does the drain help? Then with the default `TRY`. Which safety net covers crashes?
+
+4. Run `bluegreen.sh`. Then add `for port in 9001 9002 9003; do stop $port; done` right after `at "switched"` (blue removed as soon as green is live) and run again. What happens at the "roll back", and what does that tell you about when to stop blue?
+
+5. Run `canary.sh`. Then make it gentler: weights `9 9 9 1`. What share of requests goes to v2, and how many seconds until you'd expect the first 500? Run it and check.
+
+6. Write a `canary.sh` variant that decides by itself: after 8 s, read `loadgen`'s output so far (hint: run `loadgen` with output to a file and `-d 8s` first), and abort if v2's failure rate is more than twice v1's plus 1%. What threshold would you use if v1 also failed now and then?
+
+7. In the Dristi repo, find how a new version reaches the server (the workflow, a script, or a command in the lessons), and how long Spring Boot takes to start there (its `Started … in N seconds` log line). Write down which strategy it is today, how many seconds of errors each deploy costs, and your plan from the Think box above. S34 builds it.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A rolling deploy with no drain and no proxy retries gave a burst of 502s at each stop, each under a second long. What caused them?"
+  options={[
+    'v2 was not ready yet and answered with errors',
+    'The proxy sent to a stopped instance until its next check',
+    'Caddy reloaded its config and dropped connections',
+  ]}
+  answer={1}
+>
+The proxy only learns an instance is gone at the next health check. Until then it keeps choosing it, and every request sent there meets a closed port. Retries hide this by trying another instance; a drain avoids it, because the instance fails its health check before it stops listening.
+</Quiz>
+
+<Quiz
+  question="What does blue-green give you that a rolling deploy doesn't?"
+  options={[
+    'It needs no extra servers or memory during the deploy',
+    'Both versions can serve at the same time without risk',
+    'Rollback is one switch back to an environment still running',
+  ]}
+  answer={2}
+>
+The old version is still running, untouched, so rolling back is one config reload: 0.1 s in the lab. The price is running two full copies during the deploy, and the shared database still has to work with both versions.
+</Quiz>
+
+<Quiz
+  question="A canary with a 20% bug got 40 requests, and 14 failed (35%). What should you conclude?"
+  options={[
+    'v2 is clearly worse than v1, so abort; the exact rate can wait',
+    'The canary sample is wrong, because the bug rate is 20%',
+    'Wait until v2 has had 1,000 requests before deciding',
+  ]}
+  answer={0}
+>
+With 40 requests the measured rate is rough, but v1 had 0 failures in 410 over the same seconds, so the comparison is clear. A canary decides "worse than the current version, or not". Waiting for a precise number only means more users hit the bug.
+</Quiz>
+
+<Quiz
+  question="During a rolling deploy, v1 and v2 answered requests interleaved for five seconds. What must be true for that to be safe?"
+  options={[
+    'Each user must be pinned to one instance for the roll',
+    'v1 and v2 must both work with the same data and clients',
+    'The roll must finish in less than one health interval',
+  ]}
+  answer={1}
+>
+For the length of the roll, both versions read and write the same database and answer the same clients, so v1 must cope with anything v2 writes, and the other way round for a rollback. Pinning users only hides it from one user; the data is still shared. S32 is about making schema changes that keep this true.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s31-teachback" prompt="Explain to a teammate, in 5–6 sentences, how you'd choose a deploy strategy for a service, using: recreate, rolling, drain, health check, retries, blue-green, rollback, canary, two versions at once." revealLabel="Compare with a model answer">
+*Model answer:* Recreate stops the old version and starts the new one: simple and never two versions at once, but users get errors for the whole startup time, so I'd use it only when the versions can't coexist. A rolling deploy replaces instances one at a time, and is lossless only with two safety nets: the instance drains (fails its health check, waits longer than the check interval, then shuts down) and the proxy retries refused connections, which also covers crashes. Blue-green runs the new version beside the old one and switches the proxy in one step, so rollback is one switch back, at the cost of double capacity and keeping the old environment until we're sure. A canary sends a small share of traffic to the new version and compares its errors with the old one's, so a bug reaches a few percent of requests instead of all of them. Every strategy except recreate has two versions serving at once, so changes to data and APIs have to work with both.
+</Think>
+
+**Next:** S32, database changes safely: expand/contract migrations, so v1 and v2 can share a database during a roll, and a rollback doesn't need a restore.
