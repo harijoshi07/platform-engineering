@@ -1,0 +1,456 @@
+---
+title: 'S38 · Importing what exists'
+description: "Bringing clicked infrastructure under OpenTofu without recreating it: an inventory by AWS CLI, import blocks, the import plan that would have destroyed the real security group, generated configuration and how to clean it up, and removed blocks to let go of a resource without deleting it."
+sidebar:
+  label: 'S38 · Importing'
+  order: 38
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2.5 h">
+**inventory** → **import blocks, and the plan that destroys** → **generated configuration** → **retire the imports, and the way out**. Win: a Dristi account that was clicked into existence, under OpenTofu's management with 11 resources imported, 0 created, 0 destroyed, and a plan that says "No changes". Along the way, an import plan that would have deleted the real security group, caught before apply.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s38-recall-lost" prompt="S37: the state file was lost and you ran tofu plan on the same code against the same AWS. What did it plan, and why?" revealLabel="Check">
+`Plan: 9 to add`. With no state, every resource in the configuration counts as new, since state is the only way OpenTofu knows which real objects are its own. The apply then made a second Elastic IP and a new password before AWS refused a second security group with the same name. ([S37](../s37-state/))
+</Think>
+
+<Think id="pf-s38-recall-replace" prompt="S36: which change to the security group forced a replacement, and what else did the plan replace or change because of it?" revealLabel="Check">
+Changing its `description` (AWS can't edit it). The new group gets a new ID, so the four rule resources that reference that ID were replaced too, and the instance was updated in place to move onto the new group: 5 to add, 1 to change, 5 to destroy. ([S36](../s36-opentofu-basics/))
+</Think>
+
+## The problem
+
+Dristi's real AWS account was built by clicking, in Dristi lessons 4 to 12. S36 wrote the same server as code, but that code has never touched the real account: its state is empty. Applying it would do what S37's lost state did, and try to create everything a second time.
+
+What's needed is the opposite of create: tell OpenTofu "this object, which already exists, is the one at this address". The OpenTofu docs: "Use the `import` block to import existing infrastructure objects into OpenTofu, bringing them under OpenTofu's management." Done right, nothing in AWS changes at all. Only the state does.
+
+**The lab.** A fresh Moto, made to look like a clicked account, not like S35's tidy script. The console's launch wizard names a new security group itself, and an Elastic IP gets no tags unless you add one:
+
+```bash title="clicks.sh"
+#!/bin/bash
+# clicks.sh: Dristi's AWS as the console made it, in Moto, with no record kept.
+# The launch wizard names the group itself, and Elastic IPs get no tags unless
+# you add one. Run once, on a fresh Moto.
+set -euo pipefail
+# shellcheck source=/dev/null
+. ~/s35/aws.env
+ami=$(aws ec2 describe-images --owners amazon \
+  --filters 'Name=name,Values=al2023-ami-2023.*-kernel-6.1-arm64' \
+  --query 'sort_by(Images, &CreationDate)[-1].ImageId' --output text)
+sg=$(aws ec2 create-security-group --group-name launch-wizard-1 \
+  --description 'launch-wizard-1 created 2025-06-14T10:12:31.000Z' --query GroupId --output text)
+for port in 80 443; do
+  aws ec2 authorize-security-group-ingress --group-id "$sg" --protocol tcp --port $port --cidr 0.0.0.0/0 >/dev/null
+done
+aws ec2 authorize-security-group-ingress --group-id "$sg" --protocol tcp --port 22 --cidr 203.0.113.10/32 >/dev/null
+instance=$(aws ec2 run-instances --image-id "$ami" --instance-type t4g.small \
+  --security-group-ids "$sg" --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=dristi}]' \
+  --query 'Instances[0].InstanceId' --output text)
+eip=$(aws ec2 allocate-address --query AllocationId --output text)
+aws ec2 associate-address --allocation-id "$eip" --instance-id "$instance" >/dev/null
+aws s3api create-bucket --bucket dristi-backups-lab \
+  --create-bucket-configuration LocationConstraint=ap-south-1 >/dev/null
+aws s3api put-bucket-versioning --bucket dristi-backups-lab \
+  --versioning-configuration Status=Enabled
+aws s3api put-public-access-block --bucket dristi-backups-lab \
+  --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+```
+
+The configuration is S36's `main.tf` and `versions.tf` in `~/s38/dristi`, with `s3` added to the provider's endpoints (and `s3_use_path_style = true`), and a fresh, empty state.
+
+## Brick 1 · Inventory
+
+Before any import, find everything and its ID. The console shows it, but the CLI gives you text you can check and reuse. Start from what you know (the server is tagged `dristi`) and follow the links from it:
+
+```
+$ bash moto.sh; bash clicks.sh
+$ aws ec2 describe-instances --filters Name=tag:Name,Values=dristi Name=instance-state-name,Values=running --query 'Reservations[].Instances[].[InstanceId,InstanceType,SecurityGroups[0].GroupId,SecurityGroups[0].GroupName]' --output text
+i-90a538efa1c0f977e	t4g.small	sg-84eb8fba10734af27	launch-wizard-1
+$ inst=$(aws ec2 describe-instances --filters Name=tag:Name,Values=dristi Name=instance-state-name,Values=running --query 'Reservations[0].Instances[0].InstanceId' --output text)
+$ sg=$(aws ec2 describe-instances --instance-ids $inst --query 'Reservations[0].Instances[0].SecurityGroups[0].GroupId' --output text)
+$ aws ec2 describe-security-group-rules --filters Name=group-id,Values=$sg --query 'SecurityGroupRules[].[SecurityGroupRuleId,IsEgress,IpProtocol,FromPort,CidrIpv4]' --output text
+sgr-2afad6ea852c944cc	True	-1	-1	0.0.0.0/0
+sgr-f3d9927b36ecadcec	False	tcp	80	0.0.0.0/0
+sgr-0963dfee209204e1e	False	tcp	443	0.0.0.0/0
+sgr-0335d592e5f5030a0	False	tcp	22	203.0.113.10/32
+$ aws ec2 describe-addresses --filters Name=instance-id,Values=$inst --query 'Addresses[].[AllocationId,AssociationId,Tags]' --output text
+eipalloc-87c041ba4e4ca58f0	eipassoc-cdbbdae87878bd892
+$ aws s3api list-buckets --query 'Buckets[].Name' --output text
+dristi-backups-lab
+```
+
+Every ID is there: the instance, the group it uses (named `launch-wizard-1`, not `dristi-web` as in the code), four rules including the default outbound rule AWS adds to every new group, the Elastic IP and its association (no tags), and the bucket.
+
+That last column matters. The IP has no tags, so a search by tag would have missed it. Searching by **relationship** (the IP attached to this instance, the group this instance uses) finds things that nobody named. On a real account, also list each resource type with no filter at all, and account for every row: there's usually something nobody remembers.
+
+And here's why the inventory comes first:
+
+```
+$ tofu plan -no-color | grep -E '^Plan:'
+Plan: 8 to add, 0 to change, 0 to destroy.
+```
+
+## Brick 2 · Import blocks, and the plan that destroys
+
+An `import` block says: the real object with this `id` belongs at this address (`to`). The ID format depends on the resource type (the provider docs list it, at the bottom of each resource's page). Instances, groups, rules and IPs use their AWS IDs:
+
+```hcl title="imports.tf"
+# Each block: the existing object with this id belongs at this address.
+import {
+  to = aws_instance.dristi
+  id = "i-90a538efa1c0f977e"
+}
+import {
+  to = aws_security_group.web
+  id = "sg-84eb8fba10734af27"
+}
+import {
+  to = aws_vpc_security_group_ingress_rule.http
+  id = "sgr-f3d9927b36ecadcec"
+}
+import {
+  to = aws_vpc_security_group_ingress_rule.https
+  id = "sgr-0963dfee209204e1e"
+}
+import {
+  to = aws_vpc_security_group_ingress_rule.ssh
+  id = "sgr-0335d592e5f5030a0"
+}
+import {
+  to = aws_vpc_security_group_egress_rule.all
+  id = "sgr-2afad6ea852c944cc"
+}
+import {
+  to = aws_eip.dristi
+  id = "eipalloc-87c041ba4e4ca58f0"
+}
+import {
+  to = aws_eip_association.dristi
+  id = "eipassoc-cdbbdae87878bd892"
+}
+```
+
+An import block only acts in a plan and apply, like everything else, so you get to read what will happen first:
+
+```
+$ tofu plan -no-color > plan1.txt; grep -E '^Plan:' plan1.txt
+Plan: 8 to import, 5 to add, 2 to change, 5 to destroy.
+$ grep -E '^  # .*(must be replaced|will be)' plan1.txt
+  # aws_eip.dristi will be updated in-place
+  # aws_eip_association.dristi will be imported
+  # aws_instance.dristi will be updated in-place
+  # aws_security_group.web must be replaced
+  # aws_vpc_security_group_egress_rule.all must be replaced
+  # aws_vpc_security_group_ingress_rule.http must be replaced
+  # aws_vpc_security_group_ingress_rule.https must be replaced
+  # aws_vpc_security_group_ingress_rule.ssh must be replaced
+$ sed -n '/# aws_security_group.web must/,/^    }/p' plan1.txt | grep -E '^  #|forces replacement'
+  # aws_security_group.web must be replaced
+  # (imported from "sg-84eb8fba10734af27")
+  # Warning: this will destroy the imported resource
+      ~ description            = "launch-wizard-1 created 2025-06-14T10:12:31.000Z" -> "Dristi web server" # forces replacement
+      ~ name                   = "launch-wizard-1" -> "dristi-web" # forces replacement
+```
+
+Read the summary before anything else: **8 to import, 5 to add, 2 to change, 5 to destroy.** OpenTofu would import the real group, then find that its name and description differ from the code, and neither can be changed in place. So it would destroy the real group and its rules, and make new ones. OpenTofu even says so: "Warning: this will destroy the imported resource". On the real Dristi, that's a server whose firewall is torn down and rebuilt during the apply, for no reason except that the code was written from memory.
+
+**An import is done when the plan says 0 to add and 0 to destroy.** Until then, change the code to match reality, not the other way round. Make the real thing match the code later, as an ordinary reviewed change, once it's managed.
+
+So the code takes the clicked name and description. They're ugly, but renaming a security group means replacing it, and that isn't worth an outage:
+
+```
+$ diff main.tf.orig main.tf
+13,14c13,14
+<   name        = "dristi-web"
+<   description = "Dristi web server"
+---
+>   name        = "launch-wizard-1" # as clicked: renaming a group replaces it
+>   description = "launch-wizard-1 created 2025-06-14T10:12:31.000Z"
+$ tofu plan -no-color > plan2.txt; grep -E '^Plan:' plan2.txt
+Plan: 8 to import, 0 to add, 1 to change, 0 to destroy.
+$ sed -n '/# aws_eip.dristi will be/,/^    }/p' plan2.txt | grep -E '^  #|[~+] '
+  # aws_eip.dristi will be updated in-place
+  # (imported from "eipalloc-87c041ba4e4ca58f0")
+  ~ resource "aws_eip" "dristi" {
+      ~ tags              = {
+          + "Name" = "dristi-ip"
+      ~ tags_all          = {
+          + "Name" = "dristi-ip"
+```
+
+Now it's 8 to import and 1 to change: the Elastic IP gets the `Name` tag the code asks for. Adding a tag changes nothing that matters, so that difference can stay. Every difference in an import plan is a decision: take reality into the code, or accept the change, and only when the change is harmless.
+
+<Think id="pf-s38-think-instance" prompt="In the first import plan, the instance was going to be updated in place, though nothing about the instance itself differed from the code. Why?" revealLabel="Check">
+Because the group was going to be replaced. The new group gets a new ID, and the instance's `vpc_security_group_ids` refers to it, so the instance had to be moved onto the new group. One wrong attribute in one resource spread to six resources through references. That's why you read the whole plan, not only the resource you were thinking about.
+</Think>
+
+## Brick 3 · Generated configuration
+
+Writing the code by hand is fine for things you already know the shape of. For the rest, OpenTofu can write a first draft: "OpenTofu can generate code for the resources you define in `import` blocks that do not already exist in your configuration." Import blocks only, no resource blocks:
+
+```hcl title="imports-s3.tf"
+# Only the import blocks: no resource blocks yet. -generate-config-out writes them.
+import {
+  to = aws_s3_bucket.backups
+  id = "dristi-backups-lab"
+}
+import {
+  to = aws_s3_bucket_versioning.backups
+  id = "dristi-backups-lab"
+}
+import {
+  to = aws_s3_bucket_public_access_block.backups
+  id = "dristi-backups-lab"
+}
+```
+
+```
+$ tofu plan -no-color -generate-config-out=generated.tf 2>&1 | grep -E '^(Plan|Warning|Error):|conflicts'
+Plan: 10 to import, 0 to add, 1 to change, 0 to destroy.
+Warning: Config generation is experimental
+Warning: Argument is computed
+Error: Conflicting configuration arguments
+"bucket": conflicts with bucket_prefix
+Error: Conflicting configuration arguments
+"bucket_prefix": conflicts with bucket
+$ cat generated.tf
+# __generated__ by OpenTofu
+# Please review these resources and move them into your main configuration files.
+
+# __generated__ by OpenTofu from "dristi-backups-lab"
+resource "aws_s3_bucket_public_access_block" "backups" {
+  block_public_acls       = true
+  block_public_policy     = true
+  bucket                  = "dristi-backups-lab"
+  ignore_public_acls      = true
+  region                  = "ap-south-1"
+  restrict_public_buckets = true
+  skip_destroy            = null
+}
+
+# __generated__ by OpenTofu
+resource "aws_s3_bucket" "backups" {
+  bucket              = "dristi-backups-lab"
+  bucket_namespace    = "global"
+  bucket_prefix       = ""
+  force_destroy       = false
+  object_lock_enabled = false
+  region              = "ap-south-1"
+  tags                = {}
+  tags_all            = {}
+}
+
+# __generated__ by OpenTofu from "dristi-backups-lab"
+resource "aws_s3_bucket_versioning" "backups" {
+  bucket = "dristi-backups-lab"
+  mfa    = null
+  region = "ap-south-1"
+  versioning_configuration {
+    mfa_delete = "Disabled"
+    status     = "Enabled"
+  }
+}
+```
+
+It wrote a file, and that file doesn't work. It's a dump of every attribute the provider read: defaults (`force_destroy = false`), computed values you can't set (`tags_all`, which the warning is about), nulls, and two arguments that can't be used together (`bucket` and `bucket_prefix = ""`), which is the error. The docs mark the feature experimental, and suggest the same approach as here: "Starting with OpenTofu's generated HCL, we recommend iterating to find your ideal configuration".
+
+Clean it up: keep what you'd have written yourself, delete the rest, and replace the repeated bucket name with a reference, so the three resources are linked in the graph:
+
+```hcl title="storage.tf"
+# The backups bucket (Dristi lesson 12), from generated.tf, cleaned up:
+# defaults, computed values and nulls removed, the bucket name written once.
+resource "aws_s3_bucket" "backups" {
+  bucket = "dristi-backups-lab"
+}
+
+resource "aws_s3_bucket_versioning" "backups" {
+  bucket = aws_s3_bucket.backups.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "backups" {
+  bucket                  = aws_s3_bucket.backups.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+```
+
+If you deleted something that wasn't a default, the next plan shows it as a change. That makes the plan the check on your cleanup.
+
+## Brick 4 · Retire the imports, and the way out
+
+```
+$ rm generated.tf; cp ~/s38/storage.tf storage.tf
+$ tofu plan -no-color -out=tfplan | grep -E '^Plan:'
+Plan: 11 to import, 0 to add, 1 to change, 0 to destroy.
+$ tofu apply -no-color tfplan | grep -E 'Import complete|Modifications complete|^Apply'
+aws_security_group.web: Import complete [id=sg-84eb8fba10734af27]
+aws_eip.dristi: Import complete [id=eipalloc-87c041ba4e4ca58f0]
+aws_vpc_security_group_ingress_rule.http: Import complete [id=sgr-f3d9927b36ecadcec]
+aws_vpc_security_group_egress_rule.all: Import complete [id=sgr-2afad6ea852c944cc]
+aws_vpc_security_group_ingress_rule.https: Import complete [id=sgr-0963dfee209204e1e]
+aws_vpc_security_group_ingress_rule.ssh: Import complete [id=sgr-0335d592e5f5030a0]
+aws_instance.dristi: Import complete [id=i-90a538efa1c0f977e]
+aws_s3_bucket.backups: Import complete [id=dristi-backups-lab]
+aws_s3_bucket_public_access_block.backups: Import complete [id=dristi-backups-lab]
+aws_eip_association.dristi: Import complete [id=eipassoc-cdbbdae87878bd892]
+aws_s3_bucket_versioning.backups: Import complete [id=dristi-backups-lab]
+aws_eip.dristi: Modifications complete after 0s [id=eipalloc-87c041ba4e4ca58f0]
+Apply complete! Resources: 11 imported, 0 added, 1 changed, 0 destroyed.
+$ rm imports.tf imports-s3.tf; tofu plan -no-color | tail -1
+No changes. Your infrastructure matches the configuration.
+```
+
+**11 imported, 0 added, 1 changed, 0 destroyed**: the only change in AWS was a tag. Then the import blocks were deleted, and the plan is clean. The docs allow either: "After importing, you can optionally remove import blocks from your configuration or leave them as a record of the object's origin." A finished import block does nothing, but its IDs are noise in the code, and git keeps the record anyway.
+
+Sometimes you need the opposite: stop managing something, without deleting it. Say the backups bucket is moving to a configuration of its own (S39 splits configurations up). Deleting its code is the wrong way:
+
+```
+$ mv storage.tf ~/s38/storage.tf.out; tofu plan -no-color | grep -E '^  #|^Plan:'
+  # aws_s3_bucket.backups will be destroyed
+  # (because aws_s3_bucket.backups is not in configuration)
+  # aws_s3_bucket_public_access_block.backups will be destroyed
+  # (because aws_s3_bucket_public_access_block.backups is not in configuration)
+  # aws_s3_bucket_versioning.backups will be destroyed
+  # (because aws_s3_bucket_versioning.backups is not in configuration)
+Plan: 0 to add, 0 to change, 3 to destroy.
+```
+
+A resource in the state but not in the code is a resource to destroy, as in S36. The right way is a `removed` block, which tells OpenTofu to forget the object and leave it alone:
+
+```hcl title="removed.tf"
+# The bucket now belongs to another configuration: forget it here, delete nothing.
+removed {
+  from = aws_s3_bucket.backups
+  lifecycle {
+    destroy = false
+  }
+}
+removed {
+  from = aws_s3_bucket_versioning.backups
+  lifecycle {
+    destroy = false
+  }
+}
+removed {
+  from = aws_s3_bucket_public_access_block.backups
+  lifecycle {
+    destroy = false
+  }
+}
+```
+
+```
+$ tofu plan -no-color | grep -E '^  #|^Plan:'
+  # aws_s3_bucket.backups will be removed from the OpenTofu state but will not be destroyed
+  # aws_s3_bucket_public_access_block.backups will be removed from the OpenTofu state but will not be destroyed
+  # aws_s3_bucket_versioning.backups will be removed from the OpenTofu state but will not be destroyed
+Plan: 0 to add, 0 to change, 0 to destroy, 3 to forget.
+$ tofu apply -auto-approve -no-color | grep -E '^Apply'
+Apply complete! Resources: 0 added, 0 changed, 0 destroyed, 3 forgotten.
+$ aws s3api get-bucket-versioning --bucket dristi-backups-lab --query Status --output text
+Enabled
+$ rm removed.tf; tofu plan -no-color | tail -1
+No changes. Your infrastructure matches the configuration.
+```
+
+"3 to forget", then "3 forgotten", and the bucket is still there with versioning on. Once applied, `removed.tf` has done its job and can go. The other configuration can now import the bucket, with the same steps as today.
+
+<Aside type="caution" title="Against the real account">
+Do it in small batches, one resource type at a time, with a plan reviewed for each. Never apply an import plan that has anything under "to destroy". And keep the inventory from brick 1: anything on it that isn't imported is either something to import, or something to explain and delete.
+</Aside>
+
+## 📖 Primary source
+
+The OpenTofu docs: [*Import*](https://opentofu.org/docs/language/import/) (10 minutes), then [*Generating configuration*](https://opentofu.org/docs/language/import/generating-configuration/) (10 minutes, including the section on conflicting arguments), then the "Removing Resources" section of [*Resource Blocks*](https://opentofu.org/docs/language/resources/syntax/#removing-resources) (5 minutes).
+
+## Hands-on
+
+<Steps>
+
+1. Run `clicks.sh` on a fresh Moto. Then write the inventory yourself, starting from the instance's tag and following its links. Check it against an unfiltered `describe-addresses` and `describe-security-groups`. What's in the account that clicks.sh didn't make, and why?
+
+2. Write `imports.tf` by hand with the IDs you found, and plan against S36's unchanged `main.tf`. Find the "Warning: this will destroy the imported resource" lines, and trace every replaced resource back to its cause.
+
+3. Fix the code until the plan is 0 to add and 0 to destroy. For each remaining change, write one line on whether you'd accept it or take reality into the code.
+
+4. Generate the bucket's configuration, read the errors, and clean it up. Then delete one line too many (try `status = "Enabled"`) and see what the plan says.
+
+5. Apply, delete the import blocks, and check for "No changes". Then change the security group's name in the code back to `dristi-web` and read the plan. Would you ever apply it? How would you do it without an outage? (Hint: a second group, attached first.)
+
+6. Use `removed` to forget the Elastic IP association, apply, and check in AWS that the IP is still attached. Then import it again.
+
+7. Write the import plan for the real Dristi account, as a list: each resource from S35's hands-on inventory, its address in code, its import ID format, and the order you'd do them in. Don't run it against the real account yet, and keep account IDs out of the chat.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="An import plan reads: 8 to import, 5 to add, 2 to change, 5 to destroy. What should you do?"
+  options={[
+    'Apply it: imports never change real infrastructure at all',
+    'Fix the code until nothing is added or destroyed, then apply',
+    'Apply it once, then fix the code so later plans are clean',
+  ]}
+  answer={1}
+>
+Destroys in an import plan mean the code differs from reality in something that can't change in place, so OpenTofu would replace the real objects. Change the code to match what exists until the plan shows 0 to add and 0 to destroy; any change to reality comes later, as its own reviewed change.
+</Quiz>
+
+<Quiz
+  question="Why did the first import plan update the instance, though its own attributes matched the code?"
+  options={[
+    'Imports always update every instance to refresh its tags',
+    'Moto reports instances slightly differently from AWS',
+    'The group it uses was being replaced, giving it a new ID',
+  ]}
+  answer={2}
+>
+The instance's `vpc_security_group_ids` refers to the group's ID. Replacing the group makes a new ID, so the instance has to be moved onto it. Changes travel along references, which is why one wrong name touched six resources.
+</Quiz>
+
+<Quiz
+  question="What is generated.tf from -generate-config-out best treated as?"
+  options={[
+    'A first draft to clean up until the plan shows no changes',
+    'The finished configuration, to commit exactly as written',
+    'A temporary file that OpenTofu deletes after the next apply',
+  ]}
+  answer={0}
+>
+It contains every attribute the provider read, including defaults, computed values and conflicting arguments, and here it didn't even validate. Keep what you'd write yourself, replace repeated values with references, and use the plan to check the cleanup.
+</Quiz>
+
+<Quiz
+  question="You want OpenTofu to stop managing a bucket without deleting it. What do you do?"
+  options={[
+    'Delete its resource block from the code and then apply',
+    'Replace its resource block with a removed block, destroy = false',
+    'Run tofu destroy with -target pointing at that bucket only',
+  ]}
+  answer={1}
+>
+Deleting the code makes the bucket "in state, not in configuration", which plans a destroy. A `removed` block with `lifecycle { destroy = false }` takes it out of the state and leaves the bucket alone: "3 to forget".
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s38-teachback" prompt="Explain to a teammate, in 5–6 sentences, how to bring a clicked AWS account under OpenTofu safely, using: inventory, import block, ID, plan, destroy, generated configuration, removed." revealLabel="Compare with a model answer">
+*Model answer:* First make an inventory with the AWS CLI, starting from resources you know and following their links, so untagged things aren't missed, and note every ID. For each resource, write the code for its address and an import block pairing that address with the real object's ID; for unfamiliar types, let `-generate-config-out` write a draft and clean it up. Then plan: the import is right only when it shows nothing to add and nothing to destroy, because a destroy means the code differs from reality in a way that would replace the real object. So we change the code to match what exists, even ugly names, and accept only harmless changes like tags. After the apply the import blocks can be deleted, and the plan should say "No changes". If something later needs to leave OpenTofu without being deleted, a `removed` block with `destroy = false` forgets it.
+</Think>
+
+**Next:** S39, modules and environments: one module for Dristi's server, used twice, for a staging copy and production, each with its own state.
