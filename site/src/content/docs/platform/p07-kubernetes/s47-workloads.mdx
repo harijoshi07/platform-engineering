@@ -1,0 +1,680 @@
+---
+title: 'S47 · Workloads'
+description: "On the cluster from S45–S46: readiness and liveness probes taking a pod out of a Service and restarting it, why a busybox PID 1 took 33 seconds to die, startup probes, a rolling update and a stuck one, then requests (what the scheduler counts), limits (what cgroups enforce: an OOM kill, CPU throttled to 20%), and the three QoS classes as oom_score_adj."
+sidebar:
+  label: 'S47 · Workloads'
+  order: 47
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈3 h">
+**ready, and alive** → **rolling out** → **requests and limits** → **who dies first**. Win: you can write a Deployment whose pods get traffic only when ready and restart in seconds when stuck, and that rolls out without dropping a request. You can also say, for any pod, where it will fit, what the kernel will do when it overreaches, and who goes first when a node runs out of memory.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s47-recall-pid1" prompt="S23: what does PID 1 of a container do with a SIGTERM it has no handler for, and what did podman do about it?" revealLabel="Check">
+Nothing: the kernel doesn't apply the default "terminate" action to PID 1 of a namespace, so an unhandled SIGTERM is ignored. podman waited its 10 seconds and sent SIGKILL. `--init` fixed it by putting a small init at PID 1 that forwards signals. S23 also said: "in Kubernetes, which has no such flag, the image or the app has to handle it. Phase 7." That's today. ([S23](../../p04-containers/s23-namespaces/))
+</Think>
+
+<Think id="pf-s47-recall-cgroups" prompt="S24: which cgroup v2 files limit a group's memory and CPU, and what happens when each limit is reached?" revealLabel="Check">
+`memory.max`: past it, the kernel reclaims what it can, then the OOM killer kills a process in the group. `cpu.max` (`quota period`, in microseconds): the group gets at most `quota` of CPU time per `period`, then waits; it's throttled, not killed. `cpu.stat` counts how often (`nr_throttled`). ([S24](../../p04-containers/s24-cgroups-v2/))
+</Think>
+
+## The problem
+
+S46 ended with pods that ran. Running isn't the same as working: a pod can be up but still loading, up but deadlocked, or up and eating the node's memory. Kubernetes can only act on what you tell it, so the spec has two more jobs: **probes** (how to tell if this pod is ready, and if it's alive) and **resources** (how much it needs, and how much it may take). S31 and S33 did rolling deploys and automatic rollback with your own scripts. Today the same ideas are fields in a Deployment.
+
+The lab is the cluster from S45 and S46. Clean up S46's test objects first:
+
+```
+$ kubectl delete deployment web; kubectl delete service web; kubectl delete pod who
+deployment.apps "web" deleted from default namespace
+service "web" deleted from default namespace
+pod "who" deleted from default namespace
+```
+
+## Brick 1 · Ready, and alive
+
+`shop`: three busybox web servers behind a Service, and a `client` pod to call it from. Each server answers `/` with its own name. Two files stand in for the app's health: `/ready` and `/healthz`. The docs define the two probes that read them:
+
+> "Readiness probes determine when a container is ready to accept traffic."
+>
+> "Liveness probes determine when to restart a container."
+
+```yaml
+# shop: three small web servers. Each answers / with its own name, and has two files
+# the probes look at: /ready (may I get traffic?) and /healthz (am I alive?).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: shop}
+  template:
+    metadata:
+      labels: {app: shop}
+    spec:
+      containers:
+        - name: web
+          image: docker.io/library/busybox:1.37
+          command: ["sh", "-c"]
+          args:
+            - |
+              mkdir -p /www && cd /www
+              echo "hello from $(hostname)" > index.html
+              echo ok > healthz
+              sleep 3; echo ok > ready      # pretend start-up takes 3 seconds
+              exec httpd -f -p 8080 -h /www
+          ports:
+            - containerPort: 8080
+          readinessProbe:               # fails → taken out of the Service, left running
+            httpGet: {path: /ready, port: 8080}
+            periodSeconds: 2
+            failureThreshold: 1
+          livenessProbe:                # fails → container killed and restarted
+            httpGet: {path: /healthz, port: 8080}
+            periodSeconds: 3
+            failureThreshold: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop
+spec:
+  selector: {app: shop}
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: client
+spec:
+  containers:
+    - name: c
+      image: docker.io/library/busybox:1.37
+      command: ["sleep", "infinity"]
+```
+
+```
+$ kubectl apply -f m/shop.yaml
+deployment.apps/shop created
+service/shop created
+pod/client created
+$ sleep 1; kubectl get pods -l app=shop
+NAME                    READY   STATUS    RESTARTS   AGE
+shop-845f8bf9fc-cwr95   0/1     Running   0          2s
+shop-845f8bf9fc-hzv7q   0/1     Running   0          2s
+shop-845f8bf9fc-mjj2g   0/1     Running   0          2s
+$ kubectl get pods -o wide | cut -c1-90
+NAME                    READY   STATUS    RESTARTS   AGE   IP            NODE        NOMIN
+client                  1/1     Running   0          6s    10.200.0.13   lima-k-w1   <none
+shop-845f8bf9fc-cwr95   1/1     Running   0          6s    10.200.0.12   lima-k-w1   <none
+shop-845f8bf9fc-hzv7q   1/1     Running   0          6s    10.200.1.11   lima-k-w2   <none
+shop-845f8bf9fc-mjj2g   1/1     Running   0          6s    10.200.1.10   lima-k-w2   <none
+$ kubectl get endpointslices -l kubernetes.io/service-name=shop
+NAME         ADDRESSTYPE   PORTS   ENDPOINTS                             AGE
+shop-b5tg9   IPv4          8080    10.200.1.11,10.200.1.10,10.200.0.12   6s
+```
+
+`0/1 Running` for the first seconds: the process is up, the readiness probe hasn't passed yet. Then all three ready, and all three in the Service's EndpointSlice. There's no cluster DNS yet (S48), so `http://shop` doesn't resolve. But every pod gets environment variables for each Service that existed when it started, `SHOP_SERVICE_HOST` among them. (The `shop` Service was created before `client`, in the same file.) Now take one pod's `/ready` away:
+
+```
+$ kubectl exec client -- env | grep ^SHOP_SERVICE
+SHOP_SERVICE_HOST=10.32.0.43
+SHOP_SERVICE_PORT=80
+$ kubectl exec client -- sh -c 'for i in $(seq 30); do wget -qO- http://$SHOP_SERVICE_HOST; done' | sort | uniq -c
+     30 hello from shop-845f8bf9fc-cwr95
+$ kubectl exec shop-845f8bf9fc-cwr95 -- rm /www/ready; sleep 4; kubectl get pods -l app=shop
+NAME                    READY   STATUS    RESTARTS   AGE
+shop-845f8bf9fc-cwr95   0/1     Running   0          10s
+shop-845f8bf9fc-hzv7q   1/1     Running   0          10s
+shop-845f8bf9fc-mjj2g   1/1     Running   0          10s
+$ kubectl get endpointslices -l kubernetes.io/service-name=shop -o jsonpath='{range .items[0].endpoints[*]}{.addresses[0]} ready={.conditions.ready}{"\n"}{end}'
+10.200.1.11 ready=true
+10.200.1.10 ready=true
+10.200.0.12 ready=false
+$ kubectl exec client -- sh -c 'for i in $(seq 30); do wget -qO- http://$SHOP_SERVICE_HOST; done' | sort | uniq -c
+     13 hello from shop-845f8bf9fc-hzv7q
+     17 hello from shop-845f8bf9fc-mjj2g
+$ kubectl exec shop-845f8bf9fc-cwr95 -- sh -c 'echo ok > /www/ready'; sleep 4; kubectl get pods -l app=shop
+NAME                    READY   STATUS    RESTARTS   AGE
+shop-845f8bf9fc-cwr95   1/1     Running   0          14s
+shop-845f8bf9fc-hzv7q   1/1     Running   0          14s
+shop-845f8bf9fc-mjj2g   1/1     Running   0          14s
+```
+
+The first 30 requests, seconds after the pods got ready, all went to one pod. I didn't pin down why (a guess: kube-proxy hadn't yet synced the other two); every later run split them, like 12, 7 and 11 in brick 2. The rest is the point:
+
+- `rm /ready`: within one probe period the pod is `0/1`, its endpoint is `ready=false`, and the 30 requests split between the other two. The pod is still **running**: nothing was restarted, it just stopped getting traffic.
+- Put `/ready` back, and it's back in.
+
+That's what readiness is for: a pod that's busy (starting up, warming a cache, overloaded, waiting for its database) says "not now", without being killed. Now `/healthz`, the liveness check:
+
+```
+$ kubectl exec shop-845f8bf9fc-cwr95 -- rm /www/healthz; sleep 12; kubectl get pods -l app=shop
+NAME                    READY   STATUS    RESTARTS   AGE
+shop-845f8bf9fc-cwr95   1/1     Running   0          26s
+shop-845f8bf9fc-hzv7q   1/1     Running   0          26s
+shop-845f8bf9fc-mjj2g   1/1     Running   0          26s
+$ kubectl get events --field-selector involvedObject.name=shop-845f8bf9fc-cwr95 -o custom-columns=REASON:.reason,MESSAGE:.message | tail -6 | cut -c1-120
+Started     Container started
+Unhealthy   Readiness probe failed: Get "http://10.200.0.12:8080/ready": dial tcp 10.200.0.12:8080: connect: connection 
+Unhealthy   Liveness probe failed: Get "http://10.200.0.12:8080/healthz": dial tcp 10.200.0.12:8080: connect: connection
+Unhealthy   Readiness probe failed: HTTP probe failed with statuscode: 404
+Unhealthy   Liveness probe failed: HTTP probe failed with statuscode: 404
+Killing     Container web failed liveness probe, will be restarted
+```
+
+The probe failed twice (`failureThreshold: 2`, 3 s apart) and the kubelet said it would restart the container. Twelve seconds later, `RESTARTS` still says 0. And the earlier events show something else: readiness **and liveness** failing with "connection refused" right after start, during the 3-second start-up. One more failure there and the kubelet would have killed a perfectly healthy pod for starting slowly.
+
+First the slow restart. How slow, and why:
+
+```
+$ kubectl exec shop-845f8bf9fc-hzv7q -- ps -o pid,comm
+PID   COMMAND
+    1 httpd
+   68 ps
+$ kubectl exec shop-845f8bf9fc-hzv7q -- rm /www/healthz; s=$SECONDS; until [ "$(kubectl get pod shop-845f8bf9fc-hzv7q -o jsonpath='{.status.containerStatuses[0].restartCount}')" = 1 ]; do sleep 1; done; echo "restarted after $((SECONDS-s)) s"
+restarted after 33 s
+$ kubectl get pod shop-845f8bf9fc-hzv7q -o jsonpath='{.status.containerStatuses[0].lastState.terminated}' | tr ',' '\n' | grep -E 'exitCode|reason'
+"exitCode":137
+"reason":"Error"
+$ kubectl get pod shop-845f8bf9fc-hzv7q -o jsonpath='{.spec.terminationGracePeriodSeconds}'; echo
+30
+```
+
+33 seconds, exit code 137 (128 + 9, SIGKILL). `httpd` is PID 1 (the `exec` in the script made it so), and busybox httpd installs no SIGTERM handler. The kubelet sent SIGTERM, PID 1 ignored it as S23 showed, and after `terminationGracePeriodSeconds` (30) the kubelet sent SIGKILL. A stuck container stayed stuck for half a minute, and so would every pod on every deploy and every node drain.
+
+<Think id="pf-s47-think-pid1" prompt="Three ways to make shop's container stop promptly on SIGTERM. Which would you choose for a real app, and why?" revealLabel="Check">
+(1) The app handles SIGTERM itself: finishes in-flight requests, then exits. Best for a real app, because a graceful stop is the point (S19's Go server does it). (2) A shell or tiny init as PID 1 that traps TERM and stops the app: fine for something you can't change, like busybox httpd. (3) Lower `terminationGracePeriodSeconds`: hides the problem, and also cuts short apps that do shut down gracefully. Not a fix.
+</Think>
+
+## Brick 2 · Rolling out
+
+shop v2 fixes both problems: the shell stays PID 1 and handles TERM, and a **startup probe** holds off the other two probes until the app has started once:
+
+```yaml
+# shop v2: PID 1 handles SIGTERM, and a startup probe covers the first seconds.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop
+spec:
+  replicas: 3
+  progressDeadlineSeconds: 30   # default 600; short, to see a stuck rollout quickly
+  strategy:
+    rollingUpdate:
+      maxSurge: 1               # at most one pod above 3 during a rollout
+      maxUnavailable: 0         # never fewer than 3 ready
+  selector:
+    matchLabels: {app: shop}
+  template:
+    metadata:
+      labels: {app: shop}
+    spec:
+      containers:
+        - name: web
+          image: docker.io/library/busybox:1.37
+          command: ["sh", "-c"]
+          args:
+            - |
+              mkdir -p /www && cd /www
+              echo "hello from $(hostname), v2" > index.html
+              echo ok > healthz
+              sleep 3; echo ok > ready
+              httpd -f -p 8080 -h /www &
+              trap 'kill $!; exit 0' TERM   # the shell is PID 1: it must handle SIGTERM itself
+              wait
+          ports:
+            - containerPort: 8080
+          startupProbe:                 # until this passes once, the other two don't run
+            httpGet: {path: /healthz, port: 8080}
+            periodSeconds: 1
+            failureThreshold: 30        # up to 30 s to start
+          readinessProbe:
+            httpGet: {path: /ready, port: 8080}
+            periodSeconds: 2
+            failureThreshold: 1
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            periodSeconds: 3
+            failureThreshold: 2
+```
+
+`maxSurge: 1, maxUnavailable: 0`: during a rollout, add one new pod, wait for it to be **ready**, then remove one old one. Never fewer than three serving. (The defaults are 25% each, which with 3 replicas rounds to 1 surge and 0 unavailable: the same here.) Applying it changes the pod template, so it's a rollout:
+
+```
+$ kubectl apply -f m/shop-v2.yaml && kubectl rollout status deployment/shop
+deployment.apps/shop configured
+Waiting for deployment "shop" rollout to finish: 1 out of 3 new replicas have been updated...
+Waiting for deployment "shop" rollout to finish: 1 out of 3 new replicas have been updated...
+Waiting for deployment "shop" rollout to finish: 1 out of 3 new replicas have been updated...
+Waiting for deployment "shop" rollout to finish: 2 out of 3 new replicas have been updated...
+Waiting for deployment "shop" rollout to finish: 2 out of 3 new replicas have been updated...
+Waiting for deployment "shop" rollout to finish: 2 out of 3 new replicas have been updated...
+Waiting for deployment "shop" rollout to finish: 1 old replicas are pending termination...
+Waiting for deployment "shop" rollout to finish: 1 old replicas are pending termination...
+deployment "shop" successfully rolled out
+$ kubectl get replicasets -l app=shop; kubectl get pods -l app=shop
+NAME              DESIRED   CURRENT   READY   AGE
+shop-75476b95b6   3         3         3       13s
+shop-845f8bf9fc   0         0         0       2m8s
+NAME                    READY   STATUS        RESTARTS      AGE
+shop-75476b95b6-5g7zb   1/1     Running       0             5s
+shop-75476b95b6-d8ttw   1/1     Running       0             9s
+shop-75476b95b6-jzg8r   1/1     Running       0             13s
+shop-845f8bf9fc-cwr95   1/1     Terminating   1 (79s ago)   2m8s
+shop-845f8bf9fc-hzv7q   1/1     Terminating   1 (34s ago)   2m8s
+shop-845f8bf9fc-mjj2g   1/1     Terminating   0             2m8s
+$ kubectl get events --field-selector involvedObject.name=shop-75476b95b6-5g7zb -o custom-columns=REASON:.reason,MESSAGE:.message | cut -c1-110
+REASON      MESSAGE
+Scheduled   Successfully assigned default/shop-75476b95b6-5g7zb to lima-k-w1
+Pulled      Container image "docker.io/library/busybox:1.37" already present on machine and can be accessed by
+Created     Container created
+Started     Container started
+Unhealthy   Startup probe failed: Get "http://10.200.0.15:8080/healthz": dial tcp 10.200.0.15:8080: connect: c
+```
+
+The deployment controller made a new ReplicaSet (`75476b95b6`, a hash of the new template) and moved one pod at a time: up by one, down by one, each step gated on readiness. The old ReplicaSet stays, scaled to 0: that's the history `rollout undo` uses. The old pods take a while to go (`Terminating`), because they're v1: httpd at PID 1, 30 seconds each. The new pod's events: the startup probe failed while httpd started, and no liveness or readiness failure, because those don't run until the startup probe has passed. Now the same liveness test on v2:
+
+```
+$ kubectl exec shop-75476b95b6-5g7zb -- ps -o pid,comm
+PID   COMMAND
+    1 sh
+   10 httpd
+   13 ps
+$ kubectl exec shop-75476b95b6-5g7zb -- rm /www/healthz; s=$SECONDS; until [ "$(kubectl get pod shop-75476b95b6-5g7zb -o jsonpath='{.status.containerStatuses[0].restartCount}')" = 1 ]; do sleep 1; done; echo "restarted after $((SECONDS-s)) s"
+restarted after 5 s
+$ kubectl get pod shop-75476b95b6-5g7zb -o jsonpath='{.status.containerStatuses[0].lastState.terminated}' | tr ',' '\n' | grep -E 'exitCode|reason'
+"exitCode":0
+"reason":"Completed"
+```
+
+`sh` is PID 1 and httpd is PID 10. Restarted in 5 seconds instead of 33, exit code 0: the trap killed httpd and the shell exited. Now a bad release, a typo in the image tag:
+
+```
+$ kubectl set image deployment/shop web=docker.io/library/busybox:1.37-typo
+deployment.apps/shop image updated
+$ kubectl rollout status deployment/shop --timeout=90s
+Waiting for deployment "shop" rollout to finish: 1 out of 3 new replicas have been updated...
+Waiting for deployment "shop" rollout to finish: 1 out of 3 new replicas have been updated...
+Waiting for deployment "shop" rollout to finish: 1 out of 3 new replicas have been updated...
+Waiting for deployment "shop" rollout to finish: 1 out of 3 new replicas have been updated...
+Waiting for deployment "shop" rollout to finish: 1 out of 3 new replicas have been updated...
+error: deployment "shop" exceeded its progress deadline
+$ kubectl get pods -l app=shop
+NAME                    READY   STATUS         RESTARTS      AGE
+shop-666899f86f-rgxvn   0/1     ErrImagePull   0             35s
+shop-75476b95b6-5g7zb   1/1     Running        1 (35s ago)   45s
+shop-75476b95b6-d8ttw   1/1     Running        0             49s
+shop-75476b95b6-jzg8r   1/1     Running        0             53s
+$ kubectl exec client -- sh -c 'for i in $(seq 30); do wget -qO- http://$SHOP_SERVICE_HOST; done' | sort | uniq -c
+     12 hello from shop-75476b95b6-5g7zb, v2
+      7 hello from shop-75476b95b6-d8ttw, v2
+     11 hello from shop-75476b95b6-jzg8r, v2
+$ kubectl get deployment shop -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+Available=True MinimumReplicasAvailable
+Progressing=False ProgressDeadlineExceeded
+```
+
+- One new pod, `ErrImagePull`. Because `maxUnavailable` is 0 and it never got ready, no old pod was removed. Users saw nothing: 30 of 30 requests served by v2.
+- After `progressDeadlineSeconds` (30 here, 600 by default), the Deployment says `Progressing=False, ProgressDeadlineExceeded`, and `rollout status` exits with an error. A CI job running `kubectl rollout status` fails at this point, which is S33's deploy-then-check, built in.
+- Kubernetes **stops**; it does not roll back by itself. You do:
+
+```
+$ kubectl rollout history deployment/shop
+deployment.apps/shop 
+REVISION  CHANGE-CAUSE
+1         <none>
+2         <none>
+3         <none>
+
+$ kubectl rollout undo deployment/shop && kubectl rollout status deployment/shop
+Warning: resource deployments/shop was previously managed with 'kubectl apply'. Rolling back will not update the kubectl.kubernetes.io/last-applied-configuration annotation, which may cause unexpected behavior on future 'kubectl apply' operations. Consider using 'kubectl apply' with your previous configuration file instead.
+deployment.apps/shop rolled back
+Waiting for deployment "shop" rollout to finish: 1 old replicas are pending termination...
+deployment "shop" successfully rolled out
+$ kubectl get pods -l app=shop; kubectl get replicasets -l app=shop
+NAME                    READY   STATUS        RESTARTS      AGE
+shop-666899f86f-rgxvn   0/1     Terminating   0             35s
+shop-75476b95b6-5g7zb   1/1     Running       1 (35s ago)   45s
+shop-75476b95b6-d8ttw   1/1     Running       0             49s
+shop-75476b95b6-jzg8r   1/1     Running       0             53s
+NAME              DESIRED   CURRENT   READY   AGE
+shop-666899f86f   0         0         0       35s
+shop-75476b95b6   3         3         3       53s
+shop-845f8bf9fc   0         0         0       2m48s
+```
+
+Back to the v2 ReplicaSet in seconds, because its pods never left. Read the warning, though: `undo` changed the cluster, not your YAML file, so the next `kubectl apply` of the file would bring whatever the file says. Revert the commit and apply it, and the cluster and git agree again. That's the whole of phase 8.
+
+## Brick 3 · Requests and limits
+
+Two numbers per resource, with different jobs:
+
+- **requests**: what the pod is promised. The **scheduler** adds them up per node and won't place a pod where they don't fit. The kubelet makes sure it's available.
+- **limits**: the most it may use. The **kernel** enforces them, with S24's cgroups.
+
+Requests first. Three pods asking for 900Mi each, on nodes with 1.3 GiB allocatable:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: big
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: big}
+  template:
+    metadata:
+      labels: {app: big}
+    spec:
+      containers:
+        - name: c
+          image: docker.io/library/busybox:1.37
+          command: ["sleep", "infinity"]
+          resources:
+            requests:
+              memory: 900Mi     # a promise the scheduler must find room for
+```
+
+```
+$ kubectl apply -f m/big.yaml; sleep 8; kubectl get pods -l app=big -o wide | cut -c1-80
+deployment.apps/big created
+NAME                  READY   STATUS    RESTARTS   AGE   IP            NODE     
+big-f4f8b446f-5rqzv   1/1     Running   0          9s    10.200.0.17   lima-k-w1
+big-f4f8b446f-jtlqn   1/1     Running   0          9s    10.200.1.15   lima-k-w2
+big-f4f8b446f-tswvm   0/1     Pending   0          9s    <none>        <none>   
+$ kubectl get events --field-selector involvedObject.name=big-f4f8b446f-tswvm -o custom-columns=MESSAGE:.message | tail -1
+0/2 nodes are available: 2 Insufficient memory. preemption: 0/2 nodes are available: 2 No preemption victims found for incoming pod.
+$ kubectl describe node lima-k-w1 | grep -A5 Allocated
+Allocated resources:
+  (Total limits may be over 100 percent, i.e., overcommitted.)
+  Resource           Requests     Limits
+  --------           --------     ------
+  cpu                0 (0%)       0 (0%)
+  memory             900Mi (67%)  0 (0%)
+$ kubectl delete -f m/big.yaml
+deployment.apps "big" deleted from default namespace
+```
+
+Two placed, one `Pending`: "2 Insufficient memory". Note what the scheduler counted: requests (900Mi, 67%), not what the pods actually use. A `sleep` uses almost nothing; the node is nearly empty, and still full. And the reverse: shop's pods have no requests, so the scheduler counts them as zero, however much they really use. Requests are a promise you make about your app; make them roughly true.
+
+Now limits. Two pods: one with 64Mi of memory that tries to use more, one with a fifth of a CPU that tries to use all of it:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hog
+spec:
+  containers:
+    - name: c
+      image: docker.io/library/busybox:1.37
+      # tail keeps the "last line" in memory, and /dev/zero has no newlines
+      command: ["sh", "-c", "sleep 5; tail /dev/zero"]
+      resources:
+        limits:
+          memory: 64Mi
+```
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: spin
+spec:
+  containers:
+    - name: c
+      image: docker.io/library/busybox:1.37
+      command: ["sh", "-c", "while :; do :; done"]
+      resources:
+        limits:
+          cpu: 200m             # a fifth of one CPU
+```
+
+```
+$ kubectl apply -f m/hog.yaml -f m/spin.yaml
+pod/hog created
+pod/spin created
+$ kubectl get pods hog spin -o wide | cut -c1-80
+NAME   READY   STATUS      RESTARTS      AGE   IP            NODE        NOMINAT
+hog    0/1     OOMKilled   1 (15s ago)   20s   10.200.1.16   lima-k-w2   <none> 
+spin   1/1     Running     0             20s   10.200.1.17   lima-k-w2   <none> 
+$ kubectl get pod hog -o jsonpath='{.status.containerStatuses[0].lastState.terminated}' | tr ',' '\n' | grep -E 'exitCode|reason'
+"exitCode":137
+"reason":"OOMKilled"
+$ kubectl get pods hog spin -o custom-columns=NAME:.metadata.name,UID:.metadata.uid,NODE:.spec.nodeName,QOS:.status.qosClass
+NAME   UID                                    NODE        QOS
+hog    74767e3c-8d3c-4208-818f-fa752226914e   lima-k-w2   Burstable
+spin   edb5ddb5-a4c7-41ee-a52f-63b5b1f1b0f8   lima-k-w2   Burstable
+```
+
+`OOMKilled`, exit 137, already restarted once. The docs: "memory limits are enforced by the kernel with out of memory (OOM) kills." On k-w2, where it ran, the limit is a cgroup file, and the kernel's log has the kill:
+
+```
+$ ls -d kubepods-*.slice kubepods-burstable.slice/*.slice | cut -c1-80
+kubepods-besteffort.slice
+kubepods-burstable.slice
+kubepods-burstable.slice/kubepods-burstable-pod74767e3c_8d3c_4208_818f_fa7522269
+kubepods-burstable.slice/kubepods-burstable-podedb5ddb5_a4c7_41ee_a52f_63b5b1f1b
+$ cat kubepods-burstable.slice/kubepods-burstable-pod74767e3c_8d3c_4208_818f_fa752226914e.slice/memory.max
+67108864
+$ sudo journalctl -k --no-pager -o cat | grep 'Memory cgroup out of memory' | tail -1 | cut -c1-120
+Memory cgroup out of memory: Killed process 5616 (tail) total-vm:68868kB, anon-rss:64976kB, file-rss:1404kB, shmem-rss:0
+```
+
+Every pod has a cgroup under `kubepods.slice`, grouped by QoS class (brick 4). `memory.max` is exactly 64 × 1024 × 1024. The kernel's line names the process (`tail`) and its memory when killed: 64,984 kB of anonymous memory, at the limit. The pod will keep restarting, with growing waits (`CrashLoopBackOff`, S43's backoff), until someone raises the limit or fixes the leak.
+
+CPU is different: "cpu limits are enforced by CPU throttling."
+
+```
+# in spin's container cgroup: kubepods-burstable.slice/kubepods-burstable-podedb5ddb5….slice/cri-containerd-37939411ecd1….scope
+$ cat cpu.max
+20000 100000
+$ a=$(grep usage_usec cpu.stat | cut -d' ' -f2); sleep 5; b=$(grep usage_usec cpu.stat | cut -d' ' -f2); echo "CPU used in 5 s: $(( (b-a)/1000 )) ms"
+CPU used in 5 s: 1013 ms
+$ grep -E 'nr_periods|nr_throttled' cpu.stat
+nr_periods 650
+nr_throttled 543
+```
+
+`cpu.max` is `20000 100000`: 20 ms of CPU per 100 ms. Over 5 seconds it used 1013 ms: 20%, exactly the limit, though it would happily use 100%. And it was throttled in 543 of 650 periods. Nothing is killed: the process just runs slower. For a web app that shows up as latency, not errors, which makes a too-low CPU limit hard to spot. Look for `nr_throttled` climbing. Many teams set CPU requests and no CPU limits for that reason; memory limits, almost always.
+
+<Think id="pf-s47-think-limits" prompt="A pod's memory request is 128Mi and its limit 1Gi. Ten of them fit on a node by requests. What can go wrong, and when?" revealLabel="Check">
+The scheduler promised each 128Mi, so ten fit on a 1.3 GiB node. But each may use up to 1 GiB. If several grow at once, the node runs out of memory long before any pod reaches its own limit. Then the kubelet evicts pods (brick 4), or the kernel's OOM killer picks one. Requests far below real use make nodes look emptier than they are. Set requests near typical use, and limits near the worst case you accept.
+</Think>
+
+## Brick 4 · Who dies first
+
+From requests and limits, Kubernetes puts every pod in a **QoS class**:
+
+| Class | Rule | Here |
+|---|---|---|
+| Guaranteed | every container has requests = limits, for CPU and memory | `gold` |
+| Burstable | some request or limit, but not Guaranteed | `silver`, and `hog` and `spin` above |
+| BestEffort | no requests or limits at all | `bronze`, and every pod in shop |
+
+```yaml
+# Three pods, same program, different promises. All on k-w1 to compare them.
+apiVersion: v1
+kind: Pod
+metadata: {name: gold}
+spec:
+  nodeName: lima-k-w1
+  containers:
+    - name: c
+      image: docker.io/library/busybox:1.37
+      command: ["sleep", "infinity"]
+      resources:               # requests = limits, for CPU and memory
+        requests: {cpu: 100m, memory: 64Mi}
+        limits: {cpu: 100m, memory: 64Mi}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: silver}
+spec:
+  nodeName: lima-k-w1
+  containers:
+    - name: c
+      image: docker.io/library/busybox:1.37
+      command: ["sleep", "infinity"]
+      resources:               # a request, and room to grow
+        requests: {memory: 256Mi}
+        limits: {memory: 512Mi}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: bronze}
+spec:
+  nodeName: lima-k-w1
+  containers:
+    - name: c
+      image: docker.io/library/busybox:1.37
+      command: ["sleep", "infinity"]   # no resources at all
+```
+
+```
+$ kubectl apply -f m/qos.yaml
+pod/gold created
+pod/silver created
+pod/bronze created
+$ kubectl get pods gold silver bronze shop-75476b95b6-d8ttw -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass,UID:.metadata.uid
+NAME                    QOS          UID
+gold                    Guaranteed   1e9c722f-77d1-4517-be93-e38c1e27ba77
+silver                  Burstable    b0507df9-26a1-49a1-99c4-4f2fb0440180
+bronze                  BestEffort   9b02ee9e-548a-45b4-aa45-f82f9880899c
+shop-75476b95b6-d8ttw   BestEffort   8a727d39-3d2e-4be7-a3f1-0ddd55abd434
+$ kubectl get --raw /api/v1/nodes/lima-k-w1/proxy/configz | grep -o '"evictionHard":{[^}]*}'
+"evictionHard":{"imagefs.available":"15%","imagefs.inodesFree":"5%","memory.available":"100Mi","nodefs.available":"10%","nodefs.inodesFree":"5%"}
+$ kubectl get node lima-k-w1 -o jsonpath='{.status.capacity.memory} {.status.allocatable.memory}'; echo
+1473816Ki 1371416Ki
+```
+
+Two things use the class. First, the kubelet, before the node runs out: when free memory falls below `memory.available` (100Mi by default), it **evicts** pods to free some. The docs give the order: "When a Node runs out of resources, Kubernetes will first evict BestEffort Pods running on that Node, followed by Burstable and finally Guaranteed Pods." Second, the kernel, if memory runs out too fast for the kubelet: the OOM killer picks by score, and the kubelet sets each container's `oom_score_adj` by class. On k-w1:
+
+```
+$ for p in $(pgrep -x sleep); do echo "$(cat /proc/$p/oom_score_adj) $(grep -oE 'kubepods-([a-z]+-)?pod[0-9a-f]{8}' /proc/$p/cgroup)"; done | sort -n
+-997 kubepods-pod1e9c722f
+823 kubepods-burstable-podb0507df9
+1000 kubepods-besteffort-pod4c7dfe01
+1000 kubepods-besteffort-pod9b02ee9e
+$ for p in $(pgrep -x kubelet) $(pgrep -x containerd); do echo "$(cat /proc/$p/oom_score_adj) $(cat /proc/$p/comm)"; done
+-999 kubelet
+-999 containerd
+```
+
+- `gold` (Guaranteed, `kubepods-pod…` directly): **-997**. Close to never.
+- `silver` (Burstable): **823**. The kubelet's formula is `1000 − 1000 × request ÷ node memory`: 1000 − 1000 × 256Mi ÷ 1,473,816Ki = 823. The bigger the request, the safer.
+- `bronze` and `client` (BestEffort): **1000**. First to go.
+- `kubelet` and `containerd`: **-999**. The node's own agents are protected above everything.
+
+(`hog`'s kernel line in brick 3, cut at 120 characters there, ends with `oom_score_adj:956`: a 64Mi request, the same formula.)
+
+<Aside type="note" title="A workload's spec, by job">
+
+| Field | Read by | Does |
+|---|---|---|
+| `startupProbe` | kubelet | holds the other probes until the app has started once |
+| `readinessProbe` | kubelet → EndpointSlice | out of the Service while failing; never restarts |
+| `livenessProbe` | kubelet | restarts the container after `failureThreshold` failures |
+| PID 1 handles SIGTERM | kernel | stops in seconds, not `terminationGracePeriodSeconds` |
+| `strategy.rollingUpdate` | deployment controller | `maxSurge`, `maxUnavailable`: the pace, gated on readiness |
+| `progressDeadlineSeconds` | deployment controller | marks a stuck rollout failed; doesn't roll back |
+| `resources.requests` | scheduler, kubelet | where the pod fits; QoS class; OOM score |
+| `resources.limits` | kernel (cgroups) | memory: OOM kill. CPU: throttling |
+
+</Aside>
+
+## 📖 Primary source
+
+Kubernetes docs, [*Liveness, Readiness, and Startup Probes*](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/) (10 minutes), then [*Resource Management for Pods and Containers*](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/), up to "Local ephemeral storage" (20 minutes). In the second, find the sentence that explains why `hog` wasn't killed the instant it crossed 64Mi, and say what it means for a container that's only briefly over its limit.
+
+## Hands-on
+
+<Steps>
+
+1. Apply shop v1. Take `/ready` away from one pod and watch `kubectl get endpointslices -w` in another terminal. Put it back.
+
+2. Take `/healthz` away and time the restart. Then roll out v2 (watch `kubectl get rs -w`) and time it again.
+
+3. Make a rollout that never gets ready: change v2's `echo ok > ready` to `echo ok > not-ready`. What does `rollout status` say, which pods serve, and how do you get back, both with `undo` and through your YAML?
+
+4. Find the most a single shop pod could add to a node's memory: give shop `requests: {memory: 32Mi}`, `limits: {memory: 64Mi}`. Which QoS class is it now, and what's its `oom_score_adj`?
+
+5. Run `spin` with `cpu: 500m`, then with no CPU limit. Compare `cpu.max` and 5-second usage.
+
+6. Run `hog` and watch `kubectl get pod hog -w` for 5 minutes. How does the wait between restarts grow?
+
+7. Clean up: `kubectl delete pod gold silver bronze hog spin --ignore-not-found`. Keep shop and client for S48.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A pod's readiness probe starts failing. What does Kubernetes do?"
+  options={[
+    'Restarts the container once the failure threshold is met',
+    'Removes it from Services\' endpoints, and leaves it running',
+    'Moves the pod to another node with more free resources',
+  ]}
+  answer={1}
+>
+Readiness only controls traffic: the pod's endpoint is marked not ready, so Services stop sending to it. Restarting is the liveness probe's job.
+</Quiz>
+
+<Quiz
+  question="A container is killed by its liveness probe but takes 30 s to stop. Most likely cause?"
+  options={[
+    'PID 1 ignores SIGTERM, so it waits for the grace period',
+    'The liveness probe period is set too long for the app',
+    'The image is pulled again before each container restart',
+  ]}
+  answer={0}
+>
+PID 1 of a namespace ignores signals it has no handler for. The kubelet's SIGTERM does nothing, and SIGKILL comes after `terminationGracePeriodSeconds` (30 by default). Handle SIGTERM in the app, or make PID 1 something that does.
+</Quiz>
+
+<Quiz
+  question="A rollout's new image can't be pulled. maxUnavailable is 0. What do users see?"
+  options={[
+    'Errors from the one new pod until the rollout is undone',
+    'An outage, since old pods are removed as new ones start',
+    'Nothing: old pods keep serving and the rollout stalls',
+  ]}
+  answer={2}
+>
+With `maxUnavailable: 0`, an old pod is removed only after a new one is ready. The new pod never gets ready, so it never gets traffic and no old pod goes. After `progressDeadlineSeconds` the Deployment reports `ProgressDeadlineExceeded`, but you have to roll back.
+</Quiz>
+
+<Quiz
+  question="A container hits its CPU limit. What happens?"
+  options={[
+    'It is OOM-killed and restarted by the kubelet',
+    'It is throttled: it runs slower, but keeps running',
+    'It is evicted and rescheduled onto another node',
+  ]}
+  answer={1}
+>
+CPU limits are `cpu.max` in the container's cgroup: after its quota in each period, it waits for the next. Nothing is killed. Memory is the one that kills.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s47-teachback" prompt="Explain to a teammate, in 5–6 sentences, what each of these does and who acts on it: readiness probe, liveness probe, startup probe, memory request, memory limit. And one mistake you'd look for in their Deployment." revealLabel="Compare with a model answer">
+*Model answer:* The kubelet runs all three probes. Readiness failing takes the pod out of its Services' endpoints without restarting it, so a busy or starting pod gets no traffic; liveness failing makes the kubelet restart the container, for a pod that's stuck for good; a startup probe holds off both until the app has started once, so a slow start isn't mistaken for a hang. The memory request is what the scheduler counts to place the pod, and it sets the pod's QoS class and how likely it is to be evicted or OOM-killed when the node runs short. The memory limit is the cgroup's `memory.max`: past it the kernel OOM-kills the container. Mistakes I'd look for: a liveness probe that checks a database (one slow database restarts every pod), no requests at all (BestEffort, first to be evicted, invisible to the scheduler), and a PID 1 that ignores SIGTERM.
+</Think>
+
+**Next:** S48, cluster networking: CoreDNS so `http://shop` works, what kube-proxy does for each kind of Service, a real CNI plugin in place of the hand-made routes, and network policies.
