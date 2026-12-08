@@ -1,0 +1,438 @@
+---
+title: 'S40 · OpenTofu in CI'
+description: "A workflow for Dristi's infrastructure, run locally with act against Moto: a plan for every environment on each pull request, apply on merge from exactly the reviewed plan (and the stale-plan check that protects it), a nightly drift check with -detailed-exitcode, and who may plan and apply with which credentials."
+sidebar:
+  label: 'S40 · OpenTofu in CI'
+  order: 40
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2.5 h">
+**a plan on every pull request** → **apply what was reviewed** → **drift, every night** → **who may do what**. Win: S39's promotion of IMDSv2 to production goes through a pull request whose plan the reviewer reads, applies on merge from that saved plan, and a hand-made change the next morning fails the nightly check with exit code 2.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s40-recall-ci" prompt="S30: what does needs: do in a workflow, and why should an artifact be built once and passed on, not rebuilt in a later job?" revealLabel="Check">
+`needs:` makes a job wait for others and only run if they succeeded, which orders the run into stages. Rebuilding in a later job can give different bytes (a newer base image, dependencies resolved again), so what's deployed isn't what was tested. Build once, upload it, and download that exact file wherever it's used. ([S30](../../p05-delivery/s30-ci-design/))
+</Think>
+
+<Think id="pf-s40-recall-promote" prompt="S39: how did module v1.1.0 get to staging but not production, and what was left to do to promote it?" revealLabel="Check">
+Each environment pins the module by git tag (`?ref=v1.0.0`). Staging's `ref` changed to v1.1.0 and was applied; production stayed on v1.0.0, so its plan showed no changes. Promotion is a one-line change of production's `ref`, in a pull request. ([S39](../s39-modules/))
+</Think>
+
+## The problem
+
+So far every `tofu apply` ran from a terminal in the lab, with whatever code was on that disk, whenever someone felt like it. That's the same problem S30 solved for application code. Nobody reviewed the plan, the code applied might not be what's on `main`, and someone's laptop had credentials that can delete production.
+
+The fix has the same shape as S30's: changes go through pull requests, a machine runs the tools, and the only way to change production is to merge. For infrastructure there's one extra product, the **plan**, and the workflow is built around it: show it to the reviewer, apply exactly it, and run it again every night to see if anything moved.
+
+**The lab.** S39's environments in a git repository `~/s40/infra`, with the workflow in `.github/workflows/`. It runs with act (S30), whose job containers share the VM's network, so they reach Moto on `127.0.0.1:5000`. One change to S30's runner image, because GitHub's `ubuntu-latest` has these tools and OpenTofu's setup needs them:
+
+```docker title="runner/Containerfile"
+# S30's stand-in for ubuntu-latest, plus the tools an OpenTofu job uses there:
+# git (module sources), curl and unzip (setup-opentofu), jq.
+FROM localhost/act-runner:24
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends git curl unzip jq ca-certificates >/dev/null && rm -rf /var/lib/apt/lists/*
+```
+
+`podman build -t localhost/act-runner:24-iac runner/`, then run act with `-P ubuntu-latest=localhost/act-runner:24-iac` and S30's `DOCKER_HOST` and `TZ=UTC`.
+
+## Brick 1 · A plan on every pull request
+
+````yaml title=".github/workflows/infra.yml (triggers and the plan job)"
+name: infra
+
+on:
+  pull_request:
+    paths: ['envs/**', '.github/workflows/infra.yml']
+  push:
+    branches: [main]
+    paths: ['envs/**', '.github/workflows/infra.yml']
+  schedule:
+    - cron: '17 3 * * *' # nightly drift check
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # bash -eo pipefail: a failing tofu in a pipe fails the step
+
+jobs:
+  plan:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [staging, prod]
+    defaults:
+      run:
+        working-directory: envs/${{ matrix.env }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_version: 1.13.10
+          tofu_wrapper: false
+      - name: provider cache
+        run: |
+          mkdir -p ~/.tofu-cache
+          echo "TF_PLUGIN_CACHE_DIR=$HOME/.tofu-cache" >> "$GITHUB_ENV"
+      - uses: actions/cache@v6
+        with:
+          path: ~/.tofu-cache
+          key: tofu-${{ matrix.env }}-${{ hashFiles(format('envs/{0}/.terraform.lock.hcl', matrix.env)) }}
+      - run: tofu fmt -check -diff -no-color
+      - run: tofu init -input=false -no-color
+      - run: tofu validate -no-color
+      - name: tofu plan
+        run: tofu plan -input=false -no-color -lock-timeout=5m -out=tfplan | tee plan.txt
+      - name: summary
+        run: |
+          {
+            echo "### ${{ matrix.env }}"
+            echo '```'
+            grep -E '^  # |^Plan:|^No changes' plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4 # v4: the newest act runs (S30); on GitHub, the current major
+        with:
+          name: tfplan-${{ matrix.env }}
+          path: envs/${{ matrix.env }}/tfplan
+          retention-days: 5
+````
+
+For each environment, in parallel (a matrix, S30): format check, `init`, `validate`, then `plan` saved to a file with `-out`. Then a summary for the reviewer, and the saved plan uploaded as an artifact for the apply (brick 2). Some details matter:
+
+- `-input=false`, since nobody is there to answer a prompt. The docs: "This option is particularly useful when running OpenTofu in non-interactive automation systems."
+- `shell: bash` in `defaults`. With it, GitHub runs `bash -e -o pipefail`; without it, only `bash -e`, and `tofu plan | tee plan.txt` would pass even when the plan fails, because `tee` succeeded.
+- `-lock-timeout=5m`: if another run holds the state lock (S37), wait for it instead of failing at once.
+- `tofu_wrapper: false`: the setup action wraps `tofu` by default to capture its output, which gets in the way of the exit codes brick 3 needs.
+
+The first run, on a branch promoting v1.1.0 to production, failed:
+
+```
+$ act pull_request -W .github/workflows/infra.yml   # the lines for staging's init
+[infra/plan-1 ] 🧪  Matrix: map[env:staging]
+[infra/plan-1 ]   | Downloading git::file:///home/lima.guest/s39/modules.git?ref=v1.1.0 for server...
+[infra/plan-1 ]   | Error: Failed to download module
+[infra/plan-1 ]   | fatal: '/home/lima.guest/s39/modules.git' does not appear to be a git
+[infra/plan-1 ]   | fatal: Could not read from remote repository.
+[infra/plan-1 ]   ❌  Failure - Main tofu init -input=false -no-color [247.603534ms]
+[infra/plan-1 ] 🏁  Job failed
+```
+
+S39's module source was `git::file:///home/lima.guest/s39/modules.git`, a path on the VM. The runner is a different machine (here, a container) and has no such file. **Everything a job needs has to come from the repository, the network, or secrets**, never from someone's disk. Real modules come from `git::https://github.com/<gh-user>/dristi-modules.git//server?ref=v1.1.0`, with a token if the repository is private. In the lab, the bare repository is served on the VM over plain HTTP (git's "dumb" protocol: `git update-server-info`, then any web server), and the sources say `git::http://127.0.0.1:8008/modules.git//server?ref=...`. Run again:
+
+```
+$ act pull_request -W .github/workflows/infra.yml   # only the tofu steps and results
+[infra/plan-1 ] 🧪  Matrix: map[env:staging]
+[infra/plan-2 ] 🧪  Matrix: map[env:prod]
+[infra/plan-1 ]   ✅  Success - Main tofu fmt -check -diff -no-color [303.357204ms]
+[infra/plan-2 ]   ✅  Success - Main tofu fmt -check -diff -no-color [329.006228ms]
+[infra/plan-2 ]   ✅  Success - Main tofu init -input=false -no-color [1.61197715s]
+[infra/plan-1 ]   ✅  Success - Main tofu init -input=false -no-color [1.740031105s]
+[infra/plan-2 ]   ✅  Success - Main tofu validate -no-color [7.634283347s]
+[infra/plan-1 ]   ✅  Success - Main tofu validate -no-color [7.607352738s]
+[infra/plan-1 ]   | No changes. Your infrastructure matches the configuration.
+[infra/plan-1 ]   ✅  Success - Main tofu plan [10.056603014s]
+[infra/plan-2 ]   | Plan: 0 to add, 1 to change, 0 to destroy.
+[infra/plan-2 ]   ✅  Success - Main tofu plan [10.845296635s]
+[infra/plan-1 ] 🏁  Job succeeded
+[infra/plan-2 ] 🏁  Job succeeded
+```
+
+(`init` took 1.6 s because `actions/cache` restored the provider cache from an earlier run; cold, it took about 37 s.) And the summary, which on GitHub appears on the run's page, next to the pull request:
+
+````
+[infra/plan-1 ]   ⚙  Summary - ### staging
+```
+No changes. Your infrastructure matches the configuration.
+```
+[infra/plan-2 ]   ⚙  Summary - ### prod
+```
+  # module.server.aws_instance.dristi will be updated in-place
+Plan: 0 to add, 1 to change, 0 to destroy.
+```
+````
+
+The reviewer reads two plans: staging unchanged, production with one in-place change to the instance. That's exactly what the pull request says it does. If the plan had shown a `must be replaced` or `to destroy` nobody expected, that's the time to ask, not after the merge.
+
+<Think id="pf-s40-think-both" prompt="The pull request only changes envs/prod/main.tf. Why plan staging as well?" revealLabel="Check">
+A plan shows the difference between code and reality, not between old and new code. Staging's plan is a free drift check: if someone had changed staging by hand, it would show up here, and it would be applied on merge along with everything else. "No changes" in the environments a change shouldn't touch is evidence too. (With many environments, a path filter per environment keeps the cost down.)
+</Think>
+
+## Brick 2 · Apply what was reviewed
+
+On merge to `main`, the same plan job runs, then the apply, staging first:
+
+```yaml title=".github/workflows/infra.yml (the apply jobs)"
+  apply-staging:
+    if: github.event_name == 'push'
+    needs: plan
+    uses: ./.github/workflows/apply.yml
+    with:
+      env: staging
+
+  apply-prod:
+    if: github.event_name == 'push'
+    needs: apply-staging
+    uses: ./.github/workflows/apply.yml
+    with:
+      env: prod
+```
+
+```yaml title=".github/workflows/apply.yml"
+name: apply
+
+on:
+  workflow_call:
+    inputs:
+      env:
+        required: true
+        type: string
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.env }} # on GitHub: required reviewers for prod
+    concurrency:
+      group: apply-${{ inputs.env }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+        working-directory: envs/${{ inputs.env }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_version: 1.13.10
+          tofu_wrapper: false
+      - run: tofu init -input=false -no-color
+      - uses: actions/download-artifact@v4 # as upload-artifact, S30
+        with:
+          name: tfplan-${{ inputs.env }}
+          path: envs/${{ inputs.env }}
+      - name: tofu apply (the reviewed plan, nothing else)
+        run: tofu apply -input=false -no-color tfplan
+```
+
+The apply job never plans. It downloads the plan file the plan job saved and applies that: "OpenTofu takes the actions in the saved plan without prompting you for confirmation." What the plan job showed is what happens, nothing more.
+
+```
+$ act push -W .github/workflows/infra.yml   # plan and apply lines only
+[infra/plan-1 ]   | No changes. Your infrastructure matches the configuration.
+[infra/plan-2 ]   | Plan: 0 to add, 1 to change, 0 to destroy.
+[infra/plan-1 ] 🏁  Job succeeded
+[infra/plan-2 ] 🏁  Job succeeded
+[apply-staging/apply/apply] ⭐ Run Main tofu apply (the reviewed plan, nothing else)
+[apply-staging/apply/apply]   | Apply complete! Resources: 0 added, 0 changed, 0 destroyed.
+[apply-staging/apply/apply]   ✅  Success - Main tofu apply (the reviewed plan, nothing else) [3.191980248s]
+[apply-staging/apply/apply] 🏁  Job succeeded
+[apply-prod/apply/apply] ⭐ Run Main tofu apply (the reviewed plan, nothing else)
+[apply-prod/apply/apply]   | Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+[apply-prod/apply/apply]   ✅  Success - Main tofu apply (the reviewed plan, nothing else) [13.280361662s]
+[apply-prod/apply/apply] 🏁  Job succeeded
+```
+
+On GitHub, `environment: prod` is where a person comes in. With required reviewers set on the `prod` environment, "A job that references an environment must follow any protection rules for the environment before running or accessing the environment's secrets." The apply waits, the reviewer reads the plan job's summary, and approves. (act doesn't enforce environments, so here it ran straight through.)
+
+What if the world changes between plan and apply: another merge applied first, or the approval waited a day? Two clones of the repository, the first and last commands in clone `a`, the middle one in clone `b`:
+
+```
+$ sed -i 's/t4g.micro/t4g.small/' main.tf; tofu plan -no-color -out=tfplan | grep -E '^Plan:'
+Plan: 0 to add, 1 to change, 0 to destroy.
+$ sed -i 's/ssh_cidr      = "203.0.113.10\/32"/ssh_cidr      = "203.0.113.11\/32"/' main.tf; tofu apply -auto-approve -no-color | grep -E '^Apply'
+Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+$ tofu apply -no-color tfplan; echo "exit $?"
+
+Error: Saved plan is stale
+
+The given plan file can no longer be applied because the state was changed by
+another operation after the plan was created.
+exit 1
+```
+
+The state's serial (S37) moved on after the plan was made, so OpenTofu refuses the saved plan instead of applying changes computed against a world that no longer exists. The fix is to plan again, and review again. `concurrency: group: apply-prod` makes this rare: applies to one environment queue up instead of running at once.
+
+<Aside type="caution" title="Plan files are secrets">
+A saved plan holds every value in it, including sensitive ones, in plain text. The docs: "You should therefore treat saved plan files as potentially-sensitive artifacts or enable plan encryption." That's the `plan` block in S37's `encryption.tf`, with the passphrase as a CI secret (`TF_VAR_state_passphrase: ${{ secrets.STATE_PASSPHRASE }}`). And keep `retention-days` short: a plan is useless once applied or stale.
+</Aside>
+
+## Brick 3 · Drift, every night
+
+S35's idea, finally automated. The `drift` job runs on a schedule:
+
+```yaml title=".github/workflows/infra.yml (the drift job)"
+  drift:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [staging, prod]
+    defaults:
+      run:
+        working-directory: envs/${{ matrix.env }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_version: 1.13.10
+          tofu_wrapper: false
+      - run: tofu init -input=false -no-color
+      - name: tofu plan -detailed-exitcode
+        run: |
+          # 0 = no changes, 1 = error, 2 = changes: someone changed something by hand
+          tofu plan -input=false -no-color -lock=false -detailed-exitcode
+```
+
+`-detailed-exitcode` changes what the exit code means. From the docs: "0 = Succeeded with empty diff (no changes)", "1 = Error", "2 = Succeeded with non-empty diff (changes present)". A non-zero exit fails the step, so a red nightly run means "someone changed something" or "something is broken", and both need a person. `-lock=false` because it only reads: it shouldn't block a real apply.
+
+Someone turns IMDSv2 off on production by hand, debugging something at 2 a.m.:
+
+```
+$ inst=$(aws ec2 describe-instances --filters Name=tag:Name,Values=dristi --query 'Reservations[0].Instances[0].InstanceId' --output text)
+$ aws ec2 modify-instance-metadata-options --instance-id $inst --http-tokens optional --query InstanceMetadataOptions.HttpTokens --output text
+optional
+$ act schedule -W .github/workflows/infra.yml   # plan lines and results only
+[infra/drift-1] 🧪  Matrix: map[env:staging]
+[infra/drift-2] 🧪  Matrix: map[env:prod]
+[infra/drift-2]   |   # module.server.aws_instance.dristi will be updated in-place
+[infra/drift-2]   |           ~ http_tokens                 = "optional" -> "required"
+[infra/drift-2]   | Plan: 0 to add, 1 to change, 0 to destroy.
+[infra/drift-2]   ❌  Failure - Main tofu plan -detailed-exitcode [10.687853839s]
+[infra/drift-1]   | No changes. Your infrastructure matches the configuration.
+[infra/drift-1]   ✅  Success - Main tofu plan -detailed-exitcode [10.61800112s]
+[infra/drift-2] exitcode '2': failure
+[infra/drift-2] 🏁  Job failed
+[infra/drift-1] 🏁  Job failed
+Error: Job 'drift' failed
+```
+
+Staging: no changes. Production: the plan wants to put `http_tokens` back to `required`, exit code 2, and the job fails. (act ends by printing "Job failed" for both legs, because it reports the matrix job as a whole; the staging leg's steps all succeeded, and GitHub shows each leg separately.) GitHub notifies the person who last changed the schedule. Routing failures like this to whoever is on call comes with alerting, in S63 and S66.
+
+The drift job doesn't fix anything. Someone decides: put the code back (re-run the apply, which restores `required`), or the hand change was right, and it goes into the code in a pull request. Either way, by the next night the code and reality agree again.
+
+## Brick 4 · Who may do what
+
+The lab's provider has test keys in a file. On real AWS, CI gets no stored keys at all. GitHub issues each job a short-lived OIDC token that says which repository, branch and environment it is, and AWS trades that for temporary credentials of a role that trusts exactly that:
+
+```yaml title="against real AWS: in each job"
+permissions:
+  contents: read
+  id-token: write # lets the job ask GitHub for its OIDC token
+steps:
+  - uses: aws-actions/configure-aws-credentials@v6
+    with:
+      role-to-assume: arn:aws:iam::<account>:role/dristi-tofu-plan
+      aws-region: ap-south-1
+```
+
+Then split the power along the workflow:
+
+| Job | Role | May |
+|---|---|---|
+| plan (pull requests) | `dristi-tofu-plan` | read everything, read the state, write only the lock object |
+| apply-staging | `dristi-tofu-apply` in the staging account | change staging |
+| apply-prod | `dristi-tofu-apply` in the production account, trusted only for `environment:prod` | change production, after approval |
+
+A pull request from a branch, even a malicious one, can run the plan job but can never get the apply role, since AWS only trusts the apply role for jobs in the `prod` environment, which only runs after merge and approval. Nobody's laptop needs production credentials at all; the break-glass role for emergencies is separate, and its use is an incident.
+
+<Think id="pf-s40-think-plan-role" prompt="The plan role can read everything. Why is that still a risk, and what does it see that a normal reader might not?" revealLabel="Check">
+It reads the state, and the state holds secrets (S37): the database password, and anything else generated or looked up. A pull request can change the workflow file and make the plan job print whatever it can read. So the plan role sees the state only through encryption whose passphrase is not available to pull-request jobs, or pull requests from outside the team get no plan at all until someone reviews them. The plan role is read-only, not harmless.
+</Think>
+
+## 📖 Primary source
+
+The OpenTofu docs: [*Command: plan*](https://opentofu.org/docs/cli/commands/plan/) (10 minutes: `-out`, `-detailed-exitcode`, `-input`, and the warning about saved plans) and [*Command: apply*](https://opentofu.org/docs/cli/commands/apply/) (5 minutes, the part on saved plans). Then GitHub's [*Managing environments for deployment*](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-deployments/managing-environments-for-deployment), the section on required reviewers.
+
+## Hands-on
+
+<Steps>
+
+1. Build the runner image and put S39's environments in a git repository with the workflow. Run `act pull_request` with the `file://` module source and see it fail; serve the module repository over HTTP, change the sources, and run again.
+
+2. Break each check once: misformat a `.tf` file, reference a variable that doesn't exist, and make the plan fail (stop Moto). Which step fails each time? Remove `shell: bash` from `defaults` and make the plan fail again: does the step still fail?
+
+3. Merge and run `act push`. Then reproduce the stale plan with two clones. Then `tofu plan -out` again in clone `a`, and apply it: what does the new plan contain that the stale one didn't?
+
+4. Make three hand changes in Moto (a tag, an extra ingress rule, IMDSv2 off) and run `act schedule`. Which does the drift job catch? Remember S36: why not the rule?
+
+5. Add `TF_IN_AUTOMATION: 1` to the plan job's `env` and compare the output. What's gone, and why does that suit CI?
+
+6. Write the trust policy for `dristi-tofu-apply` in the production account, as JSON, with conditions on the token's `sub` claim (`repo:<gh-user>/dristi-infra:environment:prod`). Don't create it anywhere: keep it in your notes.
+
+7. List what a reviewer should look for in an infrastructure plan, in order of danger. Start with "anything under to destroy".
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="Why does the apply job download the saved plan instead of running tofu apply on the code?"
+  options={[
+    'So it makes exactly the changes the reviewer read, nothing else',
+    'Because tofu apply cannot run inside a CI job without a plan',
+    'Because downloading a plan is faster than planning again',
+  ]}
+  answer={0}
+>
+A fresh apply computes a new plan, which can differ from the reviewed one if anything changed in between. Applying the saved plan makes the reviewed changes or fails: if the state moved on, OpenTofu refuses it as stale.
+</Quiz>
+
+<Quiz
+  question="The nightly tofu plan -detailed-exitcode exits with 2. What does it mean?"
+  options={[
+    'The plan failed with an error and needs a rerun',
+    'Reality differs from the code: something changed',
+    'The state lock was held by another running job',
+  ]}
+  answer={1}
+>
+0 is no changes, 1 is an error, 2 is a plan with changes. On a schedule, with no new code, changes mean drift: someone or something changed the infrastructure outside OpenTofu.
+</Quiz>
+
+<Quiz
+  question="The plan job works on a laptop but fails in CI with Failed to download module. Most likely why?"
+  options={[
+    'CI runners cannot download anything from the network',
+    'The module needs tofu init -upgrade to be run first',
+    'The module source points at a path on the laptop',
+  ]}
+  answer={2}
+>
+A `file://` or local path source only exists on that machine. In CI, modules come from a URL the runner can reach (a git host, a registry), with credentials from secrets if needed.
+</Quiz>
+
+<Quiz
+  question="Why should only the apply-prod job, after approval, be able to get the production apply role?"
+  options={[
+    'Because OIDC tokens only work for jobs in an environment',
+    'So no pull request or laptop can change production directly',
+    'Because AWS allows only one role per account for OpenTofu',
+  ]}
+  answer={1}
+>
+If the role trusts only jobs in the `prod` environment, the only path to changing production is merge, plan, approval, apply. A branch can edit the workflow file, but it can't make AWS trust it.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s40-teachback" prompt="Explain to a teammate, in 5–6 sentences, how a change to Dristi's infrastructure gets to production now, using: pull request, plan, summary, artifact, environment approval, stale, drift, OIDC." revealLabel="Compare with a model answer">
+*Model answer:* Every change starts as a pull request, and CI plans every environment for it, posting a summary of what each plan would change for the reviewer. On merge, the plan runs again and is saved as an artifact; the apply jobs download that file and apply exactly it, staging first. Production's apply waits in the `prod` environment until someone approves it after reading the plan. If anything changed in between, the saved plan is stale and OpenTofu refuses it, so we plan and review again. Every night a plan with `-detailed-exitcode` runs against each environment, and exits 2, failing the run, if someone changed things by hand. No job holds stored keys: each gets short-lived credentials through OIDC, and only the approved production job can get the role that changes production.
+</Think>
+
+**Next:** S41, testing and policy: `tofu test` for the server module, and policy checks on the plan that catch what review misses, like the extra SSH rule from S36.
