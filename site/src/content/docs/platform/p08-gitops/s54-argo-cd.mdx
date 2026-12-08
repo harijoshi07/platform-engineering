@@ -1,0 +1,434 @@
+---
+title: 'S54 · Argo CD'
+description: "Argo CD on the hand-built cluster, pointed at S53's repository: what each component does, an Application that adopts existing objects, automated sync with prune and self-heal, and S53's four experiments again (drift, deletion, a bad image, a broken file), including the drift Argo CD can't see and the retries that held back a fix. Then app-of-apps: one hand-applied Application, everything else in git, Dristi's chart rendered by Argo CD."
+sidebar:
+  label: 'S54 · Argo CD'
+  order: 54
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈3 h">
+**install and look around** → **one Application** → **S53's experiments, again** → **app of apps**. Win: the cluster's apps are files in git, including the list of apps itself. A hand change is undone in a second, a file deleted from git is deleted from the cluster, and a bad release shows up as `Degraded`. You also know the one kind of drift Argo CD doesn't see, and why.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s54-recall-gaps" prompt="S53: the four things your CronJob got wrong, one line each." revealLabel="Check">
+A hand-added env var survived and nothing reported it. A file deleted from git stayed in the cluster. A release that couldn't pull its image was reported `Complete`. A broken file failed every run after half-applying the commit, with an error that pointed at RBAC. ([S53](../s53-gitops-from-scratch/))
+</Think>
+
+<Think id="pf-s54-recall-helm" prompt="S51: where does Helm keep a release's history, and what does helm rollback change?" revealLabel="Check">
+In Secrets in the release's namespace, one per revision (`sh.helm.release.v1.NAME.vN`). A rollback makes a new revision with an old one's values and manifest: it changes the cluster, not the files you install from. ([S51](../../p07-kubernetes/s51-packaging/))
+</Think>
+
+## The problem
+
+S53's loop got the idea right and the details wrong. Argo CD is the same idea, done properly. Its docs: "Argo CD is a declarative, GitOps continuous delivery tool for Kubernetes." And why: "Application definitions, configurations, and environments should be declarative and version controlled. Application deployment and lifecycle management should be automated, auditable, and easy to understand." Today it takes over from the CronJob, on the same repository, and you run S53's experiments again to see which gaps it closes.
+
+## Brick 1 · Install and look around
+
+Version 3.6.3, from the project's `install.yaml`, applied server-side (the CRDs are too big for client-side apply's annotation):
+
+```
+$ kubectl create namespace argocd && kubectl apply -n argocd --server-side -f up/install.yaml | awk '{print $1}' | cut -d/ -f1 | sort | uniq -c
+namespace/argocd created
+      3 clusterrolebinding.rbac.authorization.k8s.io
+      3 clusterrole.rbac.authorization.k8s.io
+      7 configmap
+      3 customresourcedefinition.apiextensions.k8s.io
+      6 deployment.apps
+      7 networkpolicy.networking.k8s.io
+      6 rolebinding.rbac.authorization.k8s.io
+      6 role.rbac.authorization.k8s.io
+      2 secret
+      9 service
+      7 serviceaccount
+      1 statefulset.apps
+$ kubectl -n argocd scale deployment argocd-dex-server --replicas=0
+deployment.apps/argocd-dex-server scaled
+$ kubectl -n argocd get pods -o wide --no-headers | awk '{print $1, $2, $3, $7}'
+argocd-application-controller-0 1/1 Running lima-k-w2
+argocd-applicationset-controller-56846db5fb-m5h9t 1/1 Running lima-k-w2
+argocd-notifications-controller-84cb67fc5d-nq6gz 1/1 Running lima-k-w2
+argocd-redis-86d4d669f7-jvs26 1/1 Running lima-k-w2
+argocd-repo-server-966c64566-k8rs7 1/1 Running lima-k-w2
+argocd-server-677c666df4-pjldz 1/1 Running lima-k-w2
+$ argocd version --client --short
+argocd: v3.6.3+b4accc4
+```
+
+Three CRDs: **Application** (a source in git, a destination in a cluster, a sync policy), **AppProject** (what a group of Applications may touch) and **ApplicationSet** (Applications from a template). And the components:
+
+| Component | Job |
+|---|---|
+| `argocd-application-controller` | the loop: compares each Application's git state with the live objects, syncs, judges health |
+| `argocd-repo-server` | clones repositories and renders manifests: plain YAML, Kustomize, Helm |
+| `argocd-redis` | a cache for rendered manifests and live state |
+| `argocd-server` | the API, the web UI and the CLI's endpoint |
+| `argocd-applicationset-controller` | makes Applications from ApplicationSets |
+| `argocd-notifications-controller` | sends messages on sync and health events |
+| `argocd-dex-server` | single sign-on; scaled to 0 here |
+
+The CLI is one binary (`argocd`, checksum checked). With `--core` it talks to the cluster through your kubeconfig instead of logging in to `argocd-server`. For the UI: `kubectl -n argocd port-forward svc/argocd-server 8080:443` on k-cp, and Lima forwards it to your Mac at `https://localhost:8080`. The user is `admin`; `argocd admin initial-password -n argocd` prints the password. Don't paste it anywhere.
+
+## Brick 2 · One Application
+
+The repository from S53 still has `apps/shop`. An Application for it, with no sync policy yet, so nothing happens by itself:
+
+```yaml
+# An Application: this path of this repository, kept in sync with this namespace.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: shop
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: git://192.168.104.1/platform.git
+    targetRevision: main
+    path: apps/shop
+  destination:
+    server: https://kubernetes.default.svc    # this cluster
+    namespace: s53
+```
+
+```
+$ kubectl apply -f m/shop-app.yaml; sleep 15; kubectl -n argocd get applications
+application.argoproj.io/shop created
+NAME   SYNC STATUS   HEALTH STATUS
+shop   OutOfSync     Healthy
+$ kubectl config set-context --current --namespace=argocd >/dev/null; argocd app get shop --core 2>&1 | sed -n '1,40p'
+Name:               argocd/shop
+Project:            default
+Server:             https://kubernetes.default.svc
+Namespace:          s53
+URL:                http://localhost:33853/applications/shop
+Source:
+- Repo:             git://192.168.104.1/platform.git
+  Target:           main
+  Path:             apps/shop
+SyncWindow:         Sync Allowed
+Sync Policy:        Manual
+Sync Status:        OutOfSync from main (c8a350d)
+Health Status:      Healthy
+
+GROUP  KIND        NAMESPACE  NAME         STATUS     HEALTH   HOOK  MESSAGE
+       ConfigMap   s53        shop-config  OutOfSync                 
+       Service     s53        shop         OutOfSync  Healthy        
+apps   Deployment  s53        shop         OutOfSync  Healthy        
+$ argocd app diff shop --core; echo exit=$?
+```
+
+- The `git://` repository works. Argo CD read commit `c8a350d`, S53's last.
+- The objects already exist (the CronJob made them), so Argo CD compares them instead of creating them. `OutOfSync` because of one line per object: a **tracking annotation**. That's how Argo CD knows an object is its own, the record S53's loop didn't have.
+- `Healthy`: the Deployment has rolled out, the Service exists.
+- The diff doesn't mention `DEBUG=1`, S53's hand-added variable. Keep that in mind.
+
+Sync once by hand, then turn on automated sync. The docs on the two options: "By default (and as a safety mechanism), automated sync will not delete resources when Argo CD detects the resource is no longer defined in Git." And: "By default, changes that are made to the live cluster will not trigger automated sync." So both are turned on explicitly:
+
+```
+$ argocd app sync shop --core 2>&1 | grep -E '^(Sync Status|Health Status|Phase|Message)'
+Sync Status:        Synced to main (c8a350d)
+Health Status:      Healthy
+Phase:              Succeeded
+Message:            successfully synced (all tasks run)
+$ kubectl -n argocd get application shop; kubectl -n s53 get deploy shop -o jsonpath='{.spec.template.spec.containers[0].env}{"\n"}'
+NAME   SYNC STATUS   HEALTH STATUS
+shop   Synced        Healthy
+[{"name":"DEBUG","value":"1"}]
+$ kubectl -n argocd patch application shop --type=merge -p '{"spec":{"syncPolicy":{"automated":{"prune":true,"selfHeal":true}}}}'
+application.argoproj.io/shop patched
+```
+
+`DEBUG` is still there after the sync. Argo CD applied git's version (with `kubectl apply`, like S53), and a field git doesn't mention isn't touched.
+
+## Brick 3 · S53's experiments, again
+
+In these transcripts, `push` is a small shell function that commits in S53's working copy, pushes, and prints the commit; `refresh` is `argocd app get shop --core --refresh`; and each `# after N s` line is a loop that waited for the Application's status to change.
+
+**1. Drift.** The same scale to 6, then another variable:
+
+```
+$ kubectl -n s53 scale deploy shop --replicas=6
+deployment.apps/shop scaled
+# replicas back to 3 after 1 s
+$ kubectl -n s53 set env deploy/shop TRACE=1 >/dev/null; sleep 20; kubectl -n s53 get deploy shop -o jsonpath='{.spec.template.spec.containers[0].env}{"\n"}'; kubectl -n argocd get application shop
+[{"name":"DEBUG","value":"1"},{"name":"TRACE","value":"1"}]
+NAME   SYNC STATUS   HEALTH STATUS
+shop   Synced        Healthy
+```
+
+- **Replicas back in 1 second.** Self-heal watches the live objects, not a cron schedule: a change to a tracked object triggers a comparison at once.
+- **`TRACE` stayed, and the app says `Synced`.** Argo CD compares what git says with what's live. Git says nothing about `env`, so there's nothing to compare. Same blind spot as S53, now with a green badge on it.
+
+The forceful fix is to sync with **replace** (`kubectl replace` instead of `apply`: the live object becomes exactly the file):
+
+```
+$ argocd app sync shop --core --replace 2>&1 | grep -E '^(Phase|Message)'; kubectl -n s53 get deploy shop -o jsonpath='{.spec.template.spec.containers[0].env}{"\n"}'
+Phase:              Succeeded
+Message:            successfully synced (all tasks run)
+```
+
+Both variables gone (the empty line is the `env` field, now absent). But a replace on every sync also throws away fields other controllers set on purpose, so it's a tool, not a default. The real fix for this kind of drift isn't in Argo CD at all: take away people's write access to the namespace, so the only way in is git (S74's RBAC).
+
+**2. Deleting from git.**
+
+```
+$ cd ~/s53/work && printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: promo2\n  namespace: s53\ndata:\n  BANNER: "spring sale"\n' > apps/shop/promo2.yaml && git add apps/shop/promo2.yaml && cd ~/s54 && push 'shop: spring promo'
+40fb2c3 shop: spring promo
+# after 183 s: Synced Healthy 40fb2c326921789
+$ kubectl -n s53 get cm
+NAME               DATA   AGE
+kube-root-ca.crt   1      17m
+promo              1      14m
+promo2             1      1s
+shop-config        1      16m
+$ cd ~/s53/work && git rm --quiet apps/shop/promo2.yaml && cd ~/s54 && push 'shop: spring promo over'
+362c602 shop: spring promo over
+# after 207 s: Synced Healthy 362c602bef5a555
+$ kubectl -n s53 get cm
+NAME               DATA   AGE
+kube-root-ca.crt   1      21m
+promo              1      17m
+shop-config        1      20m
+```
+
+- `promo2` was created, then deleted when its file left git. That's prune.
+- `promo`, from S53, is still there. Argo CD never created it, so it has no tracking annotation, and Argo CD leaves it alone. (An AppProject can report such **orphaned resources**.)
+- 183 and 207 seconds from push to sync. The FAQ: "By default, Argo CD checks (polls) Git repositories every 3 minutes to detect changes. This default interval is calculated as 120 seconds + up to 60 seconds of jitter". For the next experiments I asked for a refresh right after each push (`argocd app get --refresh`), which is what a webhook from the git server does. `git daemon` can't send one; GitHub, GitLab and Gitea can.
+
+**3. A bad release.** First a real improvement, so the Deployment gives up on a stuck rollout after 60 s instead of 10 minutes (S47's `ProgressDeadlineExceeded`). Then the bad tag:
+
+```
+$ cd ~/s53/work && sed -i 's/^  replicas: 3/  replicas: 3\n  progressDeadlineSeconds: 60/' apps/shop/deployment.yaml && cd ~/s54 && push 'shop: give up on a rollout after 60 s' && refresh
+adf8ba2 shop: give up on a rollout after 60 s
+# after 2 s: Synced Healthy adf8ba28ce4734b
+$ cd ~/s53/work && sed -i 's/busybox:1.37.0/busybox:1.99.9/' apps/shop/deployment.yaml && cd ~/s54 && push 'shop: new busybox' && refresh
+547259d shop: new busybox
+# after 1 s: Synced Progressing 547259d6fb4
+# after 60 s: Synced Degraded 547259d6fb4fcb
+$ argocd app get shop --core | sed -n '/^GROUP/,$p'
+GROUP  KIND        NAMESPACE  NAME         STATUS  HEALTH    HOOK  MESSAGE
+       ConfigMap   s53        shop-config  Synced                  configmap/shop-config unchanged
+       Service     s53        shop         Synced  Healthy         service/shop unchanged
+apps   Deployment  s53        shop         Synced  Degraded        deployment.apps/shop configured
+$ cd ~/s53/work && git revert --no-edit HEAD >/dev/null && git push --quiet origin main && cd ~/s54 && refresh
+# after 3 s: Synced Healthy 0749ce1cdfe2e48
+```
+
+- `Progressing` a second after the push, `Degraded` exactly when the rollout deadline passed. Argo CD knows what healthy means for a Deployment (it has rolled out), so a failed release is visible on the Application, in the UI and to notifications. S53's job said `Complete`.
+- The revert put it back in 3 seconds. The rollback is a commit, as in S53.
+
+**4. A broken file**, with a good change in the same commit:
+
+```
+$ cd ~/s53/work && printf 'apiVersion: v1\nkind: ConfigMapp\nmetadata:\n  name: typo\n  namespace: s53\n' > apps/shop/typo.yaml && sed -i 's/hello again/hello once more/' apps/shop/configmap.yaml && git add -A && cd ~/s54 && push 'shop: new greeting (and a typo)' && refresh
+42ba469 shop: new greeting (and a typo)
+$ kubectl -n argocd get application shop; kubectl -n argocd get application shop -o jsonpath='{range .status.conditions[*]}{.type}: {.message}{"\n"}{end}' | cut -c1-220
+NAME   SYNC STATUS   HEALTH STATUS
+shop   OutOfSync     Healthy
+$ kubectl -n s53 get cm shop-config -o jsonpath='{.data.GREETING}{"\n"}'
+hello again
+$ cd ~/s53/work && git rm --quiet apps/shop/typo.yaml && cd ~/s54 && push 'shop: drop the typo' && refresh
+fe4fe12 shop: drop the typo
+# after 293 s: Synced Healthy fe4fe122fb99efd
+$ kubectl -n s53 get cm shop-config -o jsonpath='{.data.GREETING}{"\n"}'
+hello once more
+```
+
+- **Nothing applied**: the greeting stayed `hello again` until the commit without the typo. Argo CD checks every object in a sync before applying any, and one invalid object fails the whole sync. S53 applied half.
+- The error is about the typo this time, in the controller's log:
+
+```
+$ kubectl -n argocd logs argocd-application-controller-0 --since=40m | grep '^{' | jq -r 'select(.msg | test("^Updating operation state.*ConfigMapp")) | .time' | while read ts; do s=$(date -d $ts +%s); echo "+$(( s - ${first:=$s} )) s  sync of 42ba469 failed"; done
++0 s  sync of 42ba469 failed
++10 s  sync of 42ba469 failed
++30 s  sync of 42ba469 failed
++70 s  sync of 42ba469 failed
++150 s  sync of 42ba469 failed
++310 s  sync of 42ba469 failed
+$ kubectl -n argocd logs argocd-application-controller-0 --since=40m | grep '^{' | jq -r 'select(.msg | test("ConfigMapp")) | .msg' | grep -o "'one or more.*found'" | sort -u
+'one or more synchronization tasks are not valid: ConfigMapp "" not found'
+```
+
+- Argo CD **retried** the failed sync, waiting 10, 20, 40, 80, then 160 seconds. The docs describe retry as something you configure in `syncPolicy.retry`; this Application didn't, so in this version automated sync retries anyway. The cost showed up: the fixed commit waited behind the retries and synced 293 s after its push. Set `retry` yourself, with a short limit, so the behaviour is in git and not a default.
+
+| S53's CronJob | Argo CD |
+|---|---|
+| scale by hand: undone within a minute | undone in 1 s (self-heal) |
+| env added by hand: kept, unreported | kept, reported `Synced` (fix: no write access; replace if you must) |
+| file deleted from git: object stays | deleted (prune); objects it never created are left alone |
+| bad image: job `Complete` | `Degraded` when the rollout deadline passes |
+| broken file: half applied, fails every minute | nothing applied, retried with backoff |
+| up to a minute | up to 3 min polling, or seconds with a webhook |
+
+## Brick 4 · App of apps
+
+So far the Application itself was applied by hand. That's one more thing that lives in a shell history. The fix is the same as for everything else: put Applications in git, and have **one** Application that syncs the directory they're in. Its children are synced by their own Applications.
+
+Two files in `argocd/` in the repository: S53's shop Application with its sync policy, and one for Dristi that points at S52's chart, also now in the repository (with the lab stand-in values from S51 as `values-lab.yaml`):
+
+```yaml
+# Argo CD renders the chart itself (helm template) and applies the result. No Helm release.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: dristi
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: git://192.168.104.1/platform.git
+    targetRevision: main
+    path: charts/dristi
+    helm:
+      releaseName: dristi
+      valueFiles: [values-lab.yaml]
+  destination: {server: https://kubernetes.default.svc, namespace: dristi-lab}
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+```
+
+The root, the only Application anyone applies by hand:
+
+```yaml
+# The only Application applied by hand. Everything else is a file in argocd/ in git.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: root
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: git://192.168.104.1/platform.git
+    targetRevision: main
+    path: argocd
+  destination: {server: https://kubernetes.default.svc, namespace: argocd}
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+```
+
+The CronJob retires, and so does Dristi's Helm release (its Secret `dristi-env` was made outside the chart, so it stays):
+
+```
+$ kubectl delete namespace gitops; helm uninstall dristi -n dristi-lab
+namespace "gitops" deleted
+release "dristi" uninstalled
+$ cd ~/s53/work && git add -A && git commit --quiet -m 'argocd: apps as files; dristi chart' && git push --quiet origin main && git ls-files | grep -v '^charts/dristi/templates' ; cd ~/s54
+apps/shop/configmap.yaml
+apps/shop/deployment.yaml
+apps/shop/service.yaml
+argocd/dristi.yaml
+argocd/shop.yaml
+charts/dristi/Chart.yaml
+charts/dristi/values-lab.yaml
+charts/dristi/values.yaml
+$ kubectl apply -f m/root-app.yaml
+application.argoproj.io/root created
+# dristi Healthy after 12 s
+$ kubectl -n argocd get applications
+NAME     SYNC STATUS   HEALTH STATUS
+dristi   Synced        Healthy
+root     Synced        Healthy
+shop     Synced        Healthy
+$ kubectl -n dristi-lab get pods,pdb; helm list -A
+NAME                          READY   STATUS    RESTARTS   AGE
+pod/dristi-85b66bb576-g92nf   1/1     Running   0          9s
+pod/dristi-85b66bb576-mfdhl   1/1     Running   0          9s
+
+NAME                                MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+poddisruptionbudget.policy/dristi   1               N/A               1                     9s
+NAME	NAMESPACE	REVISION	UPDATED	STATUS	CHART	APP VERSION
+$ kubectl -n dristi-lab get deploy dristi -o jsonpath='{.metadata.annotations.argocd\.argoproj\.io/tracking-id}{"\n"}'
+dristi:apps/Deployment:dristi-lab/dristi
+```
+
+- Three Applications from one `kubectl apply`. Adding an app to the cluster is now a pull request that adds a file to `argocd/`.
+- Dristi Healthy 12 s after the root, with its PodDisruptionBudget. `helm list` is empty: Argo CD runs `helm template` in the repo server and applies the result, so there's no Helm release. History is git's and Argo CD's, not Helm's. The pods' hash, `85b66bb576`, is the same as under Helm in S52: the same chart and values render the same template.
+
+One thing to know before trusting it with more:
+
+```
+$ kubectl get clusterrole argocd-application-controller -o jsonpath='{.rules}{"\n"}'
+[{"apiGroups":["*"],"resources":["*"],"verbs":["*"]},{"nonResourceURLs":["*"],"verbs":["*"]}]
+```
+
+The application controller can do anything to anything in the cluster. S53's applier could edit one namespace. With Argo CD, the limits are in **AppProjects**: which repositories, which destination namespaces, which kinds. Everything here is in the `default` project, which allows everything. S55 splits it up.
+
+## Do it yourself
+
+<Steps>
+
+1. Install Argo CD 3.6.3 as above, open the UI through the port-forward, and find each experiment in the Application's history and events.
+2. Point the shop Application at your S53 repository and repeat the drift experiment. Then try `argocd app diff shop --core` while `TRACE` is set. Explain why the diff is empty.
+3. Add `syncPolicy.retry` with `limit: 2` and a 5 s base to the shop Application **in git**, push a broken file, and time how long the fix takes now.
+4. Add an AppProject `apps` that allows only your repository and only the namespaces `s53` and `dristi-lab`, move both child Applications into it, and try to deploy something to `default` from it. What does Argo CD say?
+5. Delete the shop Application with `kubectl -n argocd delete application shop`. What happens to the Deployment? Then look up the `resources-finalizer.argocd.argoproj.io` finalizer and decide whether you want it.
+6. Find what in `argocd/` you'd change to deploy a second copy of shop to a namespace `s54-staging` with 1 replica, without copying `apps/shop`. (S51's Kustomize overlays fit here; S55 does it properly.)
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="Automated sync is on, but prune is off. A ConfigMap's file is deleted from git. Argo CD:"
+  options={[
+    'Deletes the ConfigMap at the next sync, as git is the truth',
+    'Leaves it, and the app shows OutOfSync until you prune it',
+    'Recreates the file in git from the live ConfigMap object',
+  ]}
+  answer={1}
+>
+Pruning is off by default "as a safety mechanism". The object is reported as needing pruning; a manual sync with prune, or `prune: true`, deletes it.
+</Quiz>
+
+<Quiz
+  question="Self-heal is on. Someone adds an env var by hand to a Deployment whose file has no env. What happens?"
+  options={[
+    'It stays, and the app still shows Synced and Healthy',
+    'It is removed within a second, as self-heal reverts drift',
+    'The app goes OutOfSync and waits for a person to decide',
+  ]}
+  answer={0}
+>
+Argo CD compares the fields git describes. A field git doesn't mention has nothing to differ from. Replica changes are caught because `replicas` is in the file. The lasting fix is that only Argo CD can write to the namespace.
+</Quiz>
+
+<Quiz
+  question="A commit adds a bad image tag. In Argo CD the shop app shows Synced and Degraded. What does that pair mean?"
+  options={[
+    'Git and the cluster differ, and the old pods are unhealthy',
+    'The sync failed, so Argo CD marked the whole app degraded',
+    'The cluster matches git, and what git describes is broken',
+  ]}
+  answer={2}
+>
+Sync status compares git with the cluster; health judges the live objects. Synced and Degraded means Argo CD did exactly what git said, and what git said doesn't work. The fix is in git: revert.
+</Quiz>
+
+<Quiz
+  question="With app of apps, how do you add a new service to the cluster?"
+  options={[
+    'kubectl apply a new Application in the argocd namespace',
+    'Merge a pull request adding its Application to argocd/',
+    'Add its manifests to the root Application spec directly',
+  ]}
+  answer={1}
+>
+The root Application syncs the `argocd/` directory, so a new file there becomes a new Application, which syncs the service. The only hand-applied object is the root.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s54-teachback" prompt="Explain to a teammate, in 5–6 sentences, what Argo CD does that S53's CronJob didn't, the one kind of drift it doesn't catch, and how app of apps works." revealLabel="Compare with a model answer">
+*Model answer:* Argo CD's application controller compares each Application's manifests from git, rendered by the repo server (plain YAML, Kustomize or Helm), with the live objects, and tracks what it created with an annotation. That record lets it prune objects whose files leave git, and with self-heal it undoes a change to a tracked field within a second instead of at the next cron run. It also judges health, so a release that can't roll out shows as Degraded, and it validates a whole commit before applying any of it, retrying a failed sync with backoff. What it doesn't catch is a field git never mentions, like an env var added by hand: there's nothing to compare it with, so the app stays Synced; the answer is to take away everyone else's write access. App of apps puts the Applications themselves in git: one root Application syncs a directory of Application files, so adding a service is a pull request. And because the controller can change anything in the cluster, AppProjects are where you limit what each set of apps may touch.
+</Think>
+
+**Next:** S55, environments and promotion: dev, staging and prod from one repository, AppProjects that keep them apart, and a change that moves from one to the next by pull request.
