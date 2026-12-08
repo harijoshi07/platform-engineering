@@ -1,0 +1,414 @@
+---
+title: 'S60 · Prometheus and PromQL'
+description: "Prometheus scraping by discovery (any pod that asks, by annotation), on a volume with three days of data. Then PromQL on notes: instant and range vectors, rate and increase checked by hand, why a 10 s window returns nothing, a counter reset made on purpose, error ratios, percentiles from histogram_quantile against S59's hand calculation, and where the cluster's 2,097 series come from."
+sidebar:
+  label: 'S60 · Prometheus and PromQL'
+  order: 60
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈3 h">
+**scrape by discovery** → **vectors** → **rate and increase** → **resets, ratios, percentiles** → **cardinality**. Win: Prometheus finds anything that asks to be scraped. You can answer "how many requests a second, what share failed, how slow is the slowest 5%" in one line of PromQL, and check each answer against the raw samples.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s60-recall-s59" prompt="S59: from a counter read twice, 10 s apart (41 then 62), what's the rate? And from buckets le=0.25 → 179 and le=0.5 → 201, what's the 90th percentile of 201 requests?" revealLabel="Check">
+(62 − 41) / 10 = 2.1 a second. The 90th percentile is the 180.9th request, inside the 0.25–0.5 bucket, which holds 22: 0.25 + (180.9 − 179) / 22 × 0.25 ≈ 272 ms, an estimate that assumes the 22 are spread evenly. ([S59](../s59-metrics-the-model/))
+</Think>
+
+<Think id="pf-s60-recall-s48" prompt="S48 and S50: what do kube-proxy and the gateway each need from the cluster to know where pods are, and what does that have in common with how Prometheus finds targets?" revealLabel="Check">
+Both watch the API server: kube-proxy watches EndpointSlices to program Service IPs; Traefik watches Gateway API objects and endpoints. Prometheus does the same with `kubernetes_sd_configs`: it watches pods and turns each into a target, so a new pod is scraped without anyone editing a list. ([S48](../../p07-kubernetes/s48-cluster-networking/), [S50](../../p07-kubernetes/s50-getting-traffic-in/))
+</Think>
+
+## The problem
+
+S59 did by hand what Prometheus is for: reading counters twice and subtracting, interpolating inside buckets. Its own description: "Prometheus collects and stores its metrics as time series data, i.e. metrics information is stored with the timestamp at which it was recorded, alongside optional key-value pairs called labels." Today it scrapes notes and the exporter by itself, and PromQL, its query language, does the arithmetic.
+
+## Brick 1 · Scrape by discovery
+
+S56's Prometheus knew one thing: Traefik's pods. Listing every target by hand doesn't survive the first rollout, so the second version asks the API server for **every pod**, and keeps those that ask to be scraped with an annotation:
+
+```yaml
+# Prometheus, second version: finds anything annotated for scraping, keeps three days on a volume.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: prometheus, namespace: monitoring}
+---
+# Discovery across every namespace now: list and watch pods, nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: prometheus-discovery}
+rules:
+  - {apiGroups: [""], resources: [pods], verbs: [get, list, watch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: prometheus-discovery}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: prometheus-discovery}
+subjects: [{kind: ServiceAccount, name: prometheus, namespace: monitoring}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: prometheus, namespace: monitoring}
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+    scrape_configs:
+      - job_name: prometheus                 # itself
+        static_configs: [{targets: ["localhost:9090"]}]
+
+      - job_name: traefik                    # as in S56, every 5 s for the canary analysis
+        scrape_interval: 5s
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces: {names: [traefik]}
+        relabel_configs:
+          - {source_labels: [__meta_kubernetes_pod_container_port_name], regex: web, action: keep}
+          - {source_labels: [__meta_kubernetes_pod_ip], target_label: __address__, replacement: "$1:8080"}
+          - {source_labels: [__meta_kubernetes_pod_name], target_label: pod}
+
+      - job_name: pods                       # any pod that asks: prometheus.io/scrape: "true"
+        kubernetes_sd_configs: [{role: pod}]
+        relabel_configs:
+          - {source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape], regex: "true", action: keep}
+          - {source_labels: [__meta_kubernetes_pod_phase], regex: Running, action: keep}
+          - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            regex: "(.+);(.+)"
+            target_label: __address__
+            replacement: "$1:$2"
+          - {source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path], regex: "(.+)", target_label: __metrics_path__}
+          - {source_labels: [__meta_kubernetes_namespace], target_label: namespace}
+          - {source_labels: [__meta_kubernetes_pod_name], target_label: pod}
+          - {source_labels: [__meta_kubernetes_pod_label_app], target_label: app}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: prometheus, namespace: monitoring}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources: {requests: {storage: 4Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: prometheus, namespace: monitoring}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}               # one writer for the volume
+  selector: {matchLabels: {app: prometheus}}
+  template:
+    metadata: {labels: {app: prometheus}}
+    spec:
+      serviceAccountName: prometheus
+      securityContext: {fsGroup: 65534}
+      containers:
+        - name: prometheus
+          image: docker.io/prom/prometheus:v3.16.0
+          args: [--config.file=/etc/prometheus/prometheus.yml, --storage.tsdb.path=/prometheus,
+                 --storage.tsdb.retention.time=3d, --web.enable-lifecycle]
+          ports: [{containerPort: 9090}]
+          readinessProbe:
+            httpGet: {path: /-/ready, port: 9090}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 768Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/prometheus}
+            - {name: data, mountPath: /prometheus}
+      volumes:
+        - {name: config, configMap: {name: prometheus}}
+        - {name: data, persistentVolumeClaim: {claimName: prometheus}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: prometheus, namespace: monitoring}
+spec:
+  selector: {app: prometheus}
+  ports: [{port: 9090, targetPort: 9090}]
+```
+
+- `prometheus.io/scrape: "true"`, `prometheus.io/port`, `prometheus.io/path`: a convention, not a Kubernetes or Prometheus standard, but common enough that many projects' manifests carry it. The other common way is the Prometheus Operator's `ServiceMonitor` and `PodMonitor` objects; same idea, as CRDs.
+- Relabelling turns pod metadata into the address to scrape and into labels on every series: `namespace`, `pod`, `app`. A label added here is a label on every series of that target, so choose them the way S58 chose Loki's.
+- A volume and `--storage.tsdb.retention.time=3d`: S63's alerts look back hours, and S56's `emptyDir` lost everything at each restart. The ClusterRole replaces S56's Role in `traefik`: still only pods, but in every namespace.
+
+Apply, annotate notes by pull request, and the exporter by hand:
+
+```
+$ kubectl apply -f m/prometheus.yaml && kubectl -n monitoring delete role prometheus-discovery -n traefik --ignore-not-found && kubectl -n traefik delete rolebinding prometheus-discovery --ignore-not-found && kubectl -n monitoring rollout status deploy/prometheus --timeout=240s | tail -1
+serviceaccount/prometheus unchanged
+clusterrole.rbac.authorization.k8s.io/prometheus-discovery created
+clusterrolebinding.rbac.authorization.k8s.io/prometheus-discovery created
+configmap/prometheus configured
+persistentvolumeclaim/prometheus created
+deployment.apps/prometheus configured
+service/prometheus unchanged
+role.rbac.authorization.k8s.io "prometheus-discovery" deleted from traefik namespace
+rolebinding.rbac.authorization.k8s.io "prometheus-discovery" deleted from traefik namespace
+deployment "prometheus" successfully rolled out
+```
+
+```
+$ git diff | grep -E '^[-+] ' && ship notes-scrape 'notes: ask Prometheus to scrape it'
++      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "8080"}   # S60's pods job
+#18 merged: notes: ask Prometheus to scrape it
+$ kubectl -n monitoring patch deploy gitea-exporter --type merge -p '{"spec":{"template":{"metadata":{"annotations":{"prometheus.io/scrape":"true","prometheus.io/port":"9101"}}}}}' && kubectl -n monitoring rollout status deploy/gitea-exporter --timeout=120s | tail -1
+deployment.apps/gitea-exporter patched
+deployment "gitea-exporter" successfully rolled out
+```
+
+All the targets, and how many samples each gave in its last scrape. A helper, `pq`, runs `promtool query instant` inside the Prometheus pod:
+
+```
+$ pq 'up'
+up{app="webhook", instance="10.200.0.74:9402", job="pods", namespace="cert-manager", pod="cert-manager-webhook-58fc97f776-98xf8"} => 1 @[1796713840.344]
+up{app="cainjector", instance="10.200.0.67:9402", job="pods", namespace="cert-manager", pod="cert-manager-cainjector-b7d8cdb95-tdk97"} => 1 @[1796713840.344]
+up{instance="localhost:9090", job="prometheus"} => 1 @[1796713840.344]
+up{instance="10.200.0.99:8080", job="traefik", pod="traefik-5b7bf46777-mhdt8"} => 1 @[1796713840.344]
+up{instance="10.200.1.134:8080", job="traefik", pod="traefik-5b7bf46777-dmn8q"} => 1 @[1796713840.344]
+up{app="notes", instance="10.200.0.104:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-dpdqz"} => 1 @[1796713840.344]
+up{app="cert-manager", instance="10.200.0.73:9402", job="pods", namespace="cert-manager", pod="cert-manager-64497b768f-vdw8g"} => 1 @[1796713840.344]
+up{app="gitea-exporter", instance="10.200.1.145:9101", job="pods", namespace="monitoring", pod="gitea-exporter-76b46ccf-bkcgp"} => 1 @[1796713840.344]
+up{app="notes", instance="10.200.1.146:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-srkkm"} => 1 @[1796713840.344]
+$ pq 'scrape_samples_scraped'
+scrape_samples_scraped{app="webhook", instance="10.200.0.74:9402", job="pods", namespace="cert-manager", pod="cert-manager-webhook-58fc97f776-98xf8"} => 246 @[1796713840.46]
+scrape_samples_scraped{app="cainjector", instance="10.200.0.67:9402", job="pods", namespace="cert-manager", pod="cert-manager-cainjector-b7d8cdb95-tdk97"} => 508 @[1796713840.46]
+scrape_samples_scraped{instance="localhost:9090", job="prometheus"} => 785 @[1796713840.46]
+scrape_samples_scraped{instance="10.200.0.99:8080", job="traefik", pod="traefik-5b7bf46777-mhdt8"} => 140 @[1796713840.46]
+scrape_samples_scraped{instance="10.200.1.134:8080", job="traefik", pod="traefik-5b7bf46777-dmn8q"} => 130 @[1796713840.46]
+scrape_samples_scraped{app="notes", instance="10.200.0.104:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-dpdqz"} => 62 @[1796713840.46]
+scrape_samples_scraped{app="cert-manager", instance="10.200.0.73:9402", job="pods", namespace="cert-manager", pod="cert-manager-64497b768f-vdw8g"} => 93 @[1796713840.46]
+scrape_samples_scraped{app="gitea-exporter", instance="10.200.1.145:9101", job="pods", namespace="monitoring", pod="gitea-exporter-76b46ccf-bkcgp"} => 3 @[1796713840.46]
+scrape_samples_scraped{app="notes", instance="10.200.1.146:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-srkkm"} => 62 @[1796713840.46]
+```
+
+- `up` is Prometheus' own series: 1 if the last scrape worked, 0 if not. It exists for every target, so "a target is down" is one query.
+- cert-manager's three pods appeared without anyone touching them: its manifests already carry the annotation.
+- notes gives 62 samples a scrape, the exporter 3, Prometheus itself 785.
+
+## Brick 2 · Vectors
+
+Every expression evaluates to one of a few types. The docs: an **instant vector** is "a set of time series containing a single sample for each time series, all sharing the same timestamp"; a **range vector** is "a set of time series containing a range of data points over time for each time series".
+
+A selector with no range is an instant vector: the latest value of each matching series.
+
+```
+$ pq 'notes_http_requests_total'
+notes_http_requests_total{app="notes", code="200", instance="10.200.0.104:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-dpdqz", route="/api/notes/{id}"} => 604
+notes_http_requests_total{app="notes", code="500", instance="10.200.0.104:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-dpdqz", route="/api/notes/{id}"} => 10
+notes_http_requests_total{app="notes", code="200", instance="10.200.1.146:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-srkkm", route="/api/notes/{id}"} => 594
+notes_http_requests_total{app="notes", code="500", instance="10.200.1.146:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-srkkm", route="/api/notes/{id}"} => 12
+```
+
+Four series: two pods × two codes. Each carries the labels from the code (`route`, `code`) and from discovery (`namespace`, `pod`, `app`, `instance`, `job`).
+
+`[1m]` makes it a range vector: every sample in the last minute.
+
+```
+$ pq 'notes_http_requests_total{code="200"}[1m]'
+notes_http_requests_total{app="notes", code="200", instance="10.200.0.104:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-dpdqz", route="/api/notes/{id}"} =>
+517
+547
+578
+604
+notes_http_requests_total{app="notes", code="200", instance="10.200.1.146:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-srkkm", route="/api/notes/{id}"} =>
+506
+534
+565
+594
+```
+
+Four samples each, 15 s apart: the scrape interval. These raw numbers are what every function below works on.
+
+## Brick 3 · rate and increase
+
+The docs: "`rate(v range-vector)` calculates the per-second average rate of increase of the time series in the range vector. Breaks in monotonicity (such as counter resets due to target restarts) are automatically adjusted for. Also, the calculation extrapolates to the ends of the time range".
+
+```
+$ pq 'rate(notes_http_requests_total{code="200"}[1m])'
+{app="notes", code="200", instance="10.200.0.104:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-dpdqz", route="/api/notes/{id}"} => 1.9333333333333331
+{app="notes", code="200", instance="10.200.1.146:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-srkkm", route="/api/notes/{id}"} => 1.9555555555555553
+$ pq 'sum(rate(notes_http_requests_total[1m]))'
+{} => 3.9777777777777774
+$ pq 'increase(notes_http_requests_total{code="200"}[1m])'
+{app="notes", code="200", instance="10.200.0.104:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-dpdqz", route="/api/notes/{id}"} => 116
+{app="notes", code="200", instance="10.200.1.146:8080", job="pods", namespace="notes", pod="notes-b7c98fd8c-srkkm", route="/api/notes/{id}"} => 117.33333333333333
+$ pq 'rate(notes_http_requests_total[10s])'
+```
+
+- **By hand**, from the samples above: (604 − 517) / 45 s = 1.933 a second. Same answer. The first and last samples are 45 s apart, not 60, and the extrapolation stretches what they show to the whole minute.
+- **`sum`** removes the labels it isn't told to keep: 3.98 requests a second for the service, both codes, both pods: a little under the 5 the load generator aims for.
+- **`increase`** is the same thing in requests per window. For the second pod it's 117.33, a third of a request. The docs: "The increase is extrapolated to cover the full time range … so that it is possible to get a non-integer result even if a counter increases only by integer increments". It's `rate × 60`: 594 − 506 = 88 requests in 45 s, scaled to 60. The first pod's 116 is whole only by luck: 87 × 60 / 45.
+- **`[10s]` returns nothing.** With a 15 s scrape, a 10 s window holds at most one sample, and a rate needs two. Make windows at least a few scrape intervals long; four is a common rule.
+- **`irate`** uses only the last two samples. The docs: "irate should only be used when graphing volatile, fast-moving counters. Use rate for alerts and slow-moving counters".
+
+## Brick 4 · Resets, ratios, percentiles
+
+**A reset, on purpose.** Stop one notes container on its node; the kubelet restarts it in the same pod, so the same series continues, from zero:
+
+```
+$ sudo crictl stop 8b6ab2a3a5e16   # on k-w1: the notes container of notes-b7c98fd8c-dpdqz
+8b6ab2a3a5e16
+```
+
+```
+$ kubectl -n notes get pod notes-b7c98fd8c-dpdqz -o custom-columns=NAME:.metadata.name,RESTARTS:.status.containerStatuses[0].restartCount
+NAME                    RESTARTS
+notes-b7c98fd8c-dpdqz   1
+$ pq 'notes_http_requests_total{code="200", pod="notes-b7c98fd8c-dpdqz"}[2m]'
+notes_http_requests_total{code="200", pod="notes-b7c98fd8c-dpdqz"} =>
+578
+604
+631
+0
+28
+60
+89
+121
+$ pq 'resets(notes_http_requests_total{code="200"}[5m])'
+{code="200", pod="notes-b7c98fd8c-dpdqz"} => 1
+{code="200", pod="notes-b7c98fd8c-srkkm"} => 0
+$ pq 'rate(notes_http_requests_total{code="200"}[2m])'
+{code="200", pod="notes-b7c98fd8c-dpdqz"} => 1.658817472877381
+{code="200", pod="notes-b7c98fd8c-srkkm"} => 2.0401742728304084
+```
+
+The counter went 631, then 0 (the restarted process exporting its zeros, S59), then up again. `resets()` counted it. `rate()` treated the drop as a restart and counted 631 → 0 → 121 as continued growth, so the pod's rate is still sensible: (631 − 578) + 121 = 174 requests in 105 s, extrapolated a little, 1.66 a second, a bit lower than the other pod because it was down for a moment. A subtraction of last minus first, as in S59, would have said −457.
+
+**Ratios.** The share of requests that failed over five minutes:
+
+```
+$ pq 'sum(rate(notes_http_requests_total{code="500"}[5m])) / sum(rate(notes_http_requests_total[5m]))'
+{} => 0.017822471907117863
+```
+
+1.8%, with notes set to fail 2%. Divide sums of rates, never rates of different series one by one: the ratio of the service is the total failures over the total requests.
+
+**Percentiles.** `histogram_quantile` does S59's interpolation, on bucket **rates** summed across pods (`by (le)` keeps the bucket boundaries apart):
+
+```
+$ pq 'histogram_quantile(0.5, sum by (le) (rate(notes_http_request_duration_seconds_bucket[5m])))'
+{} => 0.01486205872091424
+$ pq 'histogram_quantile(0.9, sum by (le) (rate(notes_http_request_duration_seconds_bucket[5m])))'
+{} => 0.024009164054591102
+$ pq 'histogram_quantile(0.95, sum by (le) (rate(notes_http_request_duration_seconds_bucket[5m])))'
+{} => 0.27982430496089367
+$ pq 'histogram_quantile(0.99, sum by (le) (rate(notes_http_request_duration_seconds_bucket[5m])))'
+{} => 0.45606475868657737
+$ pq 'sum(rate(notes_http_request_duration_seconds_sum[5m])) / sum(rate(notes_http_request_duration_seconds_count[5m]))'
+{} => 0.030053213196560898
+```
+
+| | value | what it says |
+|---|---|---|
+| 50% | 14.9 ms | the fast group (5–20 ms) |
+| 90% | 24.0 ms | still the fast group |
+| 95% | 280 ms | in the 250–500 ms bucket: the 5% slow requests start here |
+| 99% | 456 ms | real value 305–320 ms (300 ms plus 5–20), overestimated by interpolation in a wide bucket |
+| average | 30 ms | none of the requests |
+
+The 95th sits right at the boundary because notes makes exactly 5% of requests slow. The 99th is 140 ms too high, for the same reason S59's hand calculation was 40 ms too low: inside a bucket only the count is known.
+
+<Think id="pf-s60-think-sum" prompt="Why sum the bucket rates across pods before histogram_quantile, instead of computing each pod's 95th percentile and averaging them?" revealLabel="Check">
+Bucket counts add: the service's count at or under 250 ms is the sum of each pod's. Percentiles don't: the average of two pods' 95th percentiles isn't the service's 95th, especially when one pod is slower or busier. Summing the rates first gives the distribution of all requests, then one quantile of it. That's why S59 chose histograms over summaries.
+</Think>
+
+## Brick 5 · Cardinality
+
+Every series costs memory, disk and query time. How many there are, which jobs, which metric names:
+
+```
+$ pq 'count({__name__=~".+"})'
+{} => 2097
+$ pq 'sort_desc(count by (job) ({__name__=~".+"}))'
+{job="pods"} => 1004
+{job="prometheus"} => 813
+{job="traefik"} => 280
+$ pq 'topk(5, count by (__name__) ({__name__=~".+"}))'
+controller_runtime_reconcile_time_seconds_bucket => 82
+prometheus_http_requests_total => 64
+workqueue_queue_duration_seconds_bucket => 52
+workqueue_work_duration_seconds_bucket => 52
+traefik_service_request_duration_seconds_bucket => 45
+```
+
+- 2,097 series in a small lab. Prometheus itself is the biggest single target (785 samples a scrape). In the `pods` job, cert-manager's three pods give 847 of the 1,004, mostly the controller and work-queue histograms its libraries export; notes gives 62 per pod.
+- Histograms are the multiplier: notes' latency is 11 series per route per pod (9 buckets, sum, count). A `path` label instead of `route` would multiply that by every note ID ever requested.
+- The docs' guideline from S59 holds here: "try to keep the cardinality of your metrics below 10". Check `topk(…, count by (__name__) …)` after adding any label, before it ships.
+
+## Do it yourself
+
+<Steps>
+
+1. Deploy the second Prometheus and annotate notes by pull request. Find every target with `up`, then make one fail (a wrong port in the exporter's annotation) and find it.
+2. Read `[1m]` of a counter and compute its `rate` and `increase` by hand from the samples. Match Prometheus to two decimals.
+3. Try `rate(...[10s])`, `[30s]` and `[1m]` with a 15 s scrape. Which return something, and why?
+4. Stop a notes container with `crictl stop` on its node, and compare `rate` with `last - first` over the same window.
+5. Compute the service's error ratio two ways: the right way (sum then divide) and by averaging each pod's ratio. When would they differ a lot?
+6. Change notes' buckets to add `0.3` and `0.35` (a new image, side-loaded, by pull request), and compare the 99th percentile before and after.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="With a 15 s scrape interval, rate(x[10s]) returns nothing. Why?"
+  options={[
+    'A 10 s window holds at most one sample; a rate needs two',
+    'rate() needs a window of whole minutes such as [1m] or [5m]',
+    'Prometheus drops queries shorter than its retention block',
+  ]}
+  answer={0}
+>
+Two samples are the minimum for any change. Use windows several scrape intervals long.
+</Quiz>
+
+<Quiz
+  question="increase(x[1m]) returned 117.33 for a counter of whole requests. Why the fraction?"
+  options={[
+    'Prometheus stores counters as floats and rounds them later',
+    'Two pods were summed and one had a partial scrape in it',
+    'The change between samples 45 s apart is scaled to 60 s',
+  ]}
+  answer={2}
+>
+`increase` extrapolates to the full window: 88 requests in 45 s becomes 117.33 per minute.
+</Quiz>
+
+<Quiz
+  question="A pod restarts and its counter drops from 631 to 0. What does rate() over that window do?"
+  options={[
+    'Returns a large negative value for that one window',
+    'Treats the drop as a reset and keeps counting growth',
+    'Returns nothing until the window no longer has the drop',
+  ]}
+  answer={1}
+>
+"Breaks in monotonicity (such as counter resets due to target restarts) are automatically adjusted for." `resets()` counts them if you want to know.
+</Quiz>
+
+<Quiz
+  question="To get the service's 95th percentile latency from two pods' histograms, you:"
+  options={[
+    'Average each pod\'s histogram_quantile(0.95) result',
+    'Take the larger of the two pods\' 95th percentiles',
+    'Sum the bucket rates by le, then histogram_quantile',
+  ]}
+  answer={2}
+>
+Bucket counts add across pods; percentiles don't. `histogram_quantile(0.95, sum by (le) (rate(..._bucket[5m])))`.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s60-teachback" prompt="Explain to a teammate, in 5–6 sentences, how a new pod gets scraped, what rate() does with a counter (including a restart), and how to get a service's error ratio and 99th percentile latency." revealLabel="Compare with a model answer">
+*Model answer:* Prometheus watches pods through the API server and keeps those annotated `prometheus.io/scrape: "true"`, building the address from the pod IP and the port annotation and adding namespace, pod and app as labels, so a new pod is scraped within one interval with no list to edit. Each scrape stores every series' value with the time. `rate(x[5m])` takes the samples in the window and gives the per-second growth, extrapolated to the window's edges, and treats any drop as a restart rather than negative growth; `increase` is the same per window, which is why it can be fractional. The error ratio is `sum(rate(errors[5m])) / sum(rate(all[5m]))`, summing before dividing. The 99th percentile is `histogram_quantile(0.99, sum by (le) (rate(duration_bucket[5m])))`, summing bucket rates across pods first, and it's an estimate whose accuracy depends on where the bucket boundaries are. Every label value makes another series, so labels stay bounded, and `count by (__name__)` shows where the series are going.
+</Think>
+
+**Next:** S61, traces: OpenTelemetry in notes, a collector, and one request followed across Traefik, notes and a database.
