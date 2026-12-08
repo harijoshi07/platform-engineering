@@ -1,0 +1,655 @@
+---
+title: 'S56 · Canaries with metrics'
+description: "S31's canary and S33's verdict, done by the cluster: Argo Rollouts with the Gateway API plugin moves an HTTPRoute's weights step by step, asks a small Prometheus for the canary's error rate, and promotes or aborts by itself. All of it through S55's pull requests: a good release promoted in 105 s, an analysis that failed on no data, and a release failing 30% of requests aborted in 44 s, having failed 5.6% of requests rather than 30%."
+sidebar:
+  label: 'S56 · Canaries with metrics'
+  order: 56
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈3.5 h">
+**numbers to judge by** → **Argo Rollouts** → **a Rollout in git** → **a release that promotes itself** → **a release that aborts itself**. Win: a pull request merges a new version, and the cluster gives it 20% of real traffic, then 50%, measures its error rate at each step, and finishes the release or takes it back, with nobody watching. A version that fails 30% of its requests is pulled in 44 s, having failed 5.6% of all requests.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s56-recall-s31" prompt="S31 and S33: how was the canary's traffic share set, what was its error rate compared with, and why did S33's verdict need a minimum number of requests?" revealLabel="Check">
+Caddy weights: one instance of ten got the new version. Its errors were compared with the old version's over the same seconds. S33's `verdict` refused to judge below `MIN_REQ` (30) requests, because two requests with one error is "50%", and zero requests is no evidence at all. ([S31](../../p05-delivery/s31-deploy-strategies/), [S33](../../p05-delivery/s33-automatic-rollback/))
+</Think>
+
+<Think id="pf-s56-recall-s55" prompt="S55: a release with a tag that doesn't exist went to dev. How long until Argo CD reported it, and why did prod never get it?" revealLabel="Check">
+62 s: `progressDeadlineSeconds: 60`, then Degraded. Prod changes only when someone merges a promotion to prod's directory, and nobody promotes from a Degraded dev. ([S55](../s55-environments-and-promotion/))
+</Think>
+
+## The problem
+
+S55 stops a release that doesn't start. It doesn't stop one that starts, passes its readiness probe, and then fails some of its requests: Degraded never fires, because nothing about the pods is wrong. Only real traffic shows that kind of bug. S31's answer was a canary, judged by a person reading a table; S33 made a script judge it. Today the cluster does both, as part of every release.
+
+Argo Rollouts' docs: "Argo Rollouts is a Kubernetes controller and set of CRDs which provide advanced deployment capabilities such as blue-green, canary, canary analysis, experimentation, and progressive delivery features to Kubernetes." And how: it "integrates with ingress controllers and service meshes, leveraging their traffic shaping abilities to gradually shift traffic to the new version during an update. Additionally, Rollouts can query and interpret metrics from various providers to verify key KPIs and drive automated promotion or rollback during an update."
+
+So it needs three things: traffic shaping (S50's Gateway API weights), metrics (nothing collects them yet), and the controller.
+
+## Brick 1 · Numbers to judge by
+
+Traefik counts every request it sends to a backend, by status code, if you ask it to. One flag, added to S50's Deployment:
+
+```
+$ kubectl -n traefik patch deploy traefik --type json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--metrics.prometheus=true"}]' && kubectl -n traefik rollout status deploy/traefik --timeout=180s | tail -1
+deployment.apps/traefik patched
+deployment "traefik" successfully rolled out
+```
+
+The counts are on port 8080 at `/metrics`, in Prometheus' text format. Something has to collect them over time so you can ask "what share of the last 30 s of requests failed". That's **Prometheus**, which phase 9 covers properly (S59, S60). For today, the smallest one that works: one pod, no disk, scraping Traefik's pods every 5 s.
+
+```yaml
+# The smallest Prometheus that answers one question: how many requests did Traefik send each backend, and with which status?
+# S60 builds a real one. No persistent storage; six hours of data.
+apiVersion: v1
+kind: Namespace
+metadata: {name: monitoring}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: prometheus, namespace: monitoring}
+---
+# Prometheus finds Traefik's pods through the API: it may list pods in namespace traefik, nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: prometheus-discovery, namespace: traefik}
+rules:
+  - {apiGroups: [""], resources: [pods], verbs: [get, list, watch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: prometheus-discovery, namespace: traefik}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: prometheus-discovery}
+subjects: [{kind: ServiceAccount, name: prometheus, namespace: monitoring}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: prometheus, namespace: monitoring}
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 5s
+    scrape_configs:
+      - job_name: traefik
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces: {names: [traefik]}
+        relabel_configs:
+          # one target per Traefik pod (the pod lists ports 8000 and 8443; keep one), scraped on 8080
+          - {source_labels: [__meta_kubernetes_pod_container_port_name], regex: web, action: keep}
+          - {source_labels: [__meta_kubernetes_pod_ip], target_label: __address__, replacement: "$1:8080"}
+          - {source_labels: [__meta_kubernetes_pod_name], target_label: pod}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: prometheus, namespace: monitoring}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: prometheus}}
+  template:
+    metadata: {labels: {app: prometheus}}
+    spec:
+      serviceAccountName: prometheus
+      containers:
+        - name: prometheus
+          image: docker.io/prom/prometheus:v3.16.0
+          args: [--config.file=/etc/prometheus/prometheus.yml, --storage.tsdb.path=/prometheus, --storage.tsdb.retention.time=6h]
+          ports: [{containerPort: 9090}]
+          readinessProbe:
+            httpGet: {path: /-/ready, port: 9090}
+          resources:
+            requests: {cpu: 100m, memory: 200Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/prometheus}
+            - {name: data, mountPath: /prometheus}
+      volumes:
+        - {name: config, configMap: {name: prometheus}}
+        - {name: data, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: prometheus, namespace: monitoring}
+spec:
+  selector: {app: prometheus}
+  ports: [{port: 9090, targetPort: 9090}]
+```
+
+- `kubernetes_sd_configs` with `role: pod`: Prometheus asks the API server for Traefik's pods and scrapes each one, so a new Traefik pod is picked up by itself. That's why its service account may list pods in `traefik`, and nothing else.
+- The relabelling keeps one target per pod (the pod declares two ports, 8000 and 8443) and points it at port 8080.
+
+```
+$ kubectl apply -f m/prometheus.yaml && kubectl -n monitoring rollout status deploy/prometheus --timeout=240s | tail -1
+namespace/monitoring created
+serviceaccount/prometheus created
+role.rbac.authorization.k8s.io/prometheus-discovery created
+rolebinding.rbac.authorization.k8s.io/prometheus-discovery created
+configmap/prometheus created
+deployment.apps/prometheus created
+service/prometheus created
+deployment "prometheus" successfully rolled out
+$ kubectl -n monitoring exec deploy/prometheus -- wget -qO- 'http://localhost:9090/api/v1/query?query=up' | jq -c '.data.result[] | {pod: .metric.pod, up: .value[1]}'
+{"pod":"traefik-6b484bbcb5-682d9","up":"1"}
+{"pod":"traefik-6b484bbcb5-dnm7v","up":"1"}
+```
+
+Both Traefik pods, `up` is 1: scraped and answering.
+
+## Brick 2 · Argo Rollouts
+
+Version 1.10.2, the release's `install.yaml` (its sha256 matches the digest GitHub lists for the file), applied server-side like Argo CD's in S54:
+
+```
+$ kubectl create namespace argo-rollouts && curl -sLo install.yaml https://github.com/argoproj/argo-rollouts/releases/download/v1.10.2/install.yaml && sha256sum install.yaml | cut -c1-64
+namespace/argo-rollouts created
+b8280994791eaee7eb91c8b84450efcc6e0292fca5aafc18c1b0ebc5d18dbefe
+$ kubectl apply -n argo-rollouts --server-side -f install.yaml | sed -E 's/ serverside-applied//' | sort | awk -F/ '{print $1}' | uniq -c
+      1 clusterrolebinding.rbac.authorization.k8s.io
+      4 clusterrole.rbac.authorization.k8s.io
+      1 configmap
+      5 customresourcedefinition.apiextensions.k8s.io
+      1 deployment.apps
+      1 secret
+      1 serviceaccount
+      1 service
+$ kubectl apply -f m/rollouts-plugin.yaml && kubectl -n argo-rollouts rollout restart deploy/argo-rollouts >/dev/null && kubectl -n argo-rollouts rollout status deploy/argo-rollouts --timeout=180s | tail -1
+configmap/argo-rollouts-config configured
+clusterrole.rbac.authorization.k8s.io/argo-rollouts-httproutes created
+clusterrolebinding.rbac.authorization.k8s.io/argo-rollouts-httproutes created
+deployment "argo-rollouts" successfully rolled out
+$ kubectl -n argo-rollouts logs deploy/argo-rollouts | grep -i -E 'plugin' | sed -E 's/^time="[^"]*" //' | cut -c1-220 | head -5
+Found 2 pods, using pod/argo-rollouts-88797f77-2xssf
+level=info msg="Downloading plugin argoproj-labs/gatewayAPI from: https://github.com/argoproj-labs/rollouts-plugin-trafficrouter-gatewayapi/releases/download/v0.18.0/gatewayapi-plugin-linux-arm64"
+$ curl -sLo ~/bin/kubectl-argo-rollouts https://github.com/argoproj/argo-rollouts/releases/download/v1.10.2/kubectl-argo-rollouts-linux-arm64 && sha256sum ~/bin/kubectl-argo-rollouts | cut -c1-64 && chmod +x ~/bin/kubectl-argo-rollouts && kubectl argo rollouts version | head -1
+b2d414abbdde815f2985c26f58c8461c7949b253e4c23a83737817af34b3be70
+kubectl-argo-rollouts: v1.10.2+be8a622
+```
+
+- Five CRDs: **Rollout** (a Deployment with a release strategy), **AnalysisTemplate** and **AnalysisRun** (a question to ask a metrics provider, and one asking of it), and two this lesson doesn't use (ClusterAnalysisTemplate, Experiment).
+- One controller. It doesn't know Traefik or the Gateway API itself: traffic routers are plugins, separate binaries it downloads at startup. The Gateway API one is configured in `argo-rollouts-config` (its `sha256` is checked after the download), with permission to change HTTPRoutes, which `install.yaml` doesn't grant:
+
+```yaml
+# The Gateway API traffic router: a separate binary the controller downloads at startup and checks against sha256.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argo-rollouts-config     # the controller reads this name, in its own namespace
+  namespace: argo-rollouts
+data:
+  trafficRouterPlugins: |-
+    - name: "argoproj-labs/gatewayAPI"
+      location: "https://github.com/argoproj-labs/rollouts-plugin-trafficrouter-gatewayapi/releases/download/v0.18.0/gatewayapi-plugin-linux-arm64"
+      sha256: "bf1a49a6bc052d4f1ad68b347bd0c365895f3d10cbe95b04f0ec015a558bf44a"
+---
+# What the plugin needs: change the weights in HTTPRoutes. install.yaml doesn't grant it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: argo-rollouts-httproutes}
+rules:
+  - {apiGroups: [gateway.networking.k8s.io], resources: [httproutes], verbs: [get, list, watch, patch, update]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: argo-rollouts-httproutes}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: argo-rollouts-httproutes}
+subjects: [{kind: ServiceAccount, name: argo-rollouts, namespace: argo-rollouts}]
+```
+
+One line was cut from the apply output above: a warning that `argo-rollouts-config` had no `last-applied-configuration` annotation. `install.yaml` already contains an empty one, made server-side; `kubectl apply` patched it in. The download took 53 s, and the controller downloads before it starts its work. A cluster that can't reach GitHub needs the binary from somewhere else (the plugin's docs show an init container that copies it from an image).
+
+The CLI is a kubectl plugin, `kubectl argo rollouts`, also checked against GitHub's digest.
+
+## Brick 3 · A Rollout in git
+
+A new app, `web`, in its own namespace, released like everything since S55: files in Gitea, a pull request, Chihiro's approval. It's busybox again, with a CGI script that answers `web VERSION` and fails `ERROR_PCT` percent of requests with a 500. That lets you ship a bug on purpose.
+
+The Rollout. Everything above `strategy` is a Deployment's spec:
+
+```yaml
+# A Rollout is a Deployment with a release strategy. Same selector and template; the strategy is new.
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: web
+spec:
+  replicas: 4
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      containers:
+        - name: web
+          image: docker.io/library/busybox:1.37.0
+          env:
+            - {name: VERSION, value: v1}
+            - {name: ERROR_PCT, value: "0"}      # the share of requests this version fails, for the lab
+          command: [sh, -c]
+          args:
+            - |
+              mkdir -p /www/cgi-bin && echo ok > /www/index.html
+              cat > /www/cgi-bin/hi <<END
+              #!/bin/sh
+              if [ \$((\$(od -An -N2 -tu2 /dev/urandom) % 100)) -lt $ERROR_PCT ]; then
+                printf 'HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n\r\nweb $VERSION failed\n'
+              else
+                printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nweb $VERSION\n'
+              fi
+              END
+              chmod +x /www/cgi-bin/hi
+              httpd -f -p 8080 -h /www &
+              trap 'kill $!; exit 0' TERM
+              wait
+          readinessProbe:
+            httpGet: {path: /, port: 8080}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 10m, memory: 8Mi}
+  strategy:
+    canary:
+      stableService: web-stable          # Rollouts points this at the old pods
+      canaryService: web-canary          # and this at the new ones
+      trafficRouting:
+        plugins:
+          argoproj-labs/gatewayAPI:
+            httpRoute: web               # whose two weights it sets at each step
+            namespace: web
+      steps:
+        - setWeight: 20
+        - analysis:
+            templates: [{templateName: error-rate}]
+        - setWeight: 50
+        - analysis:
+            templates: [{templateName: error-rate}]
+```
+
+The strategy, in order: send 20% of requests to the new version, run the analysis, 50%, the analysis again, then everyone. The docs on inline analysis: "an AnalysisRun is started when the step is reached, and blocks the rollout until the run is completed. The success or failure of the analysis run decides if the rollout will proceed to the next step, or abort the rollout completely."
+
+How the traffic is split. Two Services with the same selector, and one HTTPRoute that sends to both by weight:
+
+```yaml
+# Two Services with the same selector. Rollouts adds rollouts-pod-template-hash to each, so they split old from new.
+apiVersion: v1
+kind: Service
+metadata: {name: web-stable}
+spec:
+  selector: {app: web}
+  ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web-canary}
+spec:
+  selector: {app: web}
+  ports: [{port: 80, targetPort: 8080}]
+```
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: web}
+spec:
+  parentRefs:
+    - {name: main, namespace: traefik, sectionName: http}
+  hostnames: [web.lab.test]
+  rules:
+    - backendRefs:                       # Rollouts owns these weights during a release
+        - {name: web-stable, port: 80, weight: 100}
+        - {name: web-canary, port: 80, weight: 0}
+```
+
+During a release, Rollouts adds `rollouts-pod-template-hash` to each Service's selector, so `web-stable` selects only the old pods and `web-canary` only the new ones, and the plugin sets the route's two weights at each step. The share of requests is the weight, not the number of pods: 20% is 20% whether the canary has one pod or four.
+
+The question, asked of Prometheus:
+
+```yaml
+# Is the canary failing more than 5% of its requests? Asked of Prometheus every 10 s, 6 times.
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata: {name: error-rate}
+spec:
+  metrics:
+    - name: error-rate
+      interval: 10s
+      count: 6
+      failureLimit: 1                    # a second failed measurement fails the analysis
+      successCondition: result[0] < 0.05
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring.svc:9090
+          query: |
+            (sum(rate(traefik_service_requests_total{service=~".*-web-web-canary-.*",code=~"5.."}[30s])) or vector(0))
+            /
+            (sum(rate(traefik_service_requests_total{service=~".*-web-web-canary-.*"}[30s])) or vector(1))
+```
+
+The query is the canary's 5xx rate divided by its total rate, over 30 s. The `or vector(…)` parts keep it from returning nothing when the canary has no series yet (you'll see in brick 4 that this isn't the whole story). `result[0] < 0.05`: under 5% errors passes. Six measurements, 10 s apart; one failure is tolerated, the second fails the analysis. This is S33's `verdict` as data, minus its comparison with the old version.
+
+The Application, with the one thing Argo CD must be told:
+
+```yaml
+# web: released by Argo Rollouts. Argo CD applies git; Rollouts moves the HTTPRoute's weights during a release.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: web
+  namespace: argocd
+spec:
+  project: prod
+  source:
+    repoURL: http://gitea.gitea.svc:3000/lab/platform.git
+    targetRevision: main
+    path: apps/web
+  destination: {server: https://kubernetes.default.svc, namespace: web}
+  ignoreDifferences:                     # the weights are Rollouts' to set, not git's
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      jqPathExpressions: ['.spec.rules[].backendRefs[].weight']
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions: [CreateNamespace=true, RespectIgnoreDifferences=true]
+```
+
+The weights in `route.yaml` say 100 and 0; during a release Rollouts changes them, and with self-heal Argo CD would put them back. `ignoreDifferences` tells it to leave those fields out of the comparison; `RespectIgnoreDifferences` makes a sync leave them alone too. The plugin's own docs say the same: "Configure Argo CD to ignore the weights that the plugin writes."
+
+The pull request: these files, the Application, and `web` added to the `prod` project's destinations (S55's guard). Then a load generator, not in git, that asks for `web.lab.test` through Traefik about eight times a second and prints one line per answer.
+
+```
+$ git diff argocd/projects.yaml | grep -E '^[-+] '
++    - {server: https://kubernetes.default.svc, namespace: web}
+$ ship add-web 'web: a Rollout with canary steps and an error-rate analysis'
+#8 merged: web: a Rollout with canary steps and an error-rate analysis
+# web Healthy 5 s after the merge
+$ kubectl argo rollouts get rollout web -n web --no-color | head -20
+Name:            web
+Namespace:       web
+Status:          ✔ Healthy
+Strategy:        Canary
+  Step:          4/4
+  SetWeight:     100
+  ActualWeight:  100
+Images:          docker.io/library/busybox:1.37.0 (stable)
+Replicas:
+  Desired:       4
+  Current:       4
+  Updated:       4
+  Ready:         4
+  Available:     4
+
+NAME                            KIND        STATUS     AGE  INFO
+⟳ web                           Rollout     ✔ Healthy  3s   
+└──# revision:1                                             
+   └──⧉ web-c4995d648           ReplicaSet  ✔ Healthy  3s   stable
+      ├──□ web-c4995d648-2lskb  Pod         ✔ Running  3s   ready:1/1
+$ kubectl -n web get svc -o custom-columns=NAME:.metadata.name,SELECTOR:.spec.selector
+NAME         SELECTOR
+web-canary   map[app:web rollouts-pod-template-hash:c4995d648]
+web-stable   map[app:web rollouts-pod-template-hash:c4995d648]
+$ weights
+web-stable=100 web-canary=0 
+```
+
+```
+$ kubectl apply -f ../tree/loadgen.yaml && kubectl -n load rollout status deploy/loadgen --timeout=120s | tail -1
+namespace/load created
+deployment.apps/loadgen created
+deployment "loadgen" successfully rolled out
+$ tally 20s
+    182 web v1
+$ prom 'sum by (service, code) (rate(traefik_service_requests_total{service=~".*web.*"}[1m]))' | jq -c '.data.result[] | {service: .metric.service, code: .metric.code, rps: (.value[1] | tonumber * 10 | round / 10)}'
+{"service":"httproute-shop-dev-shop-gw-traefik-main-ep-web-0-8c68b0bc5a3565f02831-svc-shop-dev-shop-0@kubernetesgateway","code":"200","rps":0}
+{"service":"httproute-web-web-gw-traefik-main-ep-web-0-83032cf78b063146a4f1-svc-web-web-stable-0@kubernetesgateway","code":"200","rps":3.6}
+$ kubectl -n argocd get application web -o jsonpath='{.status.sync.status} {.status.health.status}{"\n"}'
+Synced Healthy
+```
+
+- Healthy 5 s after the merge. The first version skips the steps: there's nothing to compare it with.
+- Both Services select the same hash for now, and the route says 100/0.
+- Traefik names the backend `…-svc-web-web-stable-0@kubernetesgateway`: the namespace and Service, then a number (the canary, second in the route, gets `-1`). The query's `.*web.*` also matched shop-dev, whose name contains the entry point `ep-web`; the analysis matches `-web-web-canary-`. Prometheus' 3.6 requests a second is lower than the tally's 9 because its 1-minute window started before the traffic did.
+
+## Brick 4 · A release that promotes itself
+
+The first release, v2, changed `VERSION` and nothing else. It promoted itself, but halfway through, Argo CD said this:
+
+```
+$ kubectl -n argocd get application web -o jsonpath='{.status.sync.status} {.status.health.status}{"\n"}'
+OutOfSync Progressing
+$ argocd app diff web --core
+```
+
+The weights were ignored as configured. The diff is the fields the API server fills in when you don't: `group: ""` and `kind: Service` in each backend, a `/` path match in the rule. Before the release, Argo CD didn't count them. After the plugin rewrote the backend list, it did, and since `backendRefs` is a list that's compared as a whole, every defaulted field in it became a difference. The plugin's quick start writes its route with those fields in. So does this one now:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: web}
+spec:
+  parentRefs:
+    - {name: main, namespace: traefik, sectionName: http}
+  hostnames: [web.lab.test]
+  rules:
+    # Written out in full: the fields the API server would fill in by default are spelled out,
+    # so git matches what Rollouts writes back. Only the weights differ during a release.
+    - matches:
+        - path: {type: PathPrefix, value: /}
+      backendRefs:                       # Rollouts owns these weights during a release
+        - {group: "", kind: Service, name: web-stable, port: 80, weight: 100}
+        - {group: "", kind: Service, name: web-canary, port: 80, weight: 0}
+```
+
+A pull request with that route, then v3, watched from the merge. One line per change of state; at the 20% and 50% steps, a count of the last 20 s of answers:
+
+```
+$ cp ../tree/apps/web/route.yaml apps/web/route.yaml && ship web-route 'web: spell out the route defaults'
+#10 merged: web: spell out the route defaults
+$ kubectl -n argocd get application web -o jsonpath='{.status.sync.status} {.status.health.status}{"\n"}'
+Synced Healthy
+$ sed -i 's/value: v2}/value: v3}/' apps/web/rollout.yaml && git diff | grep -E '^[-+] '
+-            - {name: VERSION, value: v2}
++            - {name: VERSION, value: v3}
+$ release web-v3 'web: v3'
+#11 merged: web: v3
+# the Rollout saw the change 2 s after the merge
++3s  Progressing step 1/4 weights web-stable=80 web-canary=20 
+# Argo CD during the 20% step: Synced Progressing
+# responses in the last 20 s, canary at 20%:
+    149 web v2
+     36 web v3
++53s  Progressing step 2/4 weights web-stable=50 web-canary=50 
+# responses in the last 20 s, canary at 50%:
+     94 web v2
+     90 web v3
++75s  Progressing step 3/4 weights web-stable=50 web-canary=50 
++103s  Progressing step 4/4 weights web-stable=50 web-canary=50 
++104s  Progressing step 4/4 weights web-stable=100 web-canary=0 
++105s  Healthy step 4/4 weights web-stable=100 web-canary=0 
+$ kubectl -n web get analysisrun -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,MEASUREMENTS:.status.metricResults[0].count,FAILED:.status.metricResults[0].failed | grep -E 'NAME|web-'77c9977f94
+NAME                 STATUS       MEASUREMENTS   FAILED
+web-77c9977f94-3-1   Successful   6              1
+web-77c9977f94-3-3   Successful   6              <none>
+$ kubectl -n argocd get application web -o jsonpath='{.status.sync.status} {.status.health.status}{"\n"}'
+Synced Healthy
+$ kubectl -n load logs deploy/loadgen --since-time=$SINCE | sort | uniq -c
+    649 web v2
+    328 web v3
+```
+
+- 20%: 36 of 185 answers came from v3, 19.5%. 50%: 90 of 184, 49%. The weights do what they say.
+- Each analysis takes about 50 s (6 measurements, 10 s apart, the first one at once). The watcher paused to count answers after each weight change, so the `+75s` line is when it looked again, not when the step changed. 105 s from merge to Healthy, with Argo CD showing Synced the whole time.
+- After the last step the route goes back to 100/0, and `web-stable` now selects v3's pods. v2's pods stay 30 s more, the default `scaleDownDelaySeconds`, which the spec explains: it gives "time for traffic providers to re-target the new pods".
+
+But look at the first analysis: Successful, with **1 failed** measurement, on a release with no errors at all.
+
+```
+$ kubectl -n web get analysisrun web-77c9977f94-3-1 -o json | jq -c '.status.metricResults[0].measurements[] | {phase, value, startedAt}'
+{"phase":"Failed","value":"[NaN]","startedAt":"2026-12-08T06:16:11Z"}
+{"phase":"Successful","value":"[0]","startedAt":"2026-12-08T06:16:21Z"}
+{"phase":"Successful","value":"[0]","startedAt":"2026-12-08T06:16:31Z"}
+{"phase":"Successful","value":"[0]","startedAt":"2026-12-08T06:16:41Z"}
+{"phase":"Successful","value":"[0]","startedAt":"2026-12-08T06:16:51Z"}
+{"phase":"Successful","value":"[0]","startedAt":"2026-12-08T06:17:01Z"}
+```
+
+The first measurement ran the moment the 20% step began. The canary's series existed (from v2's release) but had no requests in the last 30 s: 0 divided by 0 is NaN, and NaN isn't less than 0.05. `failureLimit: 1` absorbed it, by luck. One more blip and a good release would have been aborted. It's S33's `MIN_REQ` problem: no traffic is no evidence, not good news. The docs cover NaN ("Metric providers can sometimes return values of NaN (not a number) and infinity"), and the fix is to wait for evidence before judging, with `initialDelay`:
+
+```
+$ cp ../tree/apps/web/analysis.yaml apps/web/analysis.yaml && git diff | grep -E '^[-+] ' && ship web-delay 'web: wait 30 s before the first measurement'
++      initialDelay: 30s                  # let 30 s of canary traffic into the rate() window first
+#12 merged: web: wait 30 s before the first measurement
+```
+
+A change to the AnalysisTemplate only, so no release: the Rollout's pod template didn't change.
+
+## Brick 5 · A release that aborts itself
+
+v4 has the bug: `ERROR_PCT` 30.
+
+```
+$ sed -i -e 's/value: v3}/value: v4}/' -e 's/{name: ERROR_PCT, value: "0"}/{name: ERROR_PCT, value: "30"}/' apps/web/rollout.yaml && git diff | grep -E '^[-+] '
+-            - {name: VERSION, value: v3}
+-            - {name: ERROR_PCT, value: "0"}      # the share of requests this version fails, for the lab
++            - {name: VERSION, value: v4}
++            - {name: ERROR_PCT, value: "30"}      # the share of requests this version fails, for the lab
+$ release web-v4 'web: v4'
+#13 merged: web: v4
+# the Rollout saw the change 2 s after the merge
++3s  Progressing step 0/4 weights web-stable=100 web-canary=0 
++4s  Progressing step 1/4 weights web-stable=80 web-canary=20 
+# responses in the last 20 s, canary at 20% (+29s):
+     10 500
+    150 web v3
+     26 web v4
++44s  Degraded step 0/4 weights web-stable=100 web-canary=0 
+$ kubectl -n web get rollout web -o jsonpath='{.status.phase}: {.status.message}{"\n"}'
+Degraded: RolloutAborted: Rollout aborted update to revision 4: Step-based analysis phase error/failed: Metric "error-rate" assessed Failed due to failed (2) > failureLimit (1)
+$ kubectl -n web get analysisrun.argoproj.io/web-598f99df54-4-1 -o json | jq -c '.status.metricResults[0].measurements[] | {phase, value}'
+{"phase":"Failed","value":"[0.2443733614969899]"}
+{"phase":"Failed","value":"[0.3333336311124372]"}
+$ kubectl -n web get analysisrun.argoproj.io/web-598f99df54-4-1 -o jsonpath='{.status.phase}: {.status.message}{"\n"}'
+Failed: Metric "error-rate" assessed Failed due to failed (2) > failureLimit (1)
+$ kubectl -n argocd get application web -o jsonpath='{.status.sync.status} {.status.health.status}{"\n"}'
+Synced Degraded
+$ kubectl -n load logs deploy/loadgen --since-time=$SINCE | sort | uniq -c
+     23 500
+    337 web v3
+     48 web v4
+$ tally 10s; kubectl -n web get pods -L rollouts-pod-template-hash --no-headers | awk '{print $NF}' | sort | uniq -c
+     90 web v3
+      2 web v4
+      1 598f99df54
+      4 77c9977f94
+```
+
+- 20% at +4 s. In the next 20 s, v4 answered 36 requests and failed 10 of them.
+- The analysis waited 30 s, measured 24% errors (failed), 10 s later 33% (failed): two failures, more than `failureLimit` 1. The Rollout aborted at +44 s: weights back to 100/0, status `Degraded` with the reason, and Argo CD shows Synced and Degraded (S54: git is applied, and what it says is broken).
+- What users saw: 23 errors among 408 requests, 5.6%, all within those 44 s. The same v4 rolled out to everyone would have failed 30% of requests until someone noticed.
+- A couple more v4 answers arrived in the seconds after the abort, probably while Traefik picked up the new weights. The v4 pod stays 30 s for the same reason (`abortScaleDownDelaySeconds`, also 30 s by default), then goes.
+
+The Rollout is aborted, but git still says v4, and Argo CD has applied it. The way out is the same as S55's: a revert, by pull request.
+
+```
+$ git checkout --quiet -b web-revert-v4 && git revert --no-edit HEAD^2 >/dev/null && git log --oneline -1 && N=$(pr ana web-revert-v4 'web: back to v3') && approve chihiro $N >/dev/null && merge ana $N && echo "#$N merged"
+f14df65 Revert "web: v4"
+#14 merged
+# web Healthy 2 s after the merge
+$ kubectl argo rollouts get rollout web -n web --no-color | sed -n '1,8p'
+Name:            web
+Namespace:       web
+Status:          ✔ Healthy
+Strategy:        Canary
+  Step:          4/4
+  SetWeight:     100
+  ActualWeight:  100
+Images:          docker.io/library/busybox:1.37.0 (stable)
+$ kubectl -n argocd get application web -o jsonpath='{.status.sync.status} {.status.health.status}{"\n"}'; weights; tally 10s
+Synced Healthy
+web-stable=100 web-canary=0 
+     90 web v3
+```
+
+Healthy 2 s after the merge, with no steps: the spec now matches the stable pods again, so there's nothing to release.
+
+<Think id="pf-s56-think-who" prompt="Who did what in this release? List the actors from Ana's merge to the abort, and what each one changed." revealLabel="Check">
+Ana and Chihiro: the pull request and its approval, in Gitea. Argo CD: applied the new Rollout spec from git. Argo Rollouts: made the new ReplicaSet, changed the Services' selectors, asked the plugin to set the weights, created the AnalysisRun, aborted. The Gateway API plugin: wrote the HTTPRoute's weights. Traefik: split the traffic and counted it. Prometheus: scraped the counts and answered the query. Nobody watched.
+</Think>
+
+## Do it yourself
+
+<Steps>
+
+1. Enable Traefik's metrics, deploy the small Prometheus, and find your own backend names with a query on `traefik_service_requests_total`.
+2. Install Argo Rollouts 1.10.2 with the Gateway API plugin. Before restarting the controller, check the plugin's sha256 yourself against the digest on its release page.
+3. Ship `web` through a pull request and run a good release. Watch it in the UI too: `kubectl argo rollouts dashboard` serves one on port 3100 (port-forward it to your Mac the way you did for Argo CD).
+4. Remove the route's defaults, run a release, and find the OutOfSync in `argocd app diff`. Then try the other fix instead of spelling the defaults out: Argo CD's server-side diff (`argocd.argoproj.io/compare-options: ServerSideDiff=true` on the Application). Does it hold through a release?
+5. Make the analysis compare the canary with the stable version, as S33 did: a query for each, and a condition on their difference. Ship a version with 3% errors while the stable one has 2%. Which design catches what?
+6. Ship a version with `ERROR_PCT` 4. It's under the threshold: does it pass? What would you change so a 4% bug is caught, and what would that cost on good releases?
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="The Rollout is at its 20% step, and the canary has 2 pods while the stable side has 4. What share of requests goes to the canary?"
+  options={[
+    '33%, since 2 of the 6 running pods are the canary',
+    '20%, since the route weights say 80 and 20',
+    '50%, since each Service gets an equal share',
+  ]}
+  answer={1}
+>
+With traffic routing, the share is the HTTPRoute's weight, set by the plugin. Pod counts follow the weight roughly, but don't decide it. (Without traffic routing, Rollouts can only approximate a share by pod counts.)
+</Quiz>
+
+<Quiz
+  question="A good release's first measurement comes back NaN and counts as failed. Why?"
+  options={[
+    'No canary requests in the window: 0 errors over 0 requests',
+    'Prometheus was restarting and returned an empty result',
+    'The canary failed its readiness probe for a few seconds',
+  ]}
+  answer={0}
+>
+The query divides two rates over 30 s. With no requests in that window, both are 0 and the result is NaN, which fails `result[0] < 0.05`. `initialDelay` lets traffic in before the first measurement.
+</Quiz>
+
+<Quiz
+  question="The analysis fails at 20% and the Rollout aborts. What is true afterwards?"
+  options={[
+    'Git is reverted by Argo Rollouts to the stable version',
+    'The canary keeps 20% until someone resumes or aborts it',
+    'Traffic is back on stable, git still says the bad version',
+  ]}
+  answer={2}
+>
+Rollouts sets the weights back and later scales the canary down; the Rollout is Degraded. It doesn't touch git. The fix is a revert by pull request, after which the spec matches the stable pods and the Rollout is Healthy at once.
+</Quiz>
+
+<Quiz
+  question="Why does the web Application ignore the HTTPRoute's weights?"
+  options={[
+    'Weights are status fields that Argo CD never compares',
+    'Rollouts sets them mid-release; self-heal would undo it',
+    'Traefik rewrites them, so they never match what git has',
+  ]}
+  answer={1}
+>
+Two controllers would own one field: Argo CD from git, Rollouts during a release. `ignoreDifferences` gives the weights to Rollouts, and `RespectIgnoreDifferences` keeps a sync from writing them back.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s56-teachback" prompt="Explain to a teammate, in 5–6 sentences, what happens between merging a new version of web and that version serving all traffic, and what happens if it's broken." revealLabel="Compare with a model answer">
+*Model answer:* The merge changes the Rollout's pod template in git, and Argo CD applies it in a couple of seconds. Argo Rollouts sees the new template, starts the new pods, points the canary Service at them, and has the Gateway API plugin set the HTTPRoute to send 20% of requests there. Then it runs an analysis: after 30 s, every 10 s, it asks Prometheus for the canary's share of 5xx answers over the last 30 s, from Traefik's counts, and a measurement over 5% is a failure. Two failures abort the release: the weights go back to the old version and the new pods are removed 30 s later; otherwise it moves to 50%, asks again, and switches everyone over. In the lab a version failing 30% of requests was pulled in 44 s, having failed 5.6% of all requests instead of 30%, and the fix was a revert by pull request, since an abort doesn't change git. The parts to get right are the question (enough traffic before judging, and ideally a comparison with the old version) and telling Argo CD that the weights belong to Rollouts.
+</Think>
+
+**Next:** S57, review #8: phase 8 from memory, a GitOps gate to pass on your own, and the phase's cheat sheet.
