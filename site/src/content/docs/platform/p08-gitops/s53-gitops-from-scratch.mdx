@@ -1,0 +1,349 @@
+---
+title: 'S53 · GitOps from scratch'
+description: "GitOps built from a git daemon and a CronJob that clones a repository and runs kubectl apply every minute. A change arrives on its own and git revert is the rollback. Then the gaps, each one run: drift half-reverted, a file deleted from git still in the cluster, a bad image reported as success, and a broken file that fails the run after applying half of it."
+sidebar:
+  label: 'S53 · GitOps from scratch'
+  order: 53
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2.5 h">
+**the idea** → **a GitOps loop in one CronJob** → **where it falls short** → **what a real one needs**. Win: you push a commit and the cluster changes by itself within a minute, and you undo a bad release with `git revert`. Then you see four things this loop gets wrong, each with real output, which together are the specification for S54's Argo CD.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s53-recall-loop" prompt="S43: what three things does a controller do, forever, and what does level-triggered mean?" revealLabel="Check">
+Read the desired state, observe the actual state, act on the difference. Level-triggered: it acts on what is now, not on a stream of events, so a controller that was down simply catches up. ([S43](../../p07-kubernetes/s43-desired-state/))
+</Think>
+
+<Think id="pf-s53-recall-drift" prompt="S40: what did the nightly job run, what did its exit code mean, and what did it not do about what it found?" revealLabel="Check">
+`tofu plan -detailed-exitcode`: 0 no changes, 1 error, 2 changes, so 2 failed the job and someone looked. It only reported drift; deciding what to do (adopt the change into code, or apply to undo it) was a person's job. ([S40](../../p06-iac/s40-iac-in-ci/))
+</Think>
+
+<Think id="pf-s53-recall-undo" prompt="S47 and S51: what's the catch with kubectl rollout undo and helm rollback?" revealLabel="Check">
+They change the cluster, not the files. The next apply from the repository brings the bad version back unless the repository is fixed too. ([S51](../../p07-kubernetes/s51-packaging/))
+</Think>
+
+## The problem
+
+So far, everything on the cluster got there because someone ran `kubectl apply` or `helm upgrade` from a terminal. Who changed what, and when, lives in shell histories. Fixes made in a hurry stay in the cluster and nowhere else. And the files in git describe what someone meant to run, which may or may not be what's running. Phase 8 makes git the only way in. Today you build that from nothing, to see what the idea needs; S54 does it with a tool.
+
+## Brick 1 · The idea
+
+The OpenGitOps project wrote down four principles (v1.0.0):
+
+> 1. **Declarative**: A system managed by GitOps must have its desired state expressed declaratively.
+> 2. **Versioned and Immutable**: Desired state is stored in a way that enforces immutability, versioning and retains a complete version history.
+> 3. **Pulled Automatically**: Software agents automatically pull the desired state declarations from the source.
+> 4. **Continuously Reconciled**: Software agents continuously observe actual system state and attempt to apply the desired state.
+
+The first two you have: manifests, in git. The last two are new, and they're S43's loop again, with git as the desired state.
+
+Note **pulled**. The alternative is **push**: CI runs `kubectl apply` after a merge. That works, but CI then holds credentials that can change the cluster, from outside it, and it only acts when a pipeline runs. With pull, an agent inside the cluster reads git; the credentials never leave the cluster, and a hand change gets undone even when nobody merged anything.
+
+## Brick 2 · A GitOps loop in one CronJob
+
+**A git server.** A bare repository on k-cp, served read-only by `git daemon` on port 9418 (the `git://` protocol: no authentication, fine for a lab, never for real):
+
+```
+$ sudo mkdir -p /srv/git && sudo chown $(id -u) /srv/git && git init --quiet --bare /srv/git/platform.git
+$ sudo systemd-run --quiet --unit=git-daemon --uid=$(id -u) git daemon --base-path=/srv/git --export-all --reuseaddr --listen=192.168.104.1 && sleep 1 && systemctl is-active git-daemon
+active
+```
+
+**The repository.** S51's shop as three plain files in `apps/shop/` (Deployment, ConfigMap, Service), namespace `s53`, two replicas. Pushed from a working copy on k-cp:
+
+```
+$ git add -A && git commit --quiet -m 'shop: first version' && git push --quiet origin main && git log --oneline
+b85ce56 shop: first version
+```
+
+**The agent.** A CronJob that runs every minute: an init container clones the repository into an `emptyDir`, then `kubectl apply` applies it, as a service account that may edit `s53` and nothing else:
+
+```yaml
+# GitOps from scratch: every minute, clone the repo and kubectl apply it.
+apiVersion: v1
+kind: Namespace
+metadata: {name: gitops}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: s53}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: applier, namespace: gitops}
+---
+# The applier may edit things in s53, and nothing anywhere else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: applier, namespace: s53}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: edit}
+subjects:
+  - {kind: ServiceAccount, name: applier, namespace: gitops}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: apply, namespace: gitops}
+spec:
+  schedule: "* * * * *"            # every minute, the finest cron allows
+  concurrencyPolicy: Forbid         # never two runs at once
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 0               # a failed run waits for the next minute
+      template:
+        spec:
+          serviceAccountName: applier
+          restartPolicy: Never
+          initContainers:
+            - name: clone
+              image: docker.io/alpine/git:v2.54.0
+              args: [clone, --quiet, --depth=1, "git://192.168.104.1/platform.git", /work/repo]
+              volumeMounts: [{name: work, mountPath: /work}]
+          containers:
+            - name: apply
+              image: registry.k8s.io/kubectl:v1.37.2
+              args: [apply, --recursive, -f, /work/repo/apps]
+              volumeMounts: [{name: work, mountPath: /work}]
+          volumes:
+            - {name: work, emptyDir: {}}
+```
+
+```
+$ kubectl apply -f m/applier.yaml
+namespace/gitops created
+namespace/s53 created
+serviceaccount/applier created
+rolebinding.rbac.authorization.k8s.io/applier created
+cronjob.batch/apply created
+```
+
+- `concurrencyPolicy: Forbid`: a slow run is never overtaken by the next one.
+- `backoffLimit: 0`: a failed run isn't retried; the next minute is the retry.
+- The init container's image has git and nothing else, the main one kubectl and nothing else. The `emptyDir` is how one hands the clone to the other (S49).
+- The RoleBinding is in `s53` only. Whoever can push to this repository can do what `applier` can do, so its rights are the blast radius of the repository.
+
+The first run:
+
+```
+$ kubectl -n gitops get cronjob,jobs
+NAME                  SCHEDULE    TIMEZONE   SUSPEND   ACTIVE   LAST SCHEDULE   AGE
+cronjob.batch/apply   * * * * *   <none>     False     0        22s             62s
+
+NAME                       STATUS     COMPLETIONS   DURATION   AGE
+job.batch/apply-29945077   Complete   1/1           21s        22s
+$ kubectl -n gitops logs job/apply-29945077 -c apply
+configmap/shop-config created
+deployment.apps/shop created
+service/shop created
+$ kubectl -n s53 get deploy,cm,svc
+NAME                   READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/shop   2/2     2            2           4s
+
+NAME                         DATA   AGE
+configmap/kube-root-ca.crt   1      62s
+configmap/shop-config        1      4s
+
+NAME           TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)   AGE
+service/shop   ClusterIP   10.32.0.62   <none>        80/TCP    4s
+```
+
+21 seconds for the first job, mostly pulling the two images. The Job's name is the scheduled time in minutes since 1970. **A change**: three replicas, committed and pushed, then wait for the next run:
+
+```
+$ sed -i 's/replicas: 2/replicas: 3/' apps/shop/deployment.yaml && git commit --quiet -am 'shop: 3 replicas' && git push --quiet origin main && git log --oneline -1
+c828fad shop: 3 replicas
+# run apply-29945078 finished: SuccessCriteriaMet Complete, 20 s after the push
+$ kubectl -n s53 get deploy shop
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+shop   3/3     3            3           46s
+```
+
+Nobody ran kubectl. The commit is the deploy, and `git log` is the deploy history.
+
+<Think id="pf-s53-think-latency" prompt="Before reading on: the change arrived 20 s after the push this time. What's the worst case with this setup, and what decides it?" revealLabel="Check">
+About a minute plus the run's own time: the cron schedule (once a minute, cron's finest) and when you push relative to it. A push just after a run starts waits for the next. A real agent also polls (Argo CD every 3 minutes by default) or is told by a webhook from the git server the moment a push lands.
+</Think>
+
+## Brick 3 · Where it falls short
+
+Four experiments, each waiting for the next run.
+
+**1. Drift.** Someone scales by hand and sets a debug variable, the kind of thing people do at 2 a.m.:
+
+```
+$ kubectl -n s53 scale deploy shop --replicas=6 && kubectl -n s53 set env deploy/shop DEBUG=1
+deployment.apps/shop scaled
+deployment.apps/shop env updated
+# run apply-29945079 finished: SuccessCriteriaMet Complete, 61 s after the push
+$ kubectl -n s53 get deploy shop; kubectl -n s53 get deploy shop -o jsonpath='{.spec.template.spec.containers[0].env}{"\n"}'
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+shop   3/3     3            3           110s
+[{"name":"DEBUG","value":"1"}]
+```
+
+Half undone. `replicas` went back to 3, because `replicas` is in the file, so `kubectl apply` set it back. `DEBUG=1` stayed. Client-side apply merges three versions: the file, the file it applied last time (kept in an annotation), and the live object. `DEBUG` is in neither file, so apply leaves it alone. The cluster now runs something git doesn't describe, and nothing reports it. (The `set env` also changed the pod template, so it triggered a rollout. The loop never noticed that either.)
+
+**2. Deleting from git.** A promo ConfigMap is added, then removed:
+
+```
+$ printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: promo\n  namespace: s53\ndata:\n  BANNER: "winter sale"\n' > apps/shop/promo.yaml && git add -A && git commit --quiet -m 'shop: promo banner' && git push --quiet origin main
+# run apply-29945080 finished: SuccessCriteriaMet Complete, 57 s after the push
+$ git rm --quiet apps/shop/promo.yaml && git commit --quiet -m 'shop: promo over' && git push --quiet origin main
+# run apply-29945081 finished: SuccessCriteriaMet Complete, 59 s after the push
+$ git ls-files apps; kubectl -n s53 get cm promo
+apps/shop/configmap.yaml
+apps/shop/deployment.yaml
+apps/shop/service.yaml
+NAME    DATA   AGE
+promo   1      62s
+```
+
+Git has three files. The cluster still has `promo`. `kubectl apply` only creates and updates what it's given. It has no record of what it created before, so it can't know `promo` came from here. That's S35's `apply.sh` problem again: without state, no deletes. (kubectl has `--prune`, but its help says "Alpha Disclaimer: the --prune functionality is not yet complete." The next tool does it properly.)
+
+**3. A bad release.** A busybox tag that doesn't exist:
+
+```
+$ sed -i 's/busybox:1.37.0/busybox:1.99.9/' apps/shop/deployment.yaml && git commit --quiet -am 'shop: new busybox' && git push --quiet origin main
+# run apply-29945082 finished: SuccessCriteriaMet Complete, 60 s after the push
+$ kubectl -n gitops get jobs; kubectl -n s53 get pods
+NAME             STATUS     COMPLETIONS   DURATION   AGE
+apply-29945081   Complete   1/1           4s         85s
+apply-29945082   Complete   1/1           4s         25s
+NAME                    READY   STATUS             RESTARTS   AGE
+shop-85c47d7cd8-fxhhb   1/1     Running            0          4m21s
+shop-85c47d7cd8-hz9jc   1/1     Running            0          4m20s
+shop-85c47d7cd8-wzkdp   1/1     Running            0          4m19s
+shop-968dcbddc-dbmvp    0/1     ImagePullBackOff   0          24s
+$ kubectl -n s53 rollout status deploy/shop --timeout=5s
+Waiting for deployment "shop" rollout to finish: 1 out of 3 new replicas have been updated...
+error: timed out waiting for the condition
+$ git revert --no-edit HEAD >/dev/null && git push --quiet origin main && git log --oneline -2
+b21600b Revert "shop: new busybox"
+2dcab2e shop: new busybox
+# run apply-29945083 finished: SuccessCriteriaMet Complete, 34 s after the push
+$ kubectl -n s53 get pods
+NAME                    READY   STATUS    RESTARTS   AGE
+shop-85c47d7cd8-fxhhb   1/1     Running   0          5m5s
+shop-85c47d7cd8-hz9jc   1/1     Running   0          5m4s
+shop-85c47d7cd8-wzkdp   1/1     Running   0          5m3s
+```
+
+The job is `Complete`: from the loop's point of view, `apply` succeeded. The Deployment is stuck, with one new pod that can't pull its image and the three old ones still serving (S47's `maxUnavailable`). Nothing in git or in the job's status says the release failed. Rollback is the one thing that works beautifully: `git revert`, push, and the next run puts it back. The revert is in the history, which is exactly where you want it.
+
+**4. A broken file**, in the same commit as a good change:
+
+```
+$ printf 'apiVersion: v1\nkind: ConfigMapp\nmetadata:\n  name: typo\n  namespace: s53\n' > apps/shop/typo.yaml && sed -i 's/hello from git/hello again/' apps/shop/configmap.yaml && git add -A && git commit --quiet -m 'shop: new greeting (and a typo)' && git push --quiet origin main
+# run apply-29945084 finished: FailureTarget Failed, 56 s after the push
+$ kubectl -n gitops logs job/apply-29945084 -c apply
+configmap/shop-config configured
+deployment.apps/shop unchanged
+service/shop unchanged
+error: error validating "/work/repo/apps/shop/typo.yaml": error validating data: failed to check CRD: failed to list CRDs: customresourcedefinitions.apiextensions.k8s.io is forbidden: User "system:serviceaccount:gitops:applier" cannot list resource "customresourcedefinitions" in API group "apiextensions.k8s.io" at the cluster scope; if you choose to ignore these errors, turn validation off with --validate=false
+$ kubectl -n s53 get cm shop-config -o jsonpath='{.data.GREETING}{"\n"}'; kubectl -n gitops get jobs
+hello again
+NAME             STATUS     COMPLETIONS   DURATION   AGE
+apply-29945082   Complete   1/1           4s         2m5s
+apply-29945083   Complete   1/1           4s         65s
+apply-29945084   Failed     0/1           5s         5s
+```
+
+- The run **failed**, and it'll fail every minute until someone fixes the repository. Every other change waits behind it.
+- But the greeting **changed**: `kubectl apply` applied the good files and failed on the bad one. A commit is half-applied.
+- The error isn't even about the typo. To validate an unknown kind, kubectl looks for a CRD with that name and isn't allowed to list CRDs. A typo shows up as an RBAC error.
+
+## Brick 4 · What a real one needs
+
+Each gap is a requirement:
+
+| Seen today | A real GitOps controller |
+|---|---|
+| `DEBUG=1` stayed; nothing reported it | compares **all** of git's desired state with the live object and shows any difference as drift (OutOfSync), and can undo it on its own (self-heal) |
+| `promo` outlived its file | tracks what it created, so a file deleted from git deletes the object (**prune**) |
+| job `Complete`, app broken | knows what **healthy** means for each kind (a Deployment that has rolled out, a pod that's ready) and reports it next to sync status |
+| a typo blocked every later change, after half-applying | validates the whole commit before applying, applies in a sensible order (namespaces and CRDs first), and shows which object failed and why |
+| up to a minute, and nobody knows a sync happened | syncs on a webhook, records each sync with its commit, and can notify |
+
+And two that didn't come up but will. **Secrets**: a Secret in this repository is plain base64 in git for ever (S75). **Many clusters and environments**: one loop per cluster, each pointed at its own path or branch, and promotion between them by pull request (S55).
+
+Rolling back by `git revert` already works, and stays the rule: in GitOps you don't roll back the cluster, you roll back git and let the cluster follow.
+
+## Do it yourself
+
+<Steps>
+
+1. Build the lab: git daemon on k-cp, the repository, the CronJob (`kubectl -n gitops patch cronjob apply -p '{"spec":{"suspend":false}}'` if you reuse mine). Push a change and time how long it takes to arrive, three times.
+2. Reproduce the drift experiment, then make the drift visible: run `kubectl diff -R -f` on a fresh clone (as `applier`, with `kubectl --as=system:serviceaccount:gitops:applier`). What does diff show for `DEBUG`, and why?
+3. Make the CronJob use server-side apply (`apply --server-side --field-manager=gitops`) and repeat the drift experiment. Does `DEBUG` survive now? Read the field managers (S44) to explain it.
+4. Commit a Secret with a made-up value to the repository and push it. Then try to remove it from the history. How many places would you have to clean if it had been real?
+5. Push from a second clone without pulling first. What does git do, and why is that a feature here?
+6. Suspend the CronJob when you're done: it's on the cluster for S54 to compare against.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="Which of the four OpenGitOps principles does a CI job that runs kubectl apply after each merge break?"
+  options={[
+    'Declarative: CI jobs are a list of imperative steps',
+    'Pulled automatically and continuously reconciled',
+    'Versioned and immutable: CI can push to any branch',
+  ]}
+  answer={1}
+>
+The manifests can still be declarative and versioned. But CI pushes from outside, once per merge, and nothing watches the cluster between merges, so a hand change stays until the next deploy.
+</Quiz>
+
+<Quiz
+  question="The CronJob applies a file with replicas: 3. Someone adds an env var by hand. After the next run, the env var is:"
+  options={[
+    'Removed, because apply makes the object match the file',
+    'Copied into git, since the loop records the live state',
+    'Still there, as apply leaves fields that no file mentions',
+  ]}
+  answer={2}
+>
+Client-side `kubectl apply` merges three versions: the file, the last applied file, and the live object. A field only in the live object isn't in either file, so apply leaves it. Fields that are in the file, like `replicas`, are set back.
+</Quiz>
+
+<Quiz
+  question="A commit with a bad image tag reaches the cluster. The applier job says Complete. Why?"
+  options={[
+    'kubectl apply only stores the spec; pulling images comes later',
+    'The job retries until the image exists, then reports success',
+    'The kubelet reports pull errors to git and not to the job',
+  ]}
+  answer={0}
+>
+`apply` succeeds as soon as the API server accepts the Deployment. The rollout, image pull and readiness happen afterwards, in other loops. A real GitOps tool checks health after syncing.
+</Quiz>
+
+<Quiz
+  question="In GitOps, a release is bad. The right way to roll back is:"
+  options={[
+    'kubectl rollout undo, then tell the team in the channel',
+    'git revert the commit and push; the cluster follows git',
+    'Suspend the agent and fix the objects in the cluster',
+  ]}
+  answer={1}
+>
+Git is the desired state. Undo in the cluster and the agent puts the bad version back on its next run (or a teammate's next push does). Revert in git and the agent does the rollback for you, with a record of it.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s53-teachback" prompt="Explain to a teammate, in 5–6 sentences, what GitOps is, how your CronJob version worked, and the three most important things it got wrong." revealLabel="Compare with a model answer">
+*Model answer:* GitOps means the desired state of the cluster lives in git, and an agent inside the cluster keeps pulling it and making the cluster match, so a commit is a deploy and `git revert` is a rollback. My version was a CronJob: every minute, an init container cloned the repository into an emptyDir, and kubectl applied it with a service account that could only edit one namespace. It worked for the happy path: a pushed change arrived within a minute, and a revert undid a bad release. But it couldn't see drift it didn't overwrite (a hand-added env var stayed, unreported), it never deleted anything removed from git, and it said "Complete" for a release whose pods couldn't even pull their image, because applying isn't the same as working. A broken file also failed every run after half-applying the commit, with an error that pointed at RBAC instead of the typo. A real tool needs to diff everything, prune, judge health, and show it all; that's Argo CD, next.
+</Think>
+
+**Next:** S54, Argo CD: the same repository, synced by a real controller, and today's four experiments again, to see what it does about each one.
