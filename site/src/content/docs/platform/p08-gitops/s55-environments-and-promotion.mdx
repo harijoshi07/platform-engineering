@@ -1,0 +1,559 @@
+---
+title: 'S55 · Environments and promotion'
+description: "Dev, staging and prod from one repository: a git server with pull requests and branch protection in the cluster, Kustomize overlays per environment, an ApplicationSet that makes one Argo CD Application per environment, AppProjects that keep them apart, webhooks instead of polling, and a release that moves from dev to prod by approved pull request. Then a bad release that stops at dev, its revert, and an environment nobody allowed."
+sidebar:
+  label: 'S55 · Environments and promotion'
+  order: 55
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈3.5 h">
+**a git server with reviews** → **three environments, one template** → **webhooks** → **promotion by pull request** → **a bad release and a guard**. Win: a release reaches prod only as a reviewed change to one line in git, and each environment takes about 3 s after its merge. A broken release stops at dev, and a new environment nobody allowed is refused before it touches the cluster.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s55-recall-overlay" prompt="S51: what's in a Kustomize base, what's in an overlay, and how does an overlay change an image tag?" revealLabel="Check">
+The base is plain YAML that every environment shares. An overlay lists the base as a resource and adds what differs: a namespace, patches, a replica count, and an `images:` entry with `newTag`, which rewrites the tag of every container using that image. `kubectl kustomize DIR` shows the result. ([S51](../../p07-kubernetes/s51-packaging/))
+</Think>
+
+<Think id="pf-s55-recall-argo" prompt="S54: how long did Argo CD take to notice a push, and why? And what is the one Application applied by hand?" revealLabel="Check">
+183 and 207 s: it polls every 120 s plus up to 60 s of jitter, then syncs. The root Application: it syncs `argocd/`, and every other Application is a file there (app of apps). ([S54](../s54-argo-cd/))
+</Think>
+
+<Think id="pf-s55-recall-owners" prompt="S50: in the Gateway API, what does the platform team own and what does the app team own?" revealLabel="Check">
+The platform team owns the Gateway: ports, names, certificates, which namespaces may attach. The app team owns its HTTPRoutes in its own namespace: hosts, paths, backends. One object, one owner. ([S50](../../p07-kubernetes/s50-getting-traffic-in/))
+</Think>
+
+## The problem
+
+After S54 the cluster runs whatever is on `main`, and anyone who can push to `main` changes production. There's also only one copy of shop. Real teams want three things:
+
+1. **Several environments**, mostly the same, differing in a few deliberate ways: dev for trying things, staging that looks like prod, and prod.
+2. **Promotion**: a release goes to dev first, and moves to the next environment only after it worked in the one before.
+3. **Review**: no single person can change prod, and the record of who changed what and who agreed is kept.
+
+GitOps gives you the record for free (git log). Review and protection come from the git server: **pull requests** and **branch protection**. S53's bare repository over `git://` has neither, so today starts with a real git server.
+
+<Aside type="note" title="Workers need 2.5 GiB from here on">
+My first run of today's lab overloaded the workers. Gitea, Argo CD's seven pods, Traefik, cert-manager, Dristi and three copies of shop on two 1.5 GiB workers: k-w2's load average reached 32 on 2 CPUs, its CPU pressure (`/proc/pressure/cpu`, "some", 10 s average) 94%. CoreDNS and kube-router failed their liveness probes and restarted, and Argo CD's repo server refused connections. None of Argo CD's pods set requests (all BestEffort, S47), so the scheduler counts them as free and packed them onto the same node. The fix: for each worker, `kubectl drain`, `limactl stop`, `limactl edit --memory 2.5`, `limactl start`, `kubectl uncordon`. The four VMs now take 9 GiB of your Mac's memory.
+</Aside>
+
+## Brick 1 · A git server with reviews
+
+**Gitea** is a small, self-hosted git server with users, organisations, pull requests, branch protection and webhooks: the parts of GitHub this lesson needs. It runs in the cluster, so nothing goes to an outside account. Version 28.4.0, rootless image, SQLite in a local volume:
+
+```yaml
+# A small git server with pull requests and webhooks, for the lab. One pod, SQLite, a local volume.
+# Reached as gitea.gitea.svc:3000 everywhere: in the cluster by DNS, from k-cp through kubectl port-forward.
+apiVersion: v1
+kind: Namespace
+metadata: {name: gitea}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: data, namespace: gitea}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: gitea, namespace: gitea}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}          # one SQLite file, one writer
+  selector: {matchLabels: {app: gitea}}
+  template:
+    metadata: {labels: {app: gitea}}
+    spec:
+      securityContext: {fsGroup: 1000}
+      containers:
+        - name: gitea
+          image: docker.io/gitea/gitea:28.4.0-rootless
+          env:
+            - {name: GITEA__database__DB_TYPE, value: sqlite3}
+            - {name: GITEA__security__INSTALL_LOCK, value: "true"}
+            - {name: GITEA__server__ROOT_URL, value: "http://gitea.gitea.svc:3000/"}  # the name Argo CD uses
+            - {name: GITEA__service__DISABLE_REGISTRATION, value: "true"}
+            - {name: GITEA__security__ALLOWED_HOST_LIST, value: "10.32.0.0/24"}      # webhooks may call Services (an IP range, not names)
+            - {name: GITEA__webhook__SKIP_TLS_VERIFY, value: "true"}                # lab only: argocd-server's certificate is self-signed
+          ports: [{containerPort: 3000}]
+          readinessProbe:
+            httpGet: {path: /api/healthz, port: 3000}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 384Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/gitea}
+            - {name: config, mountPath: /etc/gitea}
+      volumes:
+        - {name: data, persistentVolumeClaim: {claimName: data}}
+        - {name: config, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: gitea, namespace: gitea}
+spec:
+  selector: {app: gitea}
+  ports: [{port: 3000, targetPort: 3000}]
+```
+
+- `ROOT_URL` is the name Gitea puts in every link and webhook: `gitea.gitea.svc:3000`, the Service's DNS name. Argo CD reaches it by that name from inside the cluster. From k-cp (no kube-proxy, no cluster DNS) the same name goes through `kubectl port-forward` on 127.0.0.1, with curl's `--resolve` and git's `http.curloptResolve` mapping the name to it. One name everywhere matters; brick 3 says why.
+- The two webhook settings are explained in brick 3 too.
+
+Three users, named after the personas on the Gateway API's roles page: **platform** (the admin, sets things up), **ana** (an application developer, writes changes) and **chihiro** (a cluster operator, reviews them). Each has a random password from `openssl rand` and an API token, both in files with mode 600 on k-cp, never printed. One line of the apply output is cut: an HTTPRoute my first version of the file made, later removed (brick 3).
+
+```
+$ kubectl apply -f m/gitea.yaml && kubectl -n gitea rollout status deploy/gitea --timeout=240s
+namespace/gitea created
+persistentvolumeclaim/data created
+deployment.apps/gitea created
+service/gitea created
+Waiting for deployment "gitea" rollout to finish: 0 of 1 updated replicas are available...
+deployment "gitea" successfully rolled out
+$ kubectl -n gitea exec deploy/gitea -- gitea admin user list | awk '{print $2, $NF}' | column -t
+Username  Type
+platform  User
+ana       User
+chihiro   User
+$ ls -l ~/.lab-git | awk 'NR>1 {print $1, $NF}'
+-rw-------. ana.pw
+-rw-------. ana.token
+-rw-------. chihiro.pw
+-rw-------. chihiro.token
+-rw-------. platform.pw
+-rw-------. platform.token
+```
+
+A small library on k-cp does the calls. `api USER METHOD PATH [JSON]` calls Gitea's REST API with that user's token; `gitas USER git...` runs git with that token as the password, through a credential helper that reads the file, so the token never lands in a command line or a remote URL:
+
+```bash
+api() {  # api USER METHOD PATH [JSON]: call Gitea's API as USER; print the response body
+  local u=$1 m=$2 p=$3 d=${4:-}
+  curl -s --resolve gitea.gitea.svc:3000:127.0.0.1 -X "$m" -H "Authorization: token $(cat ~/.lab-git/$u.token)" \
+    -H 'Content-Type: application/json' ${d:+-d "$d"} "$GITEA/api/v1$p"
+}
+gitas() {  # gitas USER git-args...: run git with USER's token as the HTTP password
+  local u=$1; shift
+  git -c credential.helper= -c "credential.helper=!f() { echo username=$u; echo password=\$(cat ~/.lab-git/$u.token); }; f" "$@"
+}
+```
+
+An organisation `lab`, a public repository `platform` in it, and both people as collaborators with write access:
+
+```
+$ api platform POST /orgs '{"username":"lab"}' | jq -r .username; api platform POST /orgs/lab/repos '{"name":"platform","private":false,"default_branch":"main"}' | jq -r .clone_url
+lab
+http://gitea.gitea.svc:3000/lab/platform.git
+$ for u in ana chihiro; do api platform PUT /repos/lab/platform/collaborators/$u '{"permission":"write"}'; done; api platform GET /repos/lab/platform/collaborators | jq -r '.[].login'
+ana
+chihiro
+```
+
+The repository starts with S54's history: a clone of S53's bare repository, its remote pointed at Gitea, today's commit on top (brick 2 shows it), pushed as platform. That push has to come first, because after the next step nobody can push to `main`, admin included. The rule that makes review real, **branch protection** on `main`:
+
+```
+$ api platform POST /repos/lab/platform/branch_protections '{"rule_name":"main","enable_push":false,"required_approvals":1,"enable_approvals_whitelist":true,"approvals_whitelist_username":["chihiro"],"block_on_rejected_reviews":true,"dismiss_stale_approvals":true}' >/dev/null; api platform GET /repos/lab/platform/branch_protections/main | jq -c '{enable_push, required_approvals, approvals_whitelist_username, block_on_rejected_reviews}'
+{"enable_push":false,"required_approvals":1,"approvals_whitelist_username":["chihiro"],"block_on_rejected_reviews":true}
+```
+
+| Field | Means |
+|---|---|
+| `enable_push: false` | nobody pushes to `main` directly; changes arrive only by merging a pull request |
+| `required_approvals: 1` | a pull request needs one approval before it can be merged |
+| `approvals_whitelist_username` | only these people's approvals count: chihiro |
+| `block_on_rejected_reviews` | a "request changes" review blocks the merge |
+| `dismiss_stale_approvals` | a new push to the pull request voids earlier approvals (set, not shown above) |
+
+The last one matters more than it looks: without it, a change can be approved and then quietly replaced before the merge.
+
+## Brick 2 · Three environments, one template
+
+The repository now:
+
+```
+$ git commit --quiet -m 'shop: dev, staging and prod; argocd: ApplicationSet and projects' && gitas platform push --quiet origin main && git log --oneline | head -3 && git ls-files apps argocd
+0a28a42 shop: dev, staging and prod; argocd: ApplicationSet and projects
+86bc2ce argocd: apps as files; dristi chart
+fe4fe12 shop: drop the typo
+apps/shop/base/deployment.yaml
+apps/shop/base/kustomization.yaml
+apps/shop/base/route.yaml
+apps/shop/base/service.yaml
+apps/shop/envs/dev/kustomization.yaml
+apps/shop/envs/prod/kustomization.yaml
+apps/shop/envs/staging/kustomization.yaml
+argocd/dristi.yaml
+argocd/projects.yaml
+argocd/shop.yaml
+```
+
+`apps/shop/base` is S54's shop, made generic: the HTTPRoute's hostname is a placeholder, the image tag is `1.36.1`, and `progressDeadlineSeconds: 60` (S54) so a stuck rollout is reported. The page it serves says which busybox it runs, so you can tell versions apart with curl. Each environment is a Kustomize overlay, a directory with one file. Dev:
+
+```yaml
+# dev: what runs here is the tag below. Promotion is a pull request that changes it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: shop-dev
+resources: [../../base]
+images:
+  - name: docker.io/library/busybox
+    newTag: 1.36.1
+patches:
+  - target: {kind: HTTPRoute, name: shop}
+    patch: |
+      - {op: replace, path: /spec/hostnames/0, value: dev.shop.lab.test}
+```
+
+Staging is the same with `staging` in it. Prod adds two replicas:
+
+```yaml
+# prod (from line 4)
+namespace: shop-prod
+resources: [../../base]
+images:
+  - name: docker.io/library/busybox
+    newTag: 1.36.1
+patches:
+  - target: {kind: HTTPRoute, name: shop}
+    patch: |
+      - {op: replace, path: /spec/hostnames/0, value: prod.shop.lab.test}
+replicas:
+  - {name: shop, count: 2}
+```
+
+That's the whole difference between environments, on purpose. Everything that should be identical is in the base, so "works in staging" says something about prod. And the line that says **what runs** in each environment is `newTag`. A promotion is a change to that line.
+
+Who turns three directories into three Applications? Writing three Application files would work, and you'd write a fourth for the next environment and get one of them subtly wrong. Argo CD's docs: "The ApplicationSet controller is a Kubernetes controller that adds support for an ApplicationSet CustomResourceDefinition (CRD). This controller/CRD enables both automation and greater flexibility managing Argo CD Applications across a large number of clusters and within monorepos, plus it makes self-service usage possible on multitenant Kubernetes clusters."
+
+An ApplicationSet is a **generator** (produces a list of parameter sets) plus a **template** (an Application with placeholders). This one uses the git **directory** generator: one parameter set per directory matching `apps/shop/envs/*`.
+
+```yaml
+# One Application per directory under apps/shop/envs/: shop-dev, shop-staging, shop-prod.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: shop
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - git:
+        repoURL: http://gitea.gitea.svc:3000/lab/platform.git
+        revision: main
+        directories:
+          - path: apps/shop/envs/*
+  template:
+    metadata:
+      name: 'shop-{{.path.basename}}'
+    spec:
+      project: '{{ if eq .path.basename "prod" }}prod{{ else }}nonprod{{ end }}'
+      source:
+        repoURL: http://gitea.gitea.svc:3000/lab/platform.git
+        targetRevision: main
+        path: '{{.path.path}}'
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: 'shop-{{.path.basename}}'
+      syncPolicy:
+        automated: {prune: true, selfHeal: true}
+        syncOptions: [CreateNamespace=true]
+        retry: {limit: 2, backoff: {duration: 5s, factor: 2}}
+```
+
+- `{{.path.basename}}` is the directory's last name (`dev`), `{{.path.path}}` its full path. So `apps/shop/envs/dev` becomes the Application `shop-dev`, syncing that directory into namespace `shop-dev`.
+- `goTemplate` with `missingkey=error`: a typo in a placeholder fails instead of rendering as empty.
+- `CreateNamespace=true`: Argo CD creates `shop-dev` if it's missing. `retry`: S54's lesson, a failed sync retries after 5 s and 10 s instead of waiting minutes.
+- `project` is chosen by the template: `prod` for prod, `nonprod` for the rest.
+
+The projects. The docs: "Projects provide a logical grouping of applications, which is useful when Argo CD is used by multiple teams." They restrict which repositories an Application may use, which clusters and namespaces it may deploy to, and which kinds it may create. In S54 everything was in `default`, which "by default, permits deployments from any source repo, to any cluster, and all resource Kinds."
+
+```yaml
+# What each group of Applications may touch: this repository, and only these namespaces.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: nonprod
+  namespace: argocd
+spec:
+  sourceRepos: [http://gitea.gitea.svc:3000/lab/platform.git]
+  destinations:
+    - {server: https://kubernetes.default.svc, namespace: shop-dev}
+    - {server: https://kubernetes.default.svc, namespace: shop-staging}
+  clusterResourceWhitelist:
+    - {group: "", kind: Namespace}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: prod
+  namespace: argocd
+spec:
+  sourceRepos: [http://gitea.gitea.svc:3000/lab/platform.git]
+  destinations:
+    - {server: https://kubernetes.default.svc, namespace: shop-prod}
+  clusterResourceWhitelist:
+    - {group: "", kind: Namespace}
+```
+
+Namespaced kinds (Deployment, Service, HTTPRoute) are allowed by default. Cluster-scoped kinds are refused unless listed, and `CreateNamespace` needs `Namespace`. Nothing in either project can create a ClusterRole, a CRD, or anything outside its namespaces.
+
+Last, the root Application now points at Gitea instead of S53's `git://` URL (same file as S54, new `repoURL`). Applied, it syncs `argocd/`, which brings the AppProjects and the ApplicationSet, which makes three Applications:
+
+```
+$ kubectl apply -f m/root-app.yaml
+application.argoproj.io/root unchanged
+# all three on 1.36.1 after 4 s
+$ kubectl -n argocd get applications,applicationsets,appprojects
+NAME                                   SYNC STATUS   HEALTH STATUS
+application.argoproj.io/dristi         Synced        Healthy
+application.argoproj.io/root           Synced        Healthy
+application.argoproj.io/shop-dev       Synced        Healthy
+application.argoproj.io/shop-prod      Synced        Healthy
+application.argoproj.io/shop-staging   Synced        Healthy
+
+NAME                              AGE
+applicationset.argoproj.io/shop   46m
+
+NAME                             AGE
+appproject.argoproj.io/default   68m
+appproject.argoproj.io/nonprod   46m
+appproject.argoproj.io/prod      46m
+$ for e in dev staging prod; do get $e; done
+shop on busybox v1.36.1 from shop-75f74bc866-nsd98
+shop on busybox v1.36.1 from shop-75f74bc866-z4jbc
+shop on busybox v1.36.1 from shop-75f74bc866-vc678
+```
+
+(The apply says `unchanged` because this was my second run. The first time it says `configured`.) S54's single `shop` Application is gone: `argocd/shop.yaml` now holds the ApplicationSet instead, so the Application isn't in git any more and the root prunes it. What it had deployed in namespace `s53` isn't deleted with it: an Application without Argo CD's resources finalizer leaves its objects behind when it's deleted (S54's exercise 5). I deleted `s53` by hand.
+
+<Think id="pf-s55-think-newenv" prompt="Before brick 5: Ana adds apps/shop/envs/qa with a kustomization for namespace shop-qa, and the pull request is approved and merged. What does the ApplicationSet do, and what happens next?" revealLabel="Check">
+The generator sees a fourth directory, so the ApplicationSet makes `shop-qa`, in project `nonprod` (it isn't `prod`). But `nonprod` allows only `shop-dev` and `shop-staging` as destinations, so the Application is refused before anything is applied, and no namespace is created. Brick 5 runs it.
+</Think>
+
+## Brick 3 · Webhooks instead of polling
+
+S54 measured 183 and 207 s from push to sync. Promotion is a series of small merges, each followed by "did it work?". At three minutes each, people stop waiting and start merging the next step blind. Argo CD's docs: "Argo CD polls Git/OCI/Helm repositories every three minutes to detect changes to the manifests. To eliminate this delay from polling, the API server can be configured to receive webhook events."
+
+There are two receivers, and both need the push:
+
+```
+$ for url in https://argocd-server.argocd.svc/api/webhook http://argocd-applicationset-controller.argocd.svc:7000/api/webhook; do api platform POST /repos/lab/platform/hooks "{\"type\":\"gitea\",\"config\":{\"url\":\"$url\",\"content_type\":\"json\"},\"events\":[\"push\"],\"active\":true}" | jq -c '{type, url: .config.url}'; done
+{"type":"gitea","url":"https://argocd-server.argocd.svc/api/webhook"}
+{"type":"gitea","url":"http://argocd-applicationset-controller.argocd.svc:7000/api/webhook"}
+```
+
+- `argocd-server`'s `/api/webhook` refreshes the Applications whose `repoURL` matches the repository in the payload. It knows Applications, not ApplicationSets.
+- The ApplicationSet controller has its own, on port 7000. The Git generator page: "The ApplicationSet controller webhook does not use the same API server webhook." Without it, a new directory waits for the controller's own poll: "the ApplicationSet controller polls Git repositories, by default, every 3 minutes to detect changes".
+- The docs' list: "Argo CD supports Git webhook notifications from GitHub, GitLab, Bitbucket, Bitbucket Server, Azure DevOps and Gogs." Gitea isn't in it. Gitea's own webhook type (`gitea`) sends a payload Argo CD reads anyway, and the results below show it working on 3.6.3. That's a tested fact about this version, not a promise.
+
+Three things went wrong before it worked. Each is the kind of thing you hit with any git server:
+
+1. **Gitea refused to call the cluster.** Its webhook delivery said the host was denied by its egress policy. Gitea blocks webhooks to private addresses by default, so a webhook can't be used to probe the network Gitea sits in. `ALLOWED_HOST_LIST` takes the Service range, `10.32.0.0/24` (the API server's `--service-cluster-ip-range`), and nothing more.
+2. **TLS.** `argocd-server` redirects HTTP to HTTPS, and its certificate is self-signed, so Gitea refused it. The lab answer is `SKIP_TLS_VERIFY`. A real setup gives argocd-server a certificate from a CA Gitea trusts (S50's cert-manager).
+3. **The names didn't match.** Argo CD refreshes an Application only if the payload's repository URL matches its `repoURL`. My first version also had an HTTPRoute `git.lab.test` for Gitea, and the URLs in the payload came out with that host when the push came through it. Argo CD's Applications use `gitea.gitea.svc:3000`, so the webhook arrived, was logged, and refreshed nothing. Removing the route and using one name everywhere (the port-forward on k-cp) fixed it.
+
+There's no webhook secret here. The docs say a secret is optional, "since Argo CD will still refresh applications related to the Git repository, even with unauthenticated webhook events. This is safe to do since the contents of webhook payloads are considered untrusted, and will only result in a refresh of the application". A fake webhook can make Argo CD look at git sooner, not deploy something else. If Argo CD is reachable from the internet, set one anyway, so a flood of fake ones can't keep it busy.
+
+## Brick 4 · Promotion by pull request
+
+Helpers for this brick, on top of the library: `pr` pushes a branch as a user and opens a pull request, `approve` reviews as a user, `merge` asks Gitea to merge, `get` fetches an environment's page through Traefik.
+
+```bash
+get() { curl -s --resolve $1.shop.lab.test:31080:192.168.104.3 http://$1.shop.lab.test:31080/; }
+pr() { gitas "$1" push --quiet origin "$2" 2>/dev/null && api "$1" POST /repos/lab/platform/pulls "{\"head\":\"$2\",\"base\":\"main\",\"title\":\"$3\"}" | jq -r .number; }
+merge() { api "$1" POST /repos/lab/platform/pulls/$2/merge '{"Do":"merge"}'; }
+approve() { api "$1" POST /repos/lab/platform/pulls/$2/reviews '{"event":"APPROVED","body":"LGTM"}' | jq -r '.state // .message'; }
+```
+
+Ana has a new release for dev: busybox `1.37.0`. Straight to `main` first, as if it were S53:
+
+```
+$ sed -i 's/newTag: 1.36.1/newTag: 1.37.0/' apps/shop/envs/dev/kustomization.yaml && git commit --quiet -am 'dev: busybox 1.37.0' && gitas ana push origin main 2>&1 | grep -E 'error: [A-Z]|rejected'
+remote: error: Not allowed to push to protected branch main        
+ ! [remote rejected] main -> main (pre-receive hook declined)
+```
+
+The push is refused by the server (`pre-receive hook declined`), not by a convention. So a branch and a pull request, and the merge without a review:
+
+```
+$ git checkout --quiet -b dev-1.37.0 && N=$(pr ana dev-1.37.0 'dev: busybox 1.37.0') && echo "pull request #$N"
+pull request #1
+$ merge ana 1
+{"message":"Does not have enough approvals","url":"http://gitea.gitea.svc:3000/api/swagger"}
+$ approve ana 1
+approve your own pull is not allowed
+$ approve chihiro 1 && merge ana 1 && echo merged
+APPROVED
+merged
+# dev serves v1.37.0 3 s after the merge
+$ kubectl -n argocd logs deploy/argocd-server --since=2m | grep -i -E 'webhook|push event' | sed -E 's/^time="[^"]*" //' | cut -c1-200 | tail -2
+{"app-namespace":"argocd","application":"root","level":"info","msg":"refreshing app from webhook","project":"default","time":"2026-12-08T05:58:06Z"}
+{"level":"info","msg":"Webhook handler completed in 2.518673ms","time":"2026-12-08T05:58:06Z"}
+$ for e in dev staging prod; do get $e; done
+shop on busybox v1.37.0 from shop-56745cffc4-kmzwh
+shop on busybox v1.36.1 from shop-75f74bc866-z4jbc
+shop on busybox v1.36.1 from shop-75f74bc866-vc678
+```
+
+- Merging without an approval: refused. Ana approving her own change: refused. Chihiro approves and the merge goes through.
+- 3 s from the merge to dev serving the new version (polled once a second). `argocd-server` logged the webhook. The last two lines are above; over the whole lab, every push refreshed all five Applications whose `repoURL` is this repository (`root`, `dristi` and the three shop apps), and nothing else.
+- staging and prod are untouched: different directories, different Applications.
+
+Dev ran 1.37.0 for a while and was fine. Promotion to staging means making staging's directory say what dev's says. What differs between them now:
+
+```
+$ git diff --no-index apps/shop/envs/dev apps/shop/envs/staging | grep -E '^[-+] '
+-    newTag: 1.37.0
++    newTag: 1.36.1
+-      - {op: replace, path: /spec/hostnames/0, value: dev.shop.lab.test}
++      - {op: replace, path: /spec/hostnames/0, value: staging.shop.lab.test}
+$ git checkout --quiet -b staging-1.37.0 && sed -i 's/newTag: 1.36.1/newTag: 1.37.0/' apps/shop/envs/staging/kustomization.yaml && git commit --quiet -am 'staging: promote busybox 1.37.0 from dev' && N=$(pr ana staging-1.37.0 'staging: promote 1.37.0') && approve chihiro $N && merge ana $N && echo "#$N merged"
+APPROVED
+#2 merged
+# staging serves v1.37.0 4 s after the merge
+$ git checkout --quiet -b prod-1.37.0 && sed -i 's/newTag: 1.36.1/newTag: 1.37.0/' apps/shop/envs/prod/kustomization.yaml && git commit --quiet -am 'prod: promote busybox 1.37.0 from staging' && N=$(pr ana prod-1.37.0 'prod: promote 1.37.0') && approve chihiro $N && merge ana $N && echo "#$N merged"
+APPROVED
+#3 merged
+# prod serves v1.37.0 5 s after the merge
+$ git log --format='%h %an  %s' -7
+bb45720 ana  Merge pull request 'prod: promote 1.37.0' (#3) from prod-1.37.0 into main
+e740215 ana  prod: promote busybox 1.37.0 from staging
+d7beced ana  Merge pull request 'staging: promote 1.37.0' (#2) from staging-1.37.0 into main
+7611ea7 ana  staging: promote busybox 1.37.0 from dev
+50e603a ana  Merge pull request 'dev: busybox 1.37.0' (#1) from dev-1.37.0 into main
+171d4a6 ana  dev: busybox 1.37.0
+0a28a42 Lab  shop: dev, staging and prod; argocd: ApplicationSet and projects
+```
+
+- Before the promotion, the diff is the tag and the hostname. The hostname is a deliberate difference; the tag is the one to carry over. If you see a third difference, someone changed one environment by hand, and that's worth knowing before you promote.
+- Staging 4 s, prod 5 s after their merges. Before the webhooks worked, the same merges took 160 and 180 s.
+- `git log` is the deploy log: what changed in which environment, in order, every merge a reviewed pull request. Gitea keeps who approved each one.
+
+<Think id="pf-s55-think-branches" prompt="Another common design: one branch per environment (dev, staging, prod), and promotion merges dev into staging. Why does this lesson use one branch and a directory per environment instead?" revealLabel="Check">
+A merge between branches carries everything that differs, including changes that were never meant to leave dev (a debug setting, a hostname), and branches drift apart over time until merges conflict. With directories, everything is visible at once on `main`, the difference between environments is a plain `diff`, and a promotion is a change to exactly the lines you mean. Argo CD's Applications all point at `main`, and the path says which environment.
+</Think>
+
+## Brick 5 · A bad release, and a guard
+
+Ana merges busybox `1.37.9` into dev. That tag doesn't exist.
+
+```
+$ git checkout --quiet -b dev-1.37.9 && sed -i 's/newTag: 1.37.0/newTag: 1.37.9/' apps/shop/envs/dev/kustomization.yaml && git commit --quiet -am 'dev: busybox 1.37.9' && N=$(pr ana dev-1.37.9 'dev: busybox 1.37.9') && approve chihiro $N && merge ana $N && echo "#$N merged"
+APPROVED
+#4 merged
+# shop-dev Degraded 62 s after the merge
+$ kubectl -n argocd get applications -o custom-columns=NAME:.metadata.name,SYNC:.status.sync.status,HEALTH:.status.health.status | grep shop; for e in dev staging prod; do get $e; done
+shop-dev       Synced   Degraded
+shop-prod      Synced   Healthy
+shop-staging   Synced   Healthy
+shop on busybox v1.37.0 from shop-56745cffc4-kmzwh
+shop on busybox v1.37.0 from shop-56745cffc4-d7rhs
+shop on busybox v1.37.0 from shop-56745cffc4-rp65d
+$ git checkout --quiet -b revert-1.37.9 && git revert --no-edit HEAD^2 >/dev/null 2>&1 || git revert --no-edit -m 1 HEAD >/dev/null; git log --oneline -1; N=$(pr ana revert-1.37.9 'dev: back to 1.37.0') && approve chihiro $N && merge ana $N && echo "#$N merged"
+6bdcab3 Revert "dev: busybox 1.37.9"
+APPROVED
+#5 merged
+# shop-dev Healthy 3 s after the merge
+```
+
+- 62 s after the merge, `shop-dev` is Degraded: `progressDeadlineSeconds: 60` fired. Synced and Degraded: Argo CD did what git said, and what git said is broken (S54).
+- All three environments still serve 1.37.0. In dev that's the old ReplicaSet's pod, kept until a new one is ready (S47). Staging and prod never saw it: they change only when someone promotes, and nobody promotes from a Degraded dev.
+- The fix is in git. `git revert` makes a new commit that undoes the bad one, so the history keeps both the mistake and the fix. Through a pull request like any other change: Healthy 3 s after the merge.
+
+The guard. Ana adds a fourth environment, `qa`, by copying staging's directory. Chihiro approves it, maybe without noticing it's a new environment:
+
+```
+$ git checkout --quiet -b add-qa && mkdir apps/shop/envs/qa && sed 's/staging/qa/g' apps/shop/envs/staging/kustomization.yaml > apps/shop/envs/qa/kustomization.yaml && git add -A && git commit --quiet -m 'qa: a new environment' && N=$(pr ana add-qa 'qa environment') && approve chihiro $N && merge ana $N && echo "#$N merged"
+APPROVED
+#6 merged
+# shop-qa generated 3 s after the merge
+$ kubectl -n argocd get application shop-qa -o jsonpath='{.spec.project}: {range .status.conditions[*]}{.type}: {.message}{"\n"}{end}'; kubectl get ns shop-qa
+nonprod: InvalidSpecError: application destination server 'https://kubernetes.default.svc' and namespace 'shop-qa' do not match any of the allowed destinations in project 'nonprod'
+Error from server (NotFound): namespaces "shop-qa" not found
+```
+
+- The ApplicationSet made `shop-qa` 3 s after the merge (its own webhook) and put it in `nonprod`.
+- `nonprod` allows only `shop-dev` and `shop-staging`. Argo CD refused the Application as invalid before applying anything, and `shop-qa` was never created.
+- A new environment is a change to `projects.yaml` too, so it's a visible decision. (I removed `qa` afterwards with one more pull request, and all apps were Synced and Healthy.)
+
+How far does the guard go? The template chooses the project, and the Git generator page warns about exactly that: "If the project field in your ApplicationSet is templated, developers may be able to create Applications under Projects with excessive permissions. For ApplicationSets with a templated project field, the source of truth must be controlled by admins - in the case of git generators, PRs must require admin approval." Here, a directory called `prod` would land in project `prod`, and an edit to `shop.yaml` could change the rule. What stops both is branch protection: no change reaches `main` without Chihiro. On a real team the `argocd/` directory would also have its own owners (GitHub's CODEOWNERS, or a separate repository), so app developers can change their app and not the rules.
+
+## Do it yourself
+
+<Steps>
+
+1. Resize your workers to 2.5 GiB first (the aside above). Then deploy Gitea, create the three users with tokens in files you never print, and protect `main` as above. Prove that a direct push is refused.
+2. Move your S54 repository into Gitea, restructure shop into a base and three overlays, and replace S54's shop Application with the ApplicationSet and the two projects. Check that the root prunes the old Application, and find out what happened to namespace `s53`.
+3. Time a merge to dev with polling only (no webhooks), then add both webhooks and time it again. Break one webhook on purpose (a wrong host in the URL) and find where Gitea shows the failed delivery.
+4. Promote a release from dev to staging to prod by pull request. Before each, `git diff --no-index` the two directories and explain every line.
+5. Open a pull request, have Chihiro approve it, then push one more commit to it as Ana and try to merge. What does `dismiss_stale_approvals` do, and why does it matter?
+6. Add `qa` properly: what do you change besides the new directory, and in which order should the pull requests go?
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="Promotion here means changing which line in which file?"
+  options={[
+    'The image in apps/shop/base/deployment.yaml for all envs',
+    'The targetRevision of the shop ApplicationSet in argocd/',
+    'newTag in the next environment\'s kustomization.yaml file',
+  ]}
+  answer={2}
+>
+Each environment's overlay sets its own tag. Changing the base would change every environment at once; the ApplicationSet says which directories become Applications, not what runs in them.
+</Quiz>
+
+<Quiz
+  question="A push to Gitea reaches argocd-server's webhook, which logs it, but no Application refreshes. Most likely cause?"
+  options={[
+    'The URL in the payload differs from the apps\' repoURL',
+    'The webhook has no shared secret, so Argo CD ignores it',
+    'The ApplicationSet controller must forward it to apps',
+  ]}
+  answer={0}
+>
+Argo CD refreshes the Applications whose `repoURL` matches the repository in the payload. A different host for the same repository matches nothing. A secret is optional, and argocd-server refreshes Applications itself.
+</Quiz>
+
+<Quiz
+  question="A pull request adds apps/shop/envs/qa, and nonprod allows only shop-dev and shop-staging. After the merge:"
+  options={[
+    'Nothing: the generator ignores directories it hasn\'t seen',
+    'shop-qa is generated, refused, and no namespace is made',
+    'shop-qa deploys, since CreateNamespace makes its namespace',
+  ]}
+  answer={1}
+>
+The generator makes the Application, and the project refuses its destination as invalid before any sync. CreateNamespace is a sync option, and there's no sync.
+</Quiz>
+
+<Quiz
+  question="Dev got a bad image tag and is Degraded. What do staging and prod run, and what is the fix?"
+  options={[
+    'The bad tag too; roll each app back in the Argo CD UI',
+    'Nothing, as Argo CD stops all apps in the same project',
+    'Their own tag still; revert the dev change by pull request',
+  ]}
+  answer={2}
+>
+Each environment changes only when its own directory does, so staging and prod keep what they had. The fix is a revert in git, reviewed like any change, so git stays the truth.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s55-teachback" prompt="Explain to a teammate, in 5–6 sentences, how a release gets from dev to prod in this setup, who can stop it at which point, and what keeps a new environment from appearing by accident." revealLabel="Compare with a model answer">
+*Model answer:* The repository has a Kustomize base for shop and an overlay per environment, and an ApplicationSet turns each overlay directory into an Argo CD Application in its own namespace. What runs in an environment is the `newTag` line in its overlay, so a release is a pull request that changes dev's tag, and a promotion is a pull request that copies that tag into the next environment once the one before is healthy. `main` is protected: nobody can push to it, and a merge needs an approval from Chihiro, not from the author, so every change to every environment is reviewed and recorded in git log. Webhooks from Gitea to argocd-server and to the ApplicationSet controller make each merge show up in about 3 s, instead of after three minutes of polling. A bad release shows up as Degraded in dev and goes no further, because nothing promotes from a Degraded environment, and the fix is a revert, also by pull request. AppProjects limit each Application to its namespaces, so a new environment directory is refused until someone also allows it in a project, and since the template chooses the project, the `argocd/` directory must be as tightly reviewed as anything in the repository.
+</Think>
+
+**Next:** S56, canaries with metrics: Argo Rollouts sends a small share of prod's traffic to the new version, watches its error rate, and promotes or aborts by itself.
