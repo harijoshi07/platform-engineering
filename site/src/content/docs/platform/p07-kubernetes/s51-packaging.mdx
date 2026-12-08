@@ -1,0 +1,814 @@
+---
+title: 'S51 · Packaging'
+description: "One app, several environments, without copies: Kustomize's base and overlays (patches, generated ConfigMaps whose hash rolls the pods), Helm's templates, values and releases (install, upgrade, rollback, and where the history lives), and Dristi as a Helm chart with required values, Spring's probe paths, a locked-down container and a service-link trap fixed in chart 0.1.1."
+sidebar:
+  label: 'S51 · Packaging'
+  order: 51
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈3 h">
+**one app, two places** → **Kustomize: patch a base** → **Helm: fill a template** → **Dristi as a chart**. Win: the same shop runs in dev and prod from one base with two small overlays, a Helm release that you upgrade and roll back, and a chart for Dristi that refuses to render without an image tag and a hostname. You also see, in real output, the problem each tool exists to solve.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s51-recall-modules" prompt="S39: Dristi needed a staging server like production, only smaller. What was wrong with copying the directory, and what did you do instead?" revealLabel="Check">
+Two copies of the same 70 lines drift apart: a fix made in one has to be remembered in the other. Instead the shared code became a module with a few inputs (name, instance type, SSH range), and each environment became a small root module that calls it with its own values, in its own state. ([S39](../../p06-iac/s39-modules/))
+</Think>
+
+<Think id="pf-s51-recall-undo" prompt="S47: after `kubectl rollout undo`, what did the Deployment go back to, and what was the warning about your YAML file?" revealLabel="Check">
+To the previous ReplicaSet, which was still there scaled to 0, so it took seconds. The warning: `undo` changed the cluster, not the file, so the next `kubectl apply` of the file brings back whatever the file says. ([S47](../s47-workloads/))
+</Think>
+
+## The problem
+
+`shop`'s manifests so far are one set of files for one namespace. Real apps run in several places: dev, staging, prod, sometimes one per customer. What changes between them is small: a namespace, a hostname, the replica count, resources, a setting or two. What stays is everything else. Copy the files and you're back in S39's trap. Kubernetes has two common answers, and they're built on opposite ideas:
+
+- **Kustomize** keeps plain YAML and **patches** it: a base that's valid on its own, plus a small overlay per environment that says what's different.
+- **Helm** turns the YAML into **templates** with holes, and fills the holes from **values**. It also installs the result as a named, versioned **release**.
+
+## Brick 1 · Kustomize: patch a base
+
+The docs: "Kustomize is a standalone tool to customize Kubernetes objects through a kustomization file." It's also built into kubectl (`kubectl kustomize`, `apply -k`); this one is v5.8.1. The layout:
+
+```
+$ find k -type f | sort
+k/base/deployment.yaml
+k/base/kustomization.yaml
+k/base/route.yaml
+k/base/service.yaml
+k/overlays/dev/kustomization.yaml
+k/overlays/dev/namespace.yaml
+k/overlays/prod/kustomization.yaml
+k/overlays/prod/namespace.yaml
+k/overlays/prod/resources.yaml
+```
+
+The base is the shop you know (Deployment, Service, HTTPRoute), with one difference: the greeting comes from a ConfigMap the base **generates**:
+
+```yaml
+# The base: plain manifests, valid on their own, with nothing environment-specific.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+  - route.yaml
+configMapGenerator:
+  - name: shop-config
+    literals:
+      - GREETING=hello
+```
+
+The overlays. Each one names the base, sets a namespace, and lists only what's different:
+
+```yaml
+# dev: its own namespace and hostname. Everything else as in the base.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: s51-dev
+resources:
+  - ../../base
+  - namespace.yaml
+patches:
+  - target: {kind: HTTPRoute, name: shop}
+    patch: |
+      - op: replace
+        path: /spec/hostnames/0
+        value: dev.shop.lab.test
+configMapGenerator:
+  - name: shop-config
+    behavior: merge
+    literals:
+      - GREETING=hello (dev)
+```
+
+```yaml
+# prod: three replicas, resource requests, a more exact image tag, its own hostname.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: s51-prod
+resources:
+  - ../../base
+  - namespace.yaml
+replicas:
+  - name: shop
+    count: 3
+images:
+  - name: docker.io/library/busybox
+    newTag: 1.37.0
+patches:
+  - path: resources.yaml
+  - target: {kind: HTTPRoute, name: shop}
+    patch: |
+      - op: replace
+        path: /spec/hostnames/0
+        value: prod.shop.lab.test
+configMapGenerator:
+  - name: shop-config
+    behavior: merge
+    literals:
+      - GREETING=hello (prod)
+```
+
+```yaml
+# A strategic merge patch: looks like a piece of the Deployment, merged into it by name.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 32Mi}
+```
+
+Three kinds of change, all common:
+
+- **Built-in transformers**: `namespace`, `replicas`, `images` (here a more exact tag) set one thing everywhere it appears.
+- **A JSON patch** (RFC 6902: an operation, a path, a value) for one precise edit: the route's hostname.
+- **A strategic merge patch**: a fragment that looks like the object, merged in by name. Kubernetes knows `containers` is a list keyed by `name`, so `web` gets resources added rather than the list replaced.
+
+`kubectl kustomize` only renders; nothing touches the cluster:
+
+```
+$ kubectl kustomize k/overlays/dev | grep -E '^kind|^  name|namespace:|GREETING|hostnames|- dev'
+kind: Namespace
+  name: s51-dev
+  GREETING: hello (dev)
+kind: ConfigMap
+  name: shop-config-tt2dk47944
+  namespace: s51-dev
+kind: Service
+  name: shop
+  namespace: s51-dev
+kind: Deployment
+  name: shop
+  namespace: s51-dev
+          echo "$GREETING from $(hostname)" > index.html
+kind: HTTPRoute
+  name: shop
+  namespace: s51-dev
+  hostnames:
+  - dev.shop.lab.test
+    namespace: traefik
+```
+
+And the whole difference between dev and prod is exactly what the overlays say, nothing else:
+
+```
+$ diff <(kubectl kustomize k/overlays/dev) <(kubectl kustomize k/overlays/prod)
+4c4
+<   name: s51-dev
+---
+>   name: s51-prod
+8c8
+<   GREETING: hello (dev)
+---
+>   GREETING: hello (prod)
+11,12c11,12
+<   name: shop-config-tt2dk47944
+<   namespace: s51-dev
+---
+>   name: shop-config-kmdf8cf7k9
+>   namespace: s51-prod
+18c18
+<   namespace: s51-dev
+---
+>   namespace: s51-prod
+30c30
+<   namespace: s51-dev
+---
+>   namespace: s51-prod
+32c32
+<   replicas: 1
+---
+>   replicas: 3
+54,55c54,55
+<             name: shop-config-tt2dk47944
+<         image: docker.io/library/busybox:1.37
+---
+>             name: shop-config-kmdf8cf7k9
+>         image: docker.io/library/busybox:1.37.0
+63a64,69
+>         resources:
+>           limits:
+>             memory: 32Mi
+>           requests:
+>             cpu: 10m
+>             memory: 16Mi
+69c75
+<   namespace: s51-dev
+---
+>   namespace: s51-prod
+72c78
+<   - dev.shop.lab.test
+---
+>   - prod.shop.lab.test
+```
+
+Note the ConfigMap's name: `shop-config-…` with a suffix. The docs: "The generated ConfigMaps and Secrets have a content hash suffix appended. This ensures that a new ConfigMap or Secret is generated when the contents are changed." Kustomize also rewrites every reference to it, so the Deployment's `configMapRef` names the hashed one too. Apply both:
+
+```
+$ kubectl apply -k k/overlays/dev && kubectl apply -k k/overlays/prod
+namespace/s51-dev created
+configmap/shop-config-tt2dk47944 created
+service/shop created
+deployment.apps/shop created
+httproute.gateway.networking.k8s.io/shop created
+namespace/s51-prod created
+configmap/shop-config-kmdf8cf7k9 created
+service/shop created
+deployment.apps/shop created
+httproute.gateway.networking.k8s.io/shop created
+$ kubectl get deploy,cm -n s51-dev; kubectl get deploy,cm -n s51-prod
+NAME                   READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/shop   1/1     1            1           6s
+
+NAME                               DATA   AGE
+configmap/kube-root-ca.crt         1      6s
+configmap/shop-config-tt2dk47944   1      6s
+NAME                   READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/shop   3/3     3            3           5s
+
+NAME                               DATA   AGE
+configmap/kube-root-ca.crt         1      5s
+configmap/shop-config-kmdf8cf7k9   1      5s
+$ get dev.shop.lab.test; get prod.shop.lab.test
+hello (dev) from shop-687c8cc57f-h6k4l
+hello (prod) from shop-557c84dc7d-pxcmd
+```
+
+<Think id="pf-s51-think-hash" prompt="Before reading on: why would you want a new ConfigMap name every time the content changes, instead of updating the one ConfigMap in place?" revealLabel="Check">
+A Deployment rolls out only when its pod template changes. Edit a ConfigMap in place and the template doesn't change, so running pods keep the values they read at start (environment variables are read once). With a new name, the Deployment's `configMapRef` changes, so the template changes, so there's a rollout: new pods with the new config, gated by readiness, and `rollout undo` goes back to the old name, which still exists.
+</Think>
+
+Change prod's greeting, and look before applying (`kubectl diff` asks the API server what would change):
+
+```
+$ sed -i 's/GREETING=hello (prod)/GREETING=namaste (prod)/' k/overlays/prod/kustomization.yaml && kubectl diff -k k/overlays/prod | grep -E '^[-+] ' | grep -v -E 'generation|resourceVersion|uid|creationTimestamp'
+-            name: shop-config-kmdf8cf7k9
++            name: shop-config-44h6c7tkmc
++  GREETING: namaste (prod)
++  name: shop-config-44h6c7tkmc
++  namespace: s51-prod
+$ kubectl apply -k k/overlays/prod && kubectl -n s51-prod rollout status deploy/shop --timeout=90s | tail -1
+namespace/s51-prod unchanged
+configmap/shop-config-44h6c7tkmc created
+service/shop unchanged
+deployment.apps/shop configured
+httproute.gateway.networking.k8s.io/shop configured
+deployment "shop" successfully rolled out
+$ get prod.shop.lab.test; kubectl -n s51-prod get cm
+namaste (prod) from shop-5d765d5cd5-wdj62
+NAME                     DATA   AGE
+kube-root-ca.crt         1      13s
+shop-config-44h6c7tkmc   1      8s
+shop-config-kmdf8cf7k9   1      13s
+```
+
+- A new ConfigMap and a new reference to it: the Deployment rolled.
+- The old ConfigMap is still there. `kubectl apply` never deletes what's no longer in the files. Old ConfigMaps are harmless and make a rollback possible, but they pile up. Phase 8's tools (S54) prune them.
+- The HTTPRoute says `configured` though nothing in it changed. For custom resources kubectl can't do a strategic merge, so it sends a patch that replaces the whole `parentRefs` list, and the live list has two fields the API server filled in (`group`, `kind`). The patch is a no-op.
+
+**A 502 I didn't plan.** On my first run of this, a request made the moment `rollout status` returned got a `502`. Traefik's log says where it went:
+
+```
+$ kubectl -n traefik logs deploy/traefik --since=5m | grep "prod.shop\|s51-prod" | grep " 502 " | tail -1 | sed -E "s/^.*\] //"
+"GET / HTTP/1.1" 502 11 "-" "-" 311 "listener-web-http-5b3226d4ebd42b7200f1@kubernetesgateway -> httproute-s51-prod-shop-gw-traefik-main-ep-web-0-4b1028adc0dc0a82f637@kubernetesgateway" "http://10.200.0.25:8080" 3086ms
+$ kubectl -n s51-prod get pods -o wide | awk '{print $1,$6}'
+NAME IP
+shop-7484b758f8-jl948 10.200.0.27
+shop-7484b758f8-kznrz 10.200.0.26
+shop-7484b758f8-vdxpn 10.200.1.32
+```
+
+It went to `10.200.0.25` and waited 3 s: an old pod, already gone. The new pods were `.26`, `.27` and `.32`. The rollout was done, but Traefik hadn't read the new endpoints yet. The fix is S31's drain: the old pod keeps serving for a few seconds after it's told to stop (in Kubernetes, a `preStop` sleep), so every proxy has time to stop sending it traffic. For now, know that "rolled out" and "every proxy knows" are not the same moment.
+
+## Brick 2 · Helm: fill a template
+
+The docs: "Helm is the package manager for Kubernetes." And: "Helm packages these related manifests into a single unit called a chart, which you can version, share, install, and roll back as one release." Helm is one binary; this is v4.3.2 (arm64, checksum checked against the release's `.sha256sum`).
+
+A chart is a directory: `Chart.yaml` (its name and version), `values.yaml` (the knobs and their defaults), and `templates/` (Go's template language, plus Helm's own functions):
+
+```yaml
+apiVersion: v2
+name: shop
+description: The shop demo app, as a Helm chart
+type: application
+version: 0.1.0        # the chart's own version: bump it when the templates change
+appVersion: "1.37"    # the version of the app it installs (here, the busybox tag)
+```
+
+```yaml
+# Every knob the chart offers, with its default. Override with -f file.yaml or --set key=value.
+replicas: 1
+image:
+  repository: docker.io/library/busybox
+  tag: ""             # empty: use the chart's appVersion
+greeting: hello
+route:
+  enabled: true
+  host: shop.lab.test
+resources: {}
+```
+
+The Deployment template, where most of the holes are:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels: {app: {{ .Release.Name }}}
+  template:
+    metadata:
+      labels: {app: {{ .Release.Name }}}
+      annotations:
+        # changes whenever the ConfigMap's content does, so a new greeting rolls the pods
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      containers:
+        - name: web
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          command: [sh, -c]
+          args:
+            - |
+              mkdir -p /www && cd /www
+              echo "$GREETING from $(hostname)" > index.html
+              httpd -f -p 8080 -h /www &
+              trap 'kill $!; exit 0' TERM
+              wait
+          envFrom:
+            - configMapRef: {name: {{ .Release.Name }}-config}
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /, port: 8080}
+            periodSeconds: 2
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+```
+
+- `.Release.Name` is the name you install under. Every object is named after it, so one chart can be installed twice in one namespace.
+- `default .Chart.AppVersion`: an empty tag means "the app version this chart was made for".
+- `with` and `toYaml | nindent 12`: if `resources` is set, write it as YAML, indented 12 spaces. Indentation inside templates is the price of Helm; `helm template` is how you check it.
+- `checksum/config` is Helm's answer to the problem Kustomize solved with a hash suffix: the ConfigMap keeps its name, but its hash goes into the pod template, so a change still rolls the pods.
+
+Lint, and render with values from the command line:
+
+```
+$ sha256sum up/helm-v4.3.2-linux-arm64.tar.gz | cut -c1-16; helm version
+df31cb61680ef728
+version.BuildInfo{Version:"v4.3.2", GitCommit:"8346aaa55e7161f7c547212d0a87f01367976727", GitTreeState:"clean", GoVersion:"go1.27.4", KubeClientVersion:"v1.37"}
+$ find charts/shop -type f | sort; helm lint charts/shop
+charts/shop/Chart.yaml
+charts/shop/templates/configmap.yaml
+charts/shop/templates/deployment.yaml
+charts/shop/templates/route.yaml
+charts/shop/templates/service.yaml
+charts/shop/values.yaml
+==> Linting charts/shop
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+```
+
+```
+$ helm template web charts/shop --set greeting=hi --set route.host=web.lab.test | grep -E '^# Source|GREETING|image:|checksum|hostnames' -A0
+# Source: shop/templates/configmap.yaml
+--
+  GREETING: "hi"
+--
+# Source: shop/templates/service.yaml
+--
+# Source: shop/templates/deployment.yaml
+--
+        checksum/config: 7ef8cdef6635b83f34d777ebe695b6e0145ef853726d0db5fcd4251bc5ad9d71
+--
+          image: "docker.io/library/busybox:1.37"
+--
+              echo "$GREETING from $(hostname)" > index.html
+--
+# Source: shop/templates/route.yaml
+--
+  hostnames: ["web.lab.test"]
+```
+
+(The `--` lines are grep's separators.) Now install it. A **release** is one installed copy of a chart, with a name, in a namespace:
+
+```
+$ helm install web charts/shop -n s51-helm --create-namespace --set route.host=helm.shop.lab.test --wait --timeout 90s
+NAME: web
+LAST DEPLOYED: Tue Dec  8 04:06:12 2026
+NAMESPACE: s51-helm
+STATUS: deployed
+REVISION: 1
+DESCRIPTION: Install complete
+TEST SUITE: None
+$ get helm.shop.lab.test
+hello from web-ddcd79554-9q7pj
+```
+
+Upgrade with new values. `--reuse-values` keeps the values from the last release (the hostname) and adds these:
+
+```
+$ helm upgrade web charts/shop -n s51-helm --reuse-values --set greeting=namaste --set replicas=2 --wait --timeout 90s | head -3
+Release "web" has been upgraded. Happy Helming!
+NAME: web
+LAST DEPLOYED: Tue Dec  8 04:06:19 2026
+$ get helm.shop.lab.test; kubectl -n s51-helm get deploy web
+namaste from web-7f68f4f678-6fc5p
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    2/2     2            2           14s
+```
+
+Every install, upgrade and rollback is a numbered revision:
+
+```
+$ helm history web -n s51-helm
+REVISION	UPDATED                 	STATUS    	CHART     	APP VERSION	DESCRIPTION     
+1       	Tue Dec  8 04:06:12 2026	superseded	shop-0.1.0	1.37       	Install complete
+2       	Tue Dec  8 04:06:19 2026	deployed  	shop-0.1.0	1.37       	Upgrade complete
+$ helm rollback web 1 -n s51-helm --wait --timeout 90s && helm history web -n s51-helm | tail -1
+Rollback was a success! Happy Helming!
+3       	Tue Dec  8 04:06:27 2026	deployed  	shop-0.1.0	1.37       	Rollback to 1   
+$ get helm.shop.lab.test; kubectl -n s51-helm get deploy web
+hello from web-ddcd79554-vlhxd
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    1/1     1            1           20s
+```
+
+- Revision 2 ran 2 replicas saying `namaste`. The rollback made **revision 3** with revision 1's values. History only grows.
+- The pod after the rollback is `web-ddcd79554-…`, the same ReplicaSet hash as revision 1's pod: same template, same ReplicaSet, as in S47.
+
+Where does Helm keep that history? In the cluster, next to the release:
+
+```
+$ kubectl -n s51-helm get secret -l owner=helm
+NAME                        TYPE                 DATA   AGE
+sh.helm.release.v1.web.v1   helm.sh/release.v1   1      21s
+sh.helm.release.v1.web.v2   helm.sh/release.v1   1      15s
+sh.helm.release.v1.web.v3   helm.sh/release.v1   1      7s
+$ kubectl -n s51-helm get secret sh.helm.release.v1.web.v2 -o jsonpath='{.data.release}' | base64 -d | base64 -d | gzip -d | jq -r '.config, (.manifest | length)'
+{
+  "greeting": "namaste",
+  "replicas": 2,
+  "route": {
+    "host": "helm.shop.lab.test"
+  }
+}
+1587
+```
+
+One Secret per revision, holding the chart, the values and the rendered manifest, gzipped and base64-encoded twice (once by Helm, once by the Secret). That's how `helm rollback` knows what revision 1 was, and how `helm upgrade` from another laptop knows the current state. It's also why anything you pass in values ends up in those Secrets: who can read Secrets in the namespace can read your values.
+
+One Helm 4 change worth knowing. The Helm 4 overview: "Helm 4 will default to server-side apply when installing a new Chart release." The API server tracks which fields Helm owns (the field managers from S44), so a conflict with another tool is reported instead of silently overwritten.
+
+<Think id="pf-s51-think-undo" prompt="S47's warning was that `rollout undo` changes the cluster and not your file. Does `helm rollback` have the same problem?" revealLabel="Check">
+Yes, in a different place. The release history in the cluster is correct (revision 3 says "Rollback to 1"), but the values in your git repository or your shell history still say `namaste`. The next `helm upgrade` with those values brings `namaste` back. The fix is the same: change the source of truth and apply it, which is phase 8's subject.
+</Think>
+
+## Brick 3 · Dristi as a chart
+
+Dristi is a Spring Boot app in one container. Its own files say: port 8080, a `dristi` user with uid 10001, Spring's actuator included, and all settings from environment variables (`DRISTI_DB_URL`, `DRISTI_AUTH_SECRET` and about forty more; [Dristi lesson 11](../../../lessons/0011-config-and-secrets/)). Postgres stays off the cluster (S49), so do Redis and S3. That leaves a small chart:
+
+```yaml
+image:
+  repository: ""        # required: e.g. ghcr.io/<gh-user>/dristi
+  tag: ""               # required: an immutable sha tag, never latest
+replicas: 1
+host: ""                # required: the public name, e.g. <you>.duckdns.org
+gateway:
+  name: main
+  namespace: traefik
+  sectionName: https
+# All of .env goes into this Secret, made outside the chart:
+#   kubectl create secret generic dristi-env --from-env-file=.env
+envSecret: dristi-env
+springProfile: prod
+resources:
+  requests: {cpu: 250m, memory: 512Mi}
+  limits: {memory: 768Mi}
+# Only for testing the chart with a stand-in image. Empty: the image's own entrypoint.
+command: []
+```
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels: {app.kubernetes.io/name: dristi, app.kubernetes.io/instance: {{ .Release.Name }}}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: dristi, app.kubernetes.io/instance: {{ .Release.Name }}}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001            # the dristi user from the Dockerfile
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: app
+          image: "{{ required "image.repository is required" .Values.image.repository }}:{{ required "image.tag is required" .Values.image.tag }}"
+          {{- with .Values.command }}
+          command: {{ toJson . }}
+          {{- end }}
+          envFrom:
+            - secretRef: {name: {{ .Values.envSecret }}}
+          env:
+            - {name: SPRING_PROFILES_ACTIVE, value: {{ .Values.springProfile | quote }}}
+            - {name: SERVER_PORT, value: "8080"}
+            - {name: SERVER_SERVLET_SESSION_COOKIE_SECURE, value: "true"}
+          ports:
+            - {name: http, containerPort: 8080}
+          startupProbe:             # a JVM can take a while: up to 30 × 5 s before liveness starts
+            httpGet: {path: /actuator/health/liveness, port: http}
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /actuator/health/liveness, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /actuator/health/readiness, port: http}
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}  # the JVM and Tomcat need a writable /tmp
+      volumes:
+        - {name: tmp, emptyDir: {}}
+```
+
+Choices worth a sentence each:
+
+- **`required`**: no default image, tag or hostname. A chart that installs `latest` when someone forgets a flag is a chart that will one day install the wrong thing.
+- **Probes on Spring's own endpoints.** Spring Boot's docs: the liveness and readiness states are "exposed as separate HTTP Probes by using health groups: "/actuator/health/liveness" and "/actuator/health/readiness"". The startup probe gives the JVM up to 150 s before liveness starts (S47).
+- **Locked down**: not root, no privilege escalation, no capabilities, a read-only root filesystem with a writable `/tmp` (S26's and S27's ideas, as fields).
+- **Secrets stay out of the chart.** The chart only names `dristi-env`; you make that Secret from `.env` outside Helm, so no secret is in values or in the release history. (S75 does secrets properly.)
+- **Requests sized for a JVM**: 512 Mi, limit 768 Mi.
+
+The Service and HTTPRoute are as in brick 2, plus a `NOTES.txt` Helm prints after an install. Lint, and render with nothing set:
+
+```
+$ find charts/dristi -type f | sort; helm lint charts/dristi
+charts/dristi/Chart.yaml
+charts/dristi/templates/deployment.yaml
+charts/dristi/templates/NOTES.txt
+charts/dristi/templates/route.yaml
+charts/dristi/templates/service.yaml
+charts/dristi/values.yaml
+level=WARN msg="missing required values" message="host is required"
+level=WARN msg="missing required values" message="image.repository is required"
+level=WARN msg="missing required values" message="image.tag is required"
+==> Linting charts/dristi
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+$ helm template dristi charts/dristi
+Error: execution error at (dristi/templates/route.yaml:8:17): host is required
+
+Use --debug flag to render out invalid YAML
+```
+
+Render with real-looking values and have the API server check the result without storing it (`--dry-run=server` runs everything up to etcd: schemas, defaults, admission):
+
+```
+$ helm template dristi charts/dristi --set image.repository=ghcr.io/example/dristi --set image.tag=sha-0123abc --set host=dristi.example.com | grep -E 'image:|path: /actuator|runAsUser|readOnlyRoot|secretRef|sectionName'
+        runAsUser: 10001            # the dristi user from the Dockerfile
+          image: "ghcr.io/example/dristi:sha-0123abc"
+            - secretRef: {name: dristi-env}
+            httpGet: {path: /actuator/health/liveness, port: http}
+            httpGet: {path: /actuator/health/liveness, port: http}
+            httpGet: {path: /actuator/health/readiness, port: http}
+            readOnlyRootFilesystem: true
+      sectionName: https
+$ kubectl create namespace dristi-lab && helm template dristi charts/dristi --set image.repository=ghcr.io/example/dristi --set image.tag=sha-0123abc --set host=dristi.example.com | kubectl apply --dry-run=server -n dristi-lab -f -
+namespace/dristi-lab created
+service/dristi created (server dry run)
+deployment.apps/dristi created (server dry run)
+httproute.gateway.networking.k8s.io/dristi created (server dry run)
+```
+
+**Installing it here.** Dristi's image is built for amd64 only ([Dristi lesson 8](../../../lessons/0008-where-the-box-comes-from/)), and this cluster is arm64. So the lab installs the chart with a values file that swaps in a busybox **stand-in**: same port, same health paths, same user, same locked-down container. Everything else is the real chart:
+
+```yaml
+# Lab only. Dristi's image is built for amd64 and this cluster is arm64, so a busybox stand-in
+# answers on the same port and health paths. Everything else in the chart is as for the real app.
+image:
+  repository: docker.io/library/busybox
+  tag: 1.37.0
+host: dristi.lab.test
+gateway: {name: main, namespace: traefik, sectionName: http}
+resources:
+  requests: {cpu: 10m, memory: 16Mi}
+  limits: {memory: 32Mi}
+command:
+  - sh
+  - -c
+  - |
+    mkdir -p /tmp/www/actuator/health && cd /tmp/www
+    echo '{"status":"UP"}' > actuator/health/liveness
+    echo '{"status":"UP"}' > actuator/health/readiness
+    echo "dristi stand-in on $(hostname)" > index.html
+    httpd -f -p 8080 -h /tmp/www &
+    trap 'kill $!; exit 0' TERM
+    wait
+```
+
+The Secret, made with a random value that's never printed, then the install:
+
+```
+$ kubectl -n dristi-lab create secret generic dristi-env --from-literal=DRISTI_AUTH_SECRET="$(openssl rand -hex 24)" --from-literal=DRISTI_DB_URL=jdbc:postgresql://db.internal.example:5432/dristi
+secret/dristi-env created
+$ helm install dristi charts/dristi -n dristi-lab -f values-lab.yaml --wait --timeout 90s | tail -4
+NOTES:
+Dristi 1.37.0 is installed as release dristi in dristi-lab.
+It answers at https://dristi.lab.test/ once the Gateway's listener has a certificate for that name.
+It reads its settings from Secret dristi-env: make it before the pods can start.
+$ kubectl -n dristi-lab get pods,svc,httproute
+NAME                          READY   STATUS    RESTARTS   AGE
+pod/dristi-856b7bbd9f-8c6vb   1/1     Running   0          9s
+
+NAME             TYPE        CLUSTER-IP    EXTERNAL-IP   PORT(S)   AGE
+service/dristi   ClusterIP   10.32.0.222   <none>        80/TCP    9s
+
+NAME                                         HOSTNAMES             AGE
+httproute.gateway.networking.k8s.io/dristi   ["dristi.lab.test"]   9s
+$ get dristi.lab.test /; get dristi.lab.test /actuator/health/readiness
+dristi stand-in on dristi-856b7bbd9f-8c6vb
+{"status":"UP"}
+$ kubectl -n dristi-lab exec deploy/dristi -- sh -c 'id; env | grep -o "^DRISTI_[A-Z0-9_]*" | sort; touch /x'
+uid=10001 gid=0(root) groups=0(root)
+DRISTI_AUTH_SECRET
+DRISTI_DB_URL
+DRISTI_PORT
+DRISTI_PORT_80_TCP
+DRISTI_PORT_80_TCP_ADDR
+DRISTI_PORT_80_TCP_PORT
+DRISTI_PORT_80_TCP_PROTO
+DRISTI_SERVICE_HOST
+DRISTI_SERVICE_PORT
+DRISTI_SERVICE_PORT_HTTP
+touch: /x: Read-only file system
+command terminated with exit code 1
+```
+
+- The route works through the gateway, and the readiness path answers.
+- uid 10001, and `/` is read-only. (gid 0: busybox has no user 10001, so the runtime fell back to group 0.)
+- The two `DRISTI_` variables from the Secret are there. So are **eight** more nobody asked for.
+
+Those are **service links**: for every Service in the namespace, the kubelet adds `<NAME>_SERVICE_HOST`, `<NAME>_PORT` and friends to each container, a leftover from Docker's links (S47 used `$SHOP_SERVICE_HOST` before there was DNS). A Service called `dristi` produces variables starting with `DRISTI_`, exactly the prefix Spring maps to Dristi's `dristi.*` settings. Dristi has no `dristi.port` or `dristi.service` setting today, so nothing breaks. The day someone adds one, its value comes from Kubernetes. Turn them off, and set the group while you're there. That's a template change, so it's a new chart version:
+
+```
+$ diff charts/dristi charts/dristi-0.1.1 -r
+diff -r charts/dristi/Chart.yaml charts/dristi-0.1.1/Chart.yaml
+5c5
+< version: 0.1.0
+---
+> version: 0.1.1
+diff -r charts/dristi/templates/deployment.yaml charts/dristi-0.1.1/templates/deployment.yaml
+13a14
+>       enableServiceLinks: false     # no FOO_SERVICE_HOST-style variables: Spring would read DRISTI_* as dristi.*
+16a18
+>         runAsGroup: 10001
+$ helm upgrade dristi charts/dristi-0.1.1 -n dristi-lab -f values-lab.yaml --wait --timeout 90s | sed -n 2,6p
+NAME: dristi
+LAST DEPLOYED: Tue Dec  8 04:12:04 2026
+NAMESPACE: dristi-lab
+STATUS: deployed
+REVISION: 2
+$ kubectl -n dristi-lab exec deploy/dristi -- sh -c 'id; env | grep -o "^DRISTI_[A-Z0-9_]*" | sort'
+uid=10001 gid=10001 groups=10001
+DRISTI_AUTH_SECRET
+DRISTI_DB_URL
+$ helm history dristi -n dristi-lab
+REVISION	UPDATED                 	STATUS    	CHART       	APP VERSION	DESCRIPTION     
+1       	Tue Dec  8 04:11:55 2026	superseded	dristi-0.1.0	           	Install complete
+2       	Tue Dec  8 04:12:04 2026	deployed  	dristi-0.1.1	           	Upgrade complete
+```
+
+Two variables, gid 10001, and a history that says which chart version brought the fix. Finally, a chart is shared as a `.tgz`:
+
+```
+$ helm package charts/dristi -d /tmp | sed 's|: .*/|: |'; tar tzf /tmp/dristi-0.1.0.tgz
+Successfully packaged chart and saved it to: dristi-0.1.0.tgz
+dristi/Chart.yaml
+dristi/values.yaml
+dristi/templates/NOTES.txt
+dristi/templates/deployment.yaml
+dristi/templates/route.yaml
+dristi/templates/service.yaml
+```
+
+`helm push` sends it to an OCI registry, the same kind that holds images (ghcr.io takes charts too). Not done here: it would create a package in your GitHub account.
+
+## Brick 4 · Which one, when
+
+| | Kustomize | Helm |
+|---|---|---|
+| Idea | patch plain YAML | fill templates from values |
+| What you read | real manifests, plus small overlays | templates (YAML with Go template code mixed in) |
+| Per environment | an overlay directory | a values file |
+| Install state | none: it renders, kubectl applies | a release, with numbered revisions stored in the cluster |
+| Rollback | through git (or `rollout undo`) | `helm rollback` |
+| Sharing | a git directory | a versioned `.tgz` in a registry |
+| Best at | your own apps, a few environments | software for other people with many options; third-party installs |
+
+In practice teams use both. Installing someone else's software (cert-manager, Traefik, a database operator) is usually a Helm chart, because the vendor publishes one with every option as a value. Your own apps are often Kustomize: the manifests stay readable and the differences stay small. And the two meet: `helm template` renders a chart to plain YAML, which Kustomize can patch.
+
+For Dristi, Helm wins narrowly: one app, but a fixed set of settings someone else (you, in a year) can install with a values file and roll back by revision. Either would do; the point is to have **one** source with small, visible differences per environment, instead of copies.
+
+## Do it yourself
+
+<Steps>
+
+1. On k-cp in `~/s51`, render both overlays and diff them. Add a `staging` overlay with 2 replicas and `staging.shop.lab.test`, without copying a line of the base. Apply it and curl it.
+2. Change the base's `GREETING`. Which environments change? Check with `kubectl diff -k` before applying.
+3. In `charts/shop`, add a `resources` value in a file `prod-values.yaml` and install a second release `web-prod` in another namespace with `-f prod-values.yaml`. Read `helm get values` and `helm get manifest` for it.
+4. Break a template on purpose (remove one space in front of `resources:`). What does `helm lint` say? What does `helm template` say?
+5. Scale the `web` release's Deployment by hand with `kubectl scale --replicas=4`, then `helm upgrade web charts/shop -n s51-helm --reuse-values`. How many replicas now? Explain it with field managers (`kubectl get deploy web -n s51-helm --show-managed-fields -o yaml | grep -A3 manager:`).
+6. Render the Dristi chart with `--set gateway.sectionName=https` and your real public name, and read every line of it. What would you still need on the cluster before those pods could start?
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="You change a value in a ConfigMap the pods read as environment variables, in place. The running pods:"
+  options={[
+    'Pick up the new value within a minute, as the kubelet syncs it',
+    'Keep the old value, since nothing changed in the pod template',
+    'Restart one by one, as the Deployment watches its ConfigMaps',
+  ]}
+  answer={1}
+>
+Environment variables are read when the container starts, and a Deployment only rolls when its pod template changes. That's why Kustomize renames the ConfigMap (hash suffix) and Helm charts put a checksum annotation in the template.
+</Quiz>
+
+<Quiz
+  question="Where does Helm keep the history that `helm rollback web 1` uses?"
+  options={[
+    'In ~/.helm on the machine that installed the release first',
+    'In the chart .tgz, which records every revision installed',
+    'In Secrets in the release namespace, one per revision',
+  ]}
+  answer={2}
+>
+`sh.helm.release.v1.web.v1`, `.v2`, `.v3`: each holds the chart, the values and the rendered manifest. Anyone with access to the cluster sees the same history, and anyone who can read those Secrets can read the values.
+</Quiz>
+
+<Quiz
+  question="A Service called dristi gave the pod DRISTI_PORT and DRISTI_SERVICE_HOST. Why does that matter for this app?"
+  options={[
+    'Spring maps DRISTI_* to dristi.* settings, the app config',
+    'They expose the pod IP of every replica to the other pods',
+    'They override the DRISTI_ values set in the env Secret',
+  ]}
+  answer={0}
+>
+Spring's relaxed binding reads `DRISTI_PORT` as `dristi.port`. Nothing in Dristi uses that name today, so it's a trap, not a bug. `enableServiceLinks: false` removes the variables; the app uses DNS names anyway.
+</Quiz>
+
+<Quiz
+  question="Kustomize or Helm: which one keeps a numbered install history in the cluster?"
+  options={[
+    'Kustomize, in the hash suffixes of its generated ConfigMaps',
+    'Helm, as one release Secret per install, upgrade, rollback',
+    'Both, as kubectl apply -k also writes release Secrets now',
+  ]}
+  answer={1}
+>
+Kustomize only renders; kubectl applies, and the history is in git (and in ReplicaSets). Helm records a release with revisions, which is what makes `helm history` and `helm rollback` possible.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s51-teachback" prompt="Explain to a teammate, in 5–6 sentences, how Kustomize and Helm each give you dev and prod from one source, how each makes a config change roll the pods, and which you'd pick for Dristi and why." revealLabel="Compare with a model answer">
+*Model answer:* Kustomize starts from a base of plain manifests and gives each environment an overlay that lists only its differences: namespace, replicas, image tag, a JSON patch for the hostname, a merge patch for resources. Helm turns the manifests into templates and fills them from values, with one values file per environment, and installs the result as a release whose revisions live in Secrets in the cluster, so you get `history` and `rollback`. For config changes, Kustomize generates ConfigMaps with a content hash in the name, so a change renames the ConfigMap, changes the pod template and rolls the pods; a Helm chart puts the ConfigMap's checksum in a pod annotation for the same effect. Either way, rolling back in the cluster doesn't change the source, so the source must be fixed too. For Dristi I'd pick Helm: one chart with required values (image tag, host) that refuses to render without them, a locked-down container, and a versioned history. That's how the service-link fix shipped as chart 0.1.1. Kustomize would be just as good for a team that wants plain YAML and does its history in git.
+</Think>
+
+**Next:** S52, review #7: a review of phase 7, from desired state to packaging, a cheat sheet, and a gate where you bring up an app on the cluster from nothing.
