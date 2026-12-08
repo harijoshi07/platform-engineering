@@ -1,0 +1,470 @@
+---
+title: 'S63 · SLOs and burn-rate alerts'
+description: "What OK means for notes, as two numbers: 99.5% of requests succeed and 98% finish within 250 ms. Error budgets and burn rates from the SRE Workbook, recording and alerting rules generated from a spec, Alertmanager routing pages and tickets to a small sink, rules that judged the past on their first evaluation, and a bad release followed from the merge to the page, the trace that explained it, the revert, and what it cost."
+sidebar:
+  label: 'S63 · SLOs and alerts'
+  order: 63
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈3.5 h">
+**OK as a number** → **burn rate** → **rules as code** → **who gets told** → **a bad release, end to end**. Win: when notes starts failing badly enough to matter, someone is told within minutes. When it fails a little, nobody is woken. You can say how much of the month's allowance the incident spent.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s63-recall-s62" prompt="S62: why is 'the share of requests slower than 250 ms' a better panel for notes than its 95th percentile, and why 250 ms in particular?" revealLabel="Check">
+The 95th percentile sat on the edge between notes' fast and slow groups and flipped between about 25 and 300 ms with nothing changing. The share slower than a threshold is steady, and when the threshold is a bucket boundary (`le="0.25"`) it's exact: no interpolation. ([S62](../s62-dashboards/))
+</Think>
+
+<Think id="pf-s63-recall-s56" prompt="S56: the canary's analysis measured the error rate and aborted the release. What did it compare against, and why did it need initialDelay?" revealLabel="Check">
+The share of 5xx responses to the canary over a short window, against a fixed threshold in `successCondition`. With no requests yet the share was 0/0, NaN, a failed measurement, so it waited for traffic first. Today's alerts have the same 0/0 problem for a quiet service, and the same answer: compare only when there's evidence. ([S56](../../p08-gitops/s56-canaries-with-metrics/))
+</Think>
+
+## The problem
+
+S62's dashboards answer "are users OK?" when someone looks. Nobody looks at 3 a.m. An alert has to decide for them, and both ways of getting that wrong are expensive. Page on every 5xx and people learn to ignore the pager. Page only when the dashboard is red for an hour and users have been failing for an hour.
+
+What's missing is a definition of OK that both people and rules can check.
+
+## Brick 1 · OK as a number
+
+Three terms from Google's SRE books:
+
+- **SLI**, service level indicator: "a carefully defined quantitative measure of some aspect of the level of service that is provided". The Workbook's advice: "treating the SLI as the ratio of two numbers: the number of good events divided by the total number of events."
+- **SLO**, service level objective: "a target value or range of values for a service level that is measured by an SLI."
+- **Error budget**: "the SLO is a target percentage and the error budget is 100% minus the SLO. For example, if you have a 99.9% success ratio SLO, then a service that receives 3 million requests over a four-week period had a budget of 3,000 (0.1%) errors over that period."
+
+For a request-driven service the Workbook lists two SLIs, both shapes S62 already has on the dashboard. Availability is "The proportion of requests that resulted in a successful response". Latency is "The proportion of requests that were faster than some threshold".
+
+notes gets two objectives over 30 days:
+
+| SLI | good event | objective | budget |
+|---|---|---|---|
+| availability | answered without a 5xx | 99.5% | 0.5% may fail |
+| latency | answered within 250 ms (a bucket boundary) | 98% | 2% may be slow |
+
+At about 4 requests a second, 30 days is about 10.5 million requests: about 52,000 may fail and 210,000 may be slow. The budget belongs to the team. A release that spends a little is fine, and a release that spends it all in an afternoon is the thing to wake someone for.
+
+Until now notes failed 2% of requests and slowed 5% on purpose, so the dashboards had something to show. Against these objectives that's a service permanently over budget, so the first pull request sets it to a plausible healthy service: no failures on purpose, 1% slow.
+
+## Brick 2 · Burn rate
+
+The Workbook: "Burn rate is how fast, relative to the SLO, the service consumes the error budget… a burn rate of 1… means that it's consuming error budget at a rate that leaves you with exactly 0 budget at the end of the SLO's time window". For availability, a burn rate of 1 is 0.5% of requests failing; 10 is 5% failing.
+
+Burn rate decides how *bad*. The window decides how *sure*. Long windows don't fire on a blip; short ones fire and recover quickly. The chapter weighs every alert by four properties: precision ("The proportion of events detected that were significant"), recall ("The proportion of significant events detected"), detection time and reset time ("How long alerts fire after an issue is resolved").
+
+Its recommendation, after five weaker designs, is several burn rates, each over a long window *and* a short one:
+
+| severity | long window | short window | burn rate | budget spent at that rate in the long window |
+|---|---|---|---|---|
+| page | 1 hour | 5 minutes | 14.4 | 2% |
+| page | 6 hours | 30 minutes | 6 | 5% |
+| ticket | 1 day | 2 hours | 3 | 10% |
+| ticket | 3 days | 6 hours | 1 | 10% |
+
+- The numbers come from the budget. 2% of a 30-day budget in 1 hour: 0.02 × 720 h ÷ 1 h = 14.4. 5% in 6 hours: 0.05 × 720 ÷ 6 = 6.
+- The long window carries the judgement: an hour of evidence, not one bad scrape. The short window, "1/12 the duration of the long window", checks the problem is still happening. Without it, the alert would keep firing for up to an hour after a fix; with it, it stops about 5 minutes after the errors do.
+- A page means someone acts now. A ticket means someone looks during working hours.
+
+## Brick 3 · Rules as code
+
+Prometheus evaluates two kinds of rules. **Recording rules** "allow you to precompute frequently needed or computationally expensive expressions and save their result as a new set of time series." **Alerting rules** "allow you to define alert conditions based on Prometheus expression language expressions"; whenever the expression returns anything, the alert is active.
+
+14 recording rules (2 SLIs × 7 windows) and 4 alerting rules, with the thresholds worked out from the objectives: that's arithmetic a program should do. As with S62's dashboards, a short spec writes the YAML (Sloth and Pyrra are tools that do the same):
+
+```python
+# slo.py: notes' objectives as a short spec; writes Prometheus recording and alerting rules to out/notes-slo.yaml.
+# The same idea as Sloth or Pyrra: you review the objectives, a program writes the PromQL.
+REQ = 'notes_http_requests_total'
+DUR = 'notes_http_request_duration_seconds'
+SLOS = [
+    # name, objective (share of good requests), bad events per second, all events per second
+    ('availability', 0.995, f'sum(rate({REQ}{{{{code=~"5.."}}}}[{{w}}]))', f'sum(rate({REQ}[{{w}}]))'),
+    ('latency', 0.98, f'sum(rate({DUR}_count[{{w}}])) - sum(rate({DUR}_bucket{{{{le="0.25"}}}}[{{w}}]))', f'sum(rate({DUR}_count[{{w}}]))'),
+]
+# severity: (long window, short window, burn rate) pairs, from the SRE Workbook's Table 5-8 and its 1d/2h ticket rule
+ALERTS = {'page': [('1h', '5m', 14.4), ('6h', '30m', 6)], 'ticket': [('1d', '2h', 3), ('3d', '6h', 1)]}
+WINDOWS = ['5m', '30m', '1h', '2h', '6h', '1d', '3d']
+
+out = ['# Generated by slo.py; edit that, not this.', 'groups:', '  - name: notes-slo-ratios', '    rules:']
+for name, obj, bad, total in SLOS:
+    for w in WINDOWS:
+        out += [f'      - record: notes:slo_errors_per_request:ratio_rate{w}',
+                f'        labels: {{slo: {name}}}',
+                f"        expr: ({bad.format(w=w)}) / ({total.format(w=w)})"]
+out += ['  - name: notes-slo-alerts', '    rules:']
+for name, obj, _, _ in SLOS:
+    budget = round(1 - obj, 6)
+    r = lambda w: f'notes:slo_errors_per_request:ratio_rate{w}{{slo="{name}"}}'
+    for sev, pairs in ALERTS.items():
+        expr = ' or '.join(f'({r(l)} > ({b} * {budget}) and {r(s)} > ({b} * {budget}))' for l, s, b in pairs)
+        out += [f'      - alert: NotesErrorBudgetBurn',
+                f'        expr: {expr}',
+                f'        labels: {{slo: {name}, severity: {sev}}}',
+                f'        annotations:',
+                f'          summary: "notes {name}: error budget burning too fast ({sev}); objective {obj * 100:g}%"']
+open('out/notes-slo.yaml', 'w').write('\n'.join(out) + '\n')
+print(f"out/notes-slo.yaml: {len(SLOS) * len(WINDOWS)} recording rules, {len(SLOS) * len(ALERTS)} alerting rules")
+```
+
+- The names follow Prometheus' convention, "of the general form level:metric:operations": `notes:slo_errors_per_request:ratio_rate1h` is the ratio of bad requests to all of them, over an hour.
+- The `slo` label tells the two SLIs apart, and the alerts carry it.
+- A rate over `3d` is fine: Prometheus keeps three days (S60).
+
+What it writes, for availability over 5 minutes, and the page rule:
+
+```yaml
+# Generated by slo.py; edit that, not this.
+groups:
+  - name: notes-slo-ratios
+    rules:
+      - record: notes:slo_errors_per_request:ratio_rate5m
+        labels: {slo: availability}
+        expr: (sum(rate(notes_http_requests_total{code=~"5.."}[5m]))) / (sum(rate(notes_http_requests_total[5m])))
+      # ... 13 more recording rules
+  - name: notes-slo-alerts
+    rules:
+      - alert: NotesErrorBudgetBurn
+        expr: (notes:slo_errors_per_request:ratio_rate1h{slo="availability"} > (14.4 * 0.005) and notes:slo_errors_per_request:ratio_rate5m{slo="availability"} > (14.4 * 0.005)) or (notes:slo_errors_per_request:ratio_rate6h{slo="availability"} > (6 * 0.005) and notes:slo_errors_per_request:ratio_rate30m{slo="availability"} > (6 * 0.005))
+        labels: {slo: availability, severity: page}
+        annotations:
+          summary: "notes availability: error budget burning too fast (page); objective 99.5%"
+      # ... the ticket rule, then the same two for latency
+```
+
+Check it, load it into a ConfigMap, and give Prometheus three new things: where the rules are, how often to run them, and where to send alerts:
+
+```yaml
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 30s              # how often rules run (default 1m)
+    rule_files: [/etc/prometheus/rules/*.yaml]
+    alerting:
+      alertmanagers: [{static_configs: [{targets: ["alertmanager.monitoring:9093"]}]}]
+```
+
+```
+$ cd slo && python3 slo.py && cd ..
+out/notes-slo.yaml: 14 recording rules, 4 alerting rules
+$ kubectl -n monitoring exec -i deploy/prometheus -- promtool check rules /dev/stdin < slo/out/notes-slo.yaml
+Checking /dev/stdin
+  SUCCESS: 18 rules found
+```
+
+## Brick 4 · Who gets told
+
+Prometheus decides *that* an alert is active. **Alertmanager** decides who hears about it, and how often. The docs: it "takes care of deduplicating, grouping, and routing them to the correct receiver integration such as email, PagerDuty, or OpsGenie. It also takes care of silencing and inhibition of alerts."
+
+```yaml
+# Alertmanager: receives alerts from Prometheus, groups them, silences and inhibits, and sends notifications.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: alertmanager, namespace: monitoring}
+data:
+  alertmanager.yml: |
+    route:
+      receiver: ticket                     # anything not matched below
+      group_by: [alertname, slo]
+      group_wait: 30s                      # wait for related alerts before the first notification
+      group_interval: 5m
+      repeat_interval: 12h
+      routes:
+        - {matchers: ['severity="page"'], receiver: page, repeat_interval: 1h}
+    receivers:                             # a pager and a ticket queue in real life; alert-sink here
+      - name: page
+        webhook_configs: [{url: "http://alert-sink.monitoring:8080/page", send_resolved: true}]
+      - name: ticket
+        webhook_configs: [{url: "http://alert-sink.monitoring:8080/ticket", send_resolved: true}]
+    inhibit_rules:                         # while an objective pages, don't also open a ticket for it
+      - {source_matchers: ['severity="page"'], target_matchers: ['severity="ticket"'], equal: [alertname, slo]}
+```
+
+- **Routing.** `severity="page"` goes to the pager, the rest to the ticket queue.
+- **Grouping**, "alerts of similar nature into a single notification": wait 30 s after the first alert in case related ones follow.
+- **Inhibition**, "suppressing notifications for certain alerts if certain other alerts are already firing": while availability pages, its ticket stays quiet.
+- **Silences** (not used here) mute matching alerts for a time, for planned work.
+
+There's no pager in this lab, so `alert-sink` stands in for both receivers. It's 40 lines of Go that log each notification as one JSON line, which Loki keeps:
+
+```go
+// alert-sink stands in for a pager and a ticket queue: it logs every Alertmanager notification
+// it receives as one JSON line, so S58's Loki has a record of what was sent, and when.
+package main
+
+import (
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"os"
+)
+
+// The parts of Alertmanager's webhook payload we keep.
+type notification struct {
+	Status string `json:"status"`
+	Alerts []struct {
+		Status      string            `json:"status"`
+		Labels      map[string]string `json:"labels"`
+		Annotations map[string]string `json:"annotations"`
+	} `json:"alerts"`
+}
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	http.HandleFunc("POST /{channel}", func(w http.ResponseWriter, r *http.Request) {
+		var n notification
+		if err := json.NewDecoder(r.Body).Decode(&n); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		for _, a := range n.Alerts {
+			log.Info("notification", "channel", r.PathValue("channel"), "status", a.Status,
+				"alert", a.Labels["alertname"], "slo", a.Labels["slo"], "severity", a.Labels["severity"],
+				"summary", a.Annotations["summary"])
+		}
+	})
+	log.Info("listening", "addr", ":8080")
+	if err := http.ListenAndServe(":8080", nil); err != nil {
+		log.Error("server stopped", "err", err)
+		os.Exit(1)
+	}
+}
+```
+
+```
+$ cat Containerfile.alert-sink
+FROM scratch
+COPY bin/alert-sink /
+USER 65534:65534
+ENTRYPOINT ["/alert-sink"]
+$ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/alert-sink ./cmd/alert-sink && go vet ./cmd/alert-sink && stat -c "%s %n" bin/alert-sink
+6160544 bin/alert-sink
+$ podman build -q -f Containerfile.alert-sink -t localhost/lab/alert-sink:0.1.0 . >/dev/null && podman image ls localhost/lab/alert-sink --format "{{.Repository}}:{{.Tag}} {{.Size}}"
+localhost/lab/alert-sink:0.1.0 6.16 MB
+```
+
+Apply, then ship the healthier notes:
+
+```
+$ kubectl -n monitoring create configmap prometheus-rules --from-file=slo/out/ --dry-run=client -o yaml | kubectl apply -f -
+configmap/prometheus-rules created
+$ kubectl apply -f m/prometheus.yaml -f m/alertmanager.yaml | grep -v unchanged
+configmap/prometheus configured
+deployment.apps/prometheus configured
+configmap/alertmanager created
+deployment.apps/alertmanager created
+service/alertmanager created
+deployment.apps/alert-sink created
+service/alert-sink created
+$ kubectl -n monitoring rollout status deploy/prometheus --timeout=300s | tail -1 && kubectl -n monitoring rollout status deploy/alertmanager --timeout=120s | tail -1 && kubectl -n monitoring rollout status deploy/alert-sink --timeout=120s | tail -1
+deployment "prometheus" successfully rolled out
+deployment "alertmanager" successfully rolled out
+deployment "alert-sink" successfully rolled out
+```
+
+```
+$ git diff | grep -E '^[-+] ' && ship notes-baseline 'notes: fail no requests on purpose, slow 1%'
+-            - {name: FAIL_PCT, value: "2"}
+-            - {name: SLOW_PCT, value: "5"}
++            - {name: FAIL_PCT, value: "0"}
++            - {name: SLOW_PCT, value: "1"}
+#20 merged: notes: fail no requests on purpose, slow 1%
+```
+
+What the rules saw a minute later:
+
+```
+availability 5m=0.0261 30m=0.0221 1h=0.0214 2h=0.0198 6h=0.0198 1d=0.0198 3d=0.0198
+latency      5m=0.0851 30m=0.0563 1h=0.0496 2h=0.0502 6h=0.0502 1d=0.0502 3d=0.0502
+```
+
+```
+$ pq 'ALERTS'
+ALERTS{alertname="NotesErrorBudgetBurn", alertstate="firing", severity="ticket", slo="availability"} => 1 @[1796719350.841]
+ALERTS{alertname="NotesErrorBudgetBurn", alertstate="firing", severity="ticket", slo="latency"} => 1 @[1796719350.841]
+$ kubectl -n monitoring exec deploy/alertmanager -- amtool alert query --alertmanager.url=http://localhost:9093
+Alertname  Starts At  Summary  State  
+$ kubectl -n monitoring logs deploy/alert-sink | grep notification | cut -c1-260
+```
+
+Two tickets, on the first evaluation, and they're right. Over the 3-day window (for notes, that's its whole life so far: it has only run since S59) notes really did fail 2% of requests against a 0.5% budget (a burn rate of 4) and run 5% slow against 2%. The 3-day and 6-hour windows both say so. The rules judged the past, which is what a ticket is for: nobody needs waking, but someone should look this week. They'll clear by themselves when the 6-hour window has only healthy traffic in it.
+
+The sink stayed empty at first. Read back from Loki (S58), the first notifications arrived almost 2 minutes after the alerts started firing, not 30 s:
+
+```
+$ curl -s -G localhost:3100/loki/api/v1/query_range --data-urlencode 'query={namespace="monitoring"} |= `"msg":"notification"`' -d start=1796719300000000000 -d limit=2 -d direction=forward | jq -r '.data.result[].values[][1] | fromjson | "\(.channel) \(.status) \(.slo): \(.summary)"'
+ticket firing availability: notes availability: error budget burning too fast (ticket); objective 99.5%
+ticket firing latency: notes latency: error budget burning too fast (ticket); objective 98%
+```
+
+The delay was between Prometheus and Alertmanager, not after: Prometheus' `prometheus_notifications_errors_total` counted 4 failed sends to the Alertmanager it had just been pointed at, while Alertmanager's own counter of failed sends to the receiver stayed at 0. Prometheus kept retrying until Alertmanager answered. A brand-new alerting path is worth testing before you need it (S66 builds a check that runs all the time).
+
+## Brick 5 · A bad release, end to end
+
+Later, once the 1-hour window held only healthy traffic: a release that fails half its requests, merged like any other.
+
+```
+$ ratios
+availability 5m=0.0000 30m=0.0000 1h=0.0000 2h=0.0019 6h=0.0049 1d=0.0068 3d=0.0068
+latency      5m=0.0129 30m=0.0128 1h=0.0105 2h=0.0330 6h=0.0322 1d=0.0338 3d=0.0338
+$ state; echo
+latency/ticket firing 
+```
+
+```
+$ git diff | grep -E '^[-+] ' && ship notes-bad 'notes: a bad release (FAIL_PCT 50)'
+-            - {name: FAIL_PCT, value: "0"}
++            - {name: FAIL_PCT, value: "50"}
+#25 merged: notes: a bad release (FAIL_PCT 50)
+# times are seconds after the merge
++1s  alerts: latency/ticket firing   (availability 5m=0.000 1h=0.000)
++33s  new pods serving
++108s  alerts: availability/ticket firing latency/ticket firing   (availability 5m=0.091 1h=0.031)
++140s  notification: ticket firing availability
++198s  alerts: availability/page firing availability/ticket firing latency/ticket firing   (availability 5m=0.260 1h=0.091)
++230s  notification: page firing availability
+```
+
+The new pods were serving 33 seconds after the merge. The availability ticket fired at +108 s and reached the sink 32 s later (the 30 s group wait). The page fired at +198 s, when the 1-hour ratio (9.1%) passed 14.4 × 0.5% = 7.2% with the 5-minute ratio far above it, and the pager had it at +230 s: under 4 minutes from merge to page.
+
+The Workbook's arithmetic says longer. Half the requests failing is a burn rate of 100, so the 1-hour ratio reaches 7.2% after 60 min × 14.4 ÷ 100 ≈ 8.6 minutes of failures. Here it took under 3, because the laptop running the lab had slept just before the drill, and the last hour held only about a quarter of an hour of data. Fewer good requests to dilute them, so the errors counted for more. With a full hour of healthy traffic, expect about 9 minutes. That's the price of the long window: it's why the 5-minute window can't page on its own.
+
+**On call.** The page says which objective and how fast. The rest is S61 and S62:
+
+```
+$ kubectl -n monitoring logs deploy/alert-sink | grep '"page"' | tail -1 | cut -c1-250
+{"time":"2026-12-08T16:30:56.572901678Z","level":"INFO","msg":"notification","channel":"page","status":"firing","alert":"NotesErrorBudgetBurn","slo":"availability","severity":"page","summary":"notes availability: error budget burning too fast (page);
+$ python3 ~/s62/dash/check.py ~/s62/dash/out/services-red.json 'Share failing, by pod'
+[notes: which pod?] Share failing, by pod
+    notes-77b7dbb754-j796m: 0.0%
+    notes-77b7dbb754-g7nsz: 0.0%
+    notes-bd767d45c-xtpt7: 48.4%
+    notes-bd767d45c-7qj92: 52.4%
+$ search '{ resource.service.name = "notes" && status = error }' 1 > /tmp/found.json; jq -c '.traces[] | {traceID, durationMs}' /tmp/found.json
+{"traceID":"2c0f0f66286c690e3de5febc3fdc7ca","durationMs":3}
+$ curl -s localhost:3200/api/v2/traces/$ERR > /tmp/trace.json && python3 ~/s61/tree.py /tmp/trace.json && python3 ~/s61/tree.py /tmp/trace.json attrs 'GET /api/notes/{id}' | grep -E 'event|version'
+  start     took  span
+    0.0      3.7  traefik: GET  [a3572416ac269661]  ERROR
+    0.3      3.0    traefik: ReverseProxy  [260a607a828e8c65]  ERROR
+    0.9      2.1      notes: GET /api/notes/{id}  [48ea9c2dd8578ee2]  ERROR
+    0.9      0.0        notes: pool.acquire  [a72ce727d59a4451]
+    1.0      1.9        notes: SELECT  [6e87650252650ef3]
+  network.protocol.version = 1.1
+  (event) exception: exception.type=*errors.errorString, exception.message=injected failure
+$ git log --since=30.minutes --format='%h %an %ar  %s' main
+822929c ana 4 minutes ago  Merge pull request 'notes: a bad release (FAIL_PCT 50)' (#25) from notes-bad into main
+75c74d2 ana 4 minutes ago  notes: a bad release (FAIL_PCT 50)
+```
+
+Four reads, each narrowing it down. The page: availability, burning fast. The dashboard: only the two new pods (`bd767d45c`) fail, about half each, and the two old ones fail nothing, so it's the release, not the database or a node. The trace: the error starts in notes' own handler. The `SELECT` under it has no error, and the span's event says `injected failure`. (Tempo writes trace IDs without leading zeros, which is why this one has 31 digits.) And git: one merge, 4 minutes ago. The first three point at a change, and the fourth names it.
+
+**Revert**, by pull request, like the release:
+
+```
+$ git diff | grep -E '^[-+] ' && ship notes-revert 'Revert: notes, a bad release (FAIL_PCT 50)'
+-            - {name: FAIL_PCT, value: "50"}
++            - {name: FAIL_PCT, value: "0"}
+#26 merged: Revert: notes, a bad release (FAIL_PCT 50)
+# times are seconds after the revert merged
++19s  new pods serving
++246s  alerts: availability/page firing latency/ticket firing   (availability 5m=0.125 1h=0.136)
++323s  alerts: latency/ticket firing   (availability 5m=0.002 1h=0.139)
++503s  notification: ticket resolved availability
++593s  notification: page resolved availability   (from the sink, after the script stopped)
+```
+
+The fixed pods were serving 19 s after the revert merged, and failures stopped there. The page kept firing until +323 s, when the 5-minute ratio fell to 0.2%: the short window's job is exactly this, ending the alert about 5 minutes after the errors, while the 1-hour ratio still read 13.9%. Without the `and`, it would have paged for most of another hour.
+
+The ticket went quiet first (+246 s): its 6-hour window still holds the hundreds of thousands of good requests from S68's load tests, which dilute 500 failures quickly. The "resolved" notifications came last (the ticket at +503 s, the page at +593 s, read from the sink after the script had stopped) because Alertmanager sends updates for a group only every `group_interval`, 5 minutes.
+
+**What it cost:**
+
+```
+$ pq 'sum(increase(notes_http_requests_total{code=~"5.."}[14m]))'
+{} => 494.44294408445546 @[1796747967.28]
+$ pq 'sum(increase(notes_http_requests_total{code=~"5.."}[14m])) / (0.005 * sum(rate(notes_http_requests_total[14m])) * 30 * 86400)'
+{} => 0.009249636612390028 @[1796747967.406]
+$ ratios
+availability 5m=0.0018 30m=0.1156 1h=0.1156 2h=0.0031 6h=0.0038 1d=0.0077 3d=0.0077
+latency      5m=0.0175 30m=0.0141 1h=0.0141 2h=0.0329 6h=0.0322 1d=0.0337 3d=0.0337
+```
+
+494 failed requests: 0.92% of the month's budget, which is about 53,000 failures at today's traffic. The scripted on-call reverted within seconds of the page. A person takes 5 to 15 minutes to see the page, read the dashboard and merge a revert, and at this release's pace (about 110 failures a minute) that's another 1 to 3% of the budget. Still a small incident, and the number says so: nobody has to argue about how bad it was.
+
+Two quirks in the last ratios. The 30-minute and 1-hour values are equal because the hour before had a gap (the sleeping laptop again). And the 2-hour and longer windows hardly moved, for the same reason as the ticket: the load tests' good requests are still in them.
+
+## Do it yourself
+
+<Steps>
+
+1. Pick objectives for notes (or Dristi) and write down the budget in requests per 30 days. Have someone else agree that it's achievable.
+2. Write `slo.py`, check its output with `promtool check rules`, and load it. Before looking: which alerts will fire on the first evaluation, given the last three days?
+3. Deploy Alertmanager and `alert-sink`. Fire a test alert with `amtool alert add` and find the notification in Loki.
+4. Ship a bad release (`FAIL_PCT` 50) and time each step: rollout, firing, notification. Compare the page time with the Workbook's arithmetic.
+5. Ship a milder one (`FAIL_PCT` 5) and leave it for an hour. Which rule fires, and when? Which would have fired with a plain "error rate above 1% for 5 minutes"?
+6. Add a silence for notes' availability for 30 minutes and repeat step 4. What reaches the sink?
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="notes' availability objective is 99.5% over 30 days. What burn rate is 5% of requests failing?"
+  options={[
+    '5, because 5% is five times the 1% allowed per month',
+    '10, because 5% is ten times the 0.5% error budget',
+    '0.95, because 95% of requests still succeed in the window',
+  ]}
+  answer={1}
+>
+The budget is 100% − 99.5% = 0.5%. 5% ÷ 0.5% = 10: at that pace the month's budget lasts 3 days.
+</Quiz>
+
+<Quiz
+  question="Why does the page rule also require the 5-minute ratio to be over the threshold?"
+  options={[
+    'So the alert stops soon after the errors stop, not an hour later',
+    'So a single failed scrape can never trigger the page on its own',
+    'Because Prometheus cannot evaluate 1-hour windows every 30 s',
+  ]}
+  answer={0}
+>
+The 1-hour ratio stays high for up to an hour after a fix. The short window drops within minutes, and the `and` ends the alert with it: a short reset time.
+</Quiz>
+
+<Quiz
+  question="Rules are loaded for the first time and a ticket fires at once. What does that most likely mean?"
+  options={[
+    'The rules are wrong, since nothing changed in the service',
+    'Alertmanager replayed old notifications from its storage',
+    'The past days already burned budget faster than allowed',
+  ]}
+  answer={2}
+>
+The windows look back as far as three days. The service's history is evidence, and a ticket is the right severity for it.
+</Quiz>
+
+<Quiz
+  question="Availability is paging and its ticket alert is also active. Why does only the page reach anyone?"
+  options={[
+    'Grouping merges every alert with the same name into one',
+    'An inhibit rule mutes the ticket while the page is firing',
+    'Prometheus stops evaluating ticket rules during a page',
+  ]}
+  answer={1}
+>
+`inhibit_rules` suppresses notifications for target alerts (tickets) while a source alert (a page) with the same `alertname` and `slo` fires.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s63-teachback" prompt="Explain to a teammate, in 5–6 sentences, notes' two objectives and budgets, what a burn rate is, why the page rule uses 14.4 over an hour and 5 minutes, and what happened from the bad merge to the resolved notification." revealLabel="Compare with a model answer">
+*Model answer:* notes promises that 99.5% of requests succeed and 98% finish within 250 ms over 30 days, so 0.5% may fail and 2% may be slow: about 53,000 failures a month at current traffic. A burn rate says how fast we're spending that budget: 1 spends it in exactly 30 days, 14.4 spends 2% of it in an hour. The page rule needs the 1-hour ratio over 14.4 × 0.5% so a blip can't wake anyone, and the 5-minute ratio too, so the page stops about 5 minutes after the problem does. When a release that failed half its requests merged, the new pods served within 33 s, the page fired 3 minutes later and reached the pager 30 s after that. The dashboard showed only the new pods failing, a trace showed the error in notes' handler, git showed the merge; the revert was serving in 19 s, the page stopped 5 minutes later, and the whole thing cost about 1% of the month's budget.
+</Think>
+
+**Next:** S64, review #9 and the phase 9 gate: a fault you don't know in advance fires a burn-rate alert, and you find its cause from a trace in under 10 minutes.
