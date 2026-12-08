@@ -1,0 +1,574 @@
+---
+title: 'S59 · Metrics, the model'
+description: "What a metric is (a name, labels, and numbers over time, pulled by Prometheus), counters, gauges and histograms, the text format written by hand, a Go service instrumented with client_golang, percentiles read off histogram buckets by hand and why they're estimates, an exporter that asks Gitea on every scrape, and both shipped to the cluster in a 17.9 MB image with no registry."
+sidebar:
+  label: 'S59 · Metrics, the model'
+  order: 59
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈3 h">
+**what a metric is** → **the format, by hand** → **instrument a service** → **an exporter** → **into the cluster**. Win: `notes`, a Go service of your own, reports its requests, errors and latency, and `gitea-exporter` reports Gitea's pull requests, both running on the cluster. You can read a rate and a percentile off their raw output with a calculator.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s59-recall-s56" prompt="S56: which numbers did the canary analysis divide, where did they come from, and why did one measurement come back NaN?" revealLabel="Check">
+The canary's 5xx request rate over its total request rate, both over 30 s, from Traefik's `traefik_service_requests_total` counters, scraped by Prometheus every 5 s. NaN: at the first measurement the canary had no requests in the window, so 0 / 0. ([S56](../../p08-gitops/s56-canaries-with-metrics/))
+</Think>
+
+<Think id="pf-s59-recall-s58" prompt="S58: what makes a good Loki label, and what happens with a bad one?" revealLabel="Check">
+Something you select by, with few values: namespace, container, app. An unbounded one (a request ID, a client IP) makes a new stream per value: a huge index and thousands of tiny chunks. Per-request detail stays in the line. ([S58](../s58-logs/))
+</Think>
+
+## The problem
+
+S58 counted 404s by reading every log line in five minutes. That works for six requests. For "how many requests per second has notes served, and how slow is the slowest 10%, over the last week", reading every line is too slow and too expensive. The answer is to count **where it happens**: the program keeps a few numbers in memory, adds to them as it works, and something reads them every few seconds. A thousand requests a second or one, it's the same few numbers. Those are **metrics**.
+
+## Brick 1 · What a metric is
+
+A **time series** is a name plus a set of labels, `notes_http_requests_total{route="/api/notes/{id}", code="500"}`, with a value that changes over time. Every few seconds **Prometheus** asks each target for its current values over HTTP (a **scrape**, of `/metrics`) and stores each one with the time: a sample. You met that in S56: Traefik's counters, scraped every 5 s.
+
+Three kinds of numbers. The Prometheus docs, verbatim:
+
+| Type | Definition | Here |
+|---|---|---|
+| **counter** | "a cumulative metric that represents a single monotonically increasing counter whose value can only increase or be reset to zero on restart" | requests served, errors |
+| **gauge** | "a single numerical value that can arbitrarily go up and down" | requests in flight, open pull requests |
+| **histogram** | "records observations (usually things like request durations or response sizes) by counting them in configurable buckets. It also provides a sum of all observed values" | how long requests took |
+
+A counter's value on its own means little ("1027 requests since some restart"). What matters is how fast it grows: a **rate**. Counting only up is what makes rates safe: if a counter goes down, the process restarted, and the rate calculation can tell (S60).
+
+## Brick 2 · The format, by hand
+
+Prometheus' docs: "Prometheus' text-based format is line oriented." Nothing more is needed than a web handler that prints lines. A counter and a gauge, standard library only:
+
+```go title="hand/main.go"
+// hand: the Prometheus text format with nothing but the standard library.
+// One counter: requests to /, ever. One gauge: seconds since start.
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync/atomic"
+	"time"
+)
+
+func main() {
+	var hits atomic.Int64
+	start := time.Now()
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprintln(w, "hello")
+	})
+	http.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "# HELP hand_hits_total Requests to /, since the process started.")
+		fmt.Fprintln(w, "# TYPE hand_hits_total counter")
+		fmt.Fprintf(w, "hand_hits_total %d\n", hits.Load())
+		fmt.Fprintln(w, "# HELP hand_uptime_seconds Seconds since the process started.")
+		fmt.Fprintln(w, "# TYPE hand_uptime_seconds gauge")
+		fmt.Fprintf(w, "hand_uptime_seconds %.1f\n", time.Since(start).Seconds())
+	})
+	http.ListenAndServe("127.0.0.1:9000", nil)
+}
+```
+
+Run in the lab VM (S17's Go setup), three requests, then the metrics:
+
+```
+$ for i in 1 2 3; do curl -s localhost:9000/ >/dev/null; done; curl -s localhost:9000/metrics
+# HELP hand_hits_total Requests to /, since the process started.
+# TYPE hand_hits_total counter
+hand_hits_total 3
+# HELP hand_uptime_seconds Seconds since the process started.
+# TYPE hand_uptime_seconds gauge
+hand_uptime_seconds 1.0
+```
+
+`# HELP` is the description, `# TYPE` the type, then one line per series: name, optional labels in braces, value. Prometheus adds the time when it scrapes. Every metrics library produces this, and anything that prints it can be scraped.
+
+## Brick 3 · Instrument a service
+
+`notes` is a tiny JSON API, the service phase 9 keeps working with: `GET /api/notes/{id}` answers in 5–20 ms, `SLOW_PCT` percent of requests take 300 ms more, and `FAIL_PCT` percent fail with a 500. Instrumented with the official Go client, `client_golang`:
+
+```go title="cmd/notes/main.go"
+// notes: a small JSON API, instrumented the way your own services should be.
+// GET /api/notes/{id} answers in 5-20 ms; SLOW_PCT of requests take 300 ms more,
+// FAIL_PCT of them fail with 500. Metrics on /metrics, one JSON log line per request.
+package main
+
+import (
+	"encoding/json"
+	"log/slog"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+var (
+	requests = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "notes_http_requests_total",
+		Help: "HTTP requests handled, by route and status code.",
+	}, []string{"route", "code"})
+	duration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "notes_http_request_duration_seconds",
+		Help:    "Time to handle a request, by route.",
+		Buckets: []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1},
+	}, []string{"route"})
+	inFlight = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "notes_http_requests_in_flight",
+		Help: "Requests being handled right now.",
+	})
+)
+
+var (
+	log      = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	failPct  = envInt("FAIL_PCT", 0)
+	slowPct  = envInt("SLOW_PCT", 0)
+	version  = envStr("VERSION", "dev")
+)
+
+// statusWriter remembers the status code the handler wrote.
+type statusWriter struct {
+	http.ResponseWriter
+	code int
+}
+
+func (w *statusWriter) WriteHeader(code int) { w.code = code; w.ResponseWriter.WriteHeader(code) }
+
+// instrument counts, times and logs every request to one route.
+// The route label is the pattern, not the path: /api/notes/7 and /api/notes/8 are one series.
+func instrument(route string, h http.HandlerFunc) http.HandlerFunc {
+	requests.WithLabelValues(route, "200") // export 0s before the first request,
+	requests.WithLabelValues(route, "500") // so rates work from the start
+	return func(w http.ResponseWriter, r *http.Request) {
+		inFlight.Inc()
+		defer inFlight.Dec()
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
+		h(sw, r)
+		took := time.Since(start)
+		requests.WithLabelValues(route, strconv.Itoa(sw.code)).Inc()
+		duration.WithLabelValues(route).Observe(took.Seconds())
+		log.Info("request", "route", route, "path", r.URL.Path, "code", sw.code, "ms", took.Milliseconds(), "version", version)
+	}
+}
+
+func getNote(w http.ResponseWriter, r *http.Request) {
+	time.Sleep(time.Duration(5+rand.IntN(16)) * time.Millisecond)
+	if rand.IntN(100) < slowPct {
+		time.Sleep(300 * time.Millisecond)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if rand.IntN(100) < failPct {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": "store unavailable"})
+		return
+	}
+	id := r.PathValue("id")
+	json.NewEncoder(w).Encode(map[string]string{"id": id, "text": "note " + id, "version": version})
+}
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/notes/{id}", instrument("/api/notes/{id}", getNote))
+	mux.Handle("GET /metrics", promhttp.Handler())
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
+	addr := envStr("ADDR", ":8080")
+	log.Info("listening", "addr", addr, "version", version, "fail_pct", failPct, "slow_pct", slowPct)
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		log.Error("server stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+func envStr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(k string, def int) int {
+	n, err := strconv.Atoi(envStr(k, strconv.Itoa(def)))
+	if err != nil {
+		return def
+	}
+	return n
+}
+```
+
+- **One counter with two labels** instead of a metric per status code. The docs: "rather than `http_responses_500_total` and `http_responses_403_total`, create a single metric called `http_responses_total`" with a label.
+- **The route label is the pattern** `/api/notes/{id}`, not the path. With the path, every note ID would be a new series. The naming page: "every unique combination of key-value label pairs represents a new time series, which can dramatically increase the amount of data stored. Do not use labels to store dimensions with high cardinality". S58's rule, again.
+- **Zeros before the first request.** `WithLabelValues(route, "500")` creates the 500 series at 0. The docs: "Time series that are not present until something happens are difficult to deal with". An error rate needs a 500 series that exists before the first error: this is S56's `or vector(0)`, fixed at the source.
+- **Units in the name**: seconds, and `_total` on counters.
+- Each request also gets one JSON log line through Go's `log/slog`: the metric says how many, the log says which.
+
+Build. The library comes in through `go mod tidy`; both programs compile to static arm64 binaries (`CGO_ENABLED=0`: no C library needed at run time):
+
+```
+$ go mod init lab/notes 2>/dev/null; go get github.com/prometheus/client_golang@v1.25.0 2>/dev/null && go mod tidy 2>/dev/null && grep -E '^go |client_golang' go.mod && go version
+go 1.27.4
+require github.com/prometheus/client_golang v1.25.0
+go version go1.27.4-X:nodwarf5 linux/arm64
+$ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags '-s -w' -o bin/ ./cmd/... && stat -c '%s %n' bin/* && file bin/notes | cut -d, -f1-2
+9109664 bin/gitea-exporter
+8781984 bin/notes
+bin/notes: ELF 64-bit LSB executable, ARM aarch64
+```
+
+Run locally with 10% slow and 10% failing, 201 requests:
+
+```
+$ curl -s localhost:8080/api/notes/7; for i in $(seq 200); do curl -s -o /dev/null localhost:8080/api/notes/$i; done; curl -s localhost:8080/metrics | grep -E '^notes_'
+{"id":"7","text":"note 7","version":"0.1.0"}
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.005"} 0
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.01"} 60
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.025"} 179
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.05"} 179
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.1"} 179
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.25"} 179
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.5"} 201
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="1"} 201
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="+Inf"} 201
+notes_http_request_duration_seconds_sum{route="/api/notes/{id}"} 9.153168466999999
+notes_http_request_duration_seconds_count{route="/api/notes/{id}"} 201
+notes_http_requests_in_flight 0
+notes_http_requests_total{code="200",route="/api/notes/{id}"} 185
+notes_http_requests_total{code="500",route="/api/notes/{id}"} 16
+$ tail -n 2 /tmp/notes.log
+{"time":"2026-12-08T07:03:07.402907871Z","level":"INFO","msg":"request","route":"/api/notes/{id}","path":"/api/notes/199","code":200,"ms":7,"version":"0.1.0"}
+{"time":"2026-12-08T07:03:07.415684266Z","level":"INFO","msg":"request","route":"/api/notes/{id}","path":"/api/notes/200","code":200,"ms":7,"version":"0.1.0"}
+```
+
+Reading it:
+
+- **Counters**: 185 OK, 16 failed: 8%, close to the 10% asked for.
+- **Histogram buckets are cumulative**: each `le` ("less than or equal") counts every request at or under it. The docs: "cumulative counters for the observation buckets, exposed as `<basename>_bucket{le="<upper inclusive bound>"}`", plus `_sum` and `_count`. So 60 requests took ≤ 10 ms, 179 took ≤ 25 ms, none took 25–250 ms, and the 22 slow ones are between 250 and 500 ms.
+- **The average misleads**: `_sum / _count` = 9.153 / 201 = 45.5 ms. No request took anywhere near 45 ms. They were either about 12 ms or about 310 ms.
+
+**Percentiles by hand.** The median is the 100.5th of 201 requests. It's in the `0.01`–`0.025` bucket, which holds requests 61 to 179. Assume they're spread evenly: 0.010 + (100.5 − 60) / (179 − 60) × 0.015 = **15.1 ms**. The 90th percentile is the 180.9th request, in the `0.25`–`0.5` bucket (requests 180 to 201): 0.25 + (180.9 − 179) / 22 × 0.25 = **272 ms**. The real value is about 310 ms (300 ms plus 5–20). The estimate is off by 40 ms because the bucket is 250 ms wide and the slow requests sit in one corner of it. A histogram's percentiles are only as good as its buckets: put boundaries near the latencies you care about (S63 picks them for an objective).
+
+Why buckets at all, when a library could compute the 90th percentile in the process? The docs: "summaries calculate streaming φ-quantiles within the instrumented program and expose them directly, while histograms expose bucketed observation counts and the calculation of quantiles from the buckets of a histogram happens on the Prometheus server". Bucket counts from two pods add up; two pods' 90th percentiles don't average into the service's. With more than one replica, that settles it.
+
+<Think id="pf-s59-think-labels" prompt="A teammate wants to add a user_id label to notes_http_requests_total 'to see who gets errors'. With 10,000 users, 1 route and 2 codes, how many series is that, and what would you suggest?" revealLabel="Check">
+Up to 10,000 × 1 × 2 = 20,000 series instead of 2, per pod, each stored every scrape for as long as you keep data, and it grows with every new user. The question "who gets errors" belongs to logs (S58: the user ID in the line, then `| json | code = 500`) or traces (S61). Metrics answer "how many, how fast"; logs and traces answer "which one".
+</Think>
+
+## Brick 4 · An exporter
+
+`notes` measures itself: **direct instrumentation**. Plenty of what you run can't be changed to do that: a database, a git server, a managed service. An **exporter** is a separate program that asks such a system for its state and presents it as metrics. The docs on writing them are firm about one thing: "Metrics should only be pulled from the application when Prometheus scrapes them, exporters should not perform scrapes based on their own timers. That is, all scrapes should be synchronous." So the exporter keeps no numbers of its own; each scrape asks the system afresh. And: "Each exporter should monitor exactly one instance application".
+
+`gitea-exporter` reports pull requests per repository, open and closed:
+
+```go title="cmd/gitea-exporter/main.go"
+// gitea-exporter: an exporter in the Prometheus sense. It asks Gitea's API for each
+// repository's pull requests when Prometheus scrapes it, and keeps no state of its own.
+package main
+
+import (
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+var log = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+
+type collector struct {
+	base   string
+	repos  []string
+	client *http.Client
+	up     *prometheus.Desc
+	pulls  *prometheus.Desc
+}
+
+func newCollector(base string, repos []string) *collector {
+	return &collector{
+		base:   strings.TrimRight(base, "/"),
+		repos:  repos,
+		client: &http.Client{Timeout: 5 * time.Second},
+		up: prometheus.NewDesc("gitea_up",
+			"1 if the last scrape of this repository worked, 0 if not.", []string{"repo"}, nil),
+		pulls: prometheus.NewDesc("gitea_pull_requests",
+			"Pull requests in this repository, by state.", []string{"repo", "state"}, nil),
+	}
+}
+
+// Describe and Collect make this a prometheus.Collector. Collect runs on every scrape.
+func (c *collector) Describe(ch chan<- *prometheus.Desc) { ch <- c.up; ch <- c.pulls }
+
+func (c *collector) Collect(ch chan<- prometheus.Metric) {
+	for _, repo := range c.repos {
+		open, err1 := c.count(repo, "open")
+		closed, err2 := c.count(repo, "closed")
+		if err1 != nil || err2 != nil {
+			log.Error("scrape failed", "repo", repo, "err", fmt.Sprint(err1, err2))
+			ch <- prometheus.MustNewConstMetric(c.up, prometheus.GaugeValue, 0, repo)
+			continue
+		}
+		ch <- prometheus.MustNewConstMetric(c.up, prometheus.GaugeValue, 1, repo)
+		ch <- prometheus.MustNewConstMetric(c.pulls, prometheus.GaugeValue, open, repo, "open")
+		ch <- prometheus.MustNewConstMetric(c.pulls, prometheus.GaugeValue, closed, repo, "closed")
+	}
+}
+
+// count asks for one pull request and reads the total from Gitea's X-Total-Count header.
+func (c *collector) count(repo, state string) (float64, error) {
+	resp, err := c.client.Get(fmt.Sprintf("%s/api/v1/repos/%s/pulls?state=%s&limit=1", c.base, repo, state))
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("%s: %s", repo, resp.Status)
+	}
+	return strconv.ParseFloat(resp.Header.Get("X-Total-Count"), 64)
+}
+
+func main() {
+	base := os.Getenv("GITEA_URL")
+	repos := strings.Split(os.Getenv("REPOS"), ",")
+	reg := prometheus.NewRegistry() // only our metrics, none of the Go runtime's
+	reg.MustRegister(newCollector(base, repos))
+	http.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	log.Info("listening", "addr", ":9101", "gitea", base, "repos", repos)
+	if err := http.ListenAndServe(":9101", nil); err != nil {
+		log.Error("server stopped", "err", err)
+		os.Exit(1)
+	}
+}
+```
+
+- A **Collector** instead of metric objects: `Collect` runs on every scrape and sends **const metrics**, values made on the spot. No state, no timer.
+- `gitea_up`: if Gitea doesn't answer, say so with a 0 rather than leaving gaps. "Down" and "no data" are different alerts.
+- Its own registry: only Gitea's metrics, not the Go runtime's.
+- One cheap request per state: `limit=1`, and the total comes from Gitea's `X-Total-Count` header.
+
+## Brick 5 · Into the cluster
+
+The cluster can only run images its nodes can get. Both binaries in one image, nothing else (no shell, no libc, not root):
+
+```dockerfile title="Containerfile"
+# Two static binaries and nothing else: no shell, no package manager, no libc.
+FROM scratch
+COPY bin/notes bin/gitea-exporter /
+USER 65534:65534
+ENTRYPOINT ["/notes"]
+```
+
+```
+$ podman build -q -t localhost/lab/notes:0.1.0 . >/dev/null && podman image ls localhost/lab/notes --format '{{.Repository}}:{{.Tag}} {{.Size}}'
+localhost/lab/notes:0.1.0 17.9 MB
+$ podman save --format docker-archive -o /tmp/notes-0.1.0.tar localhost/lab/notes:0.1.0 && stat -c '%s %n' /tmp/notes-0.1.0.tar && sha256sum /tmp/notes-0.1.0.tar | cut -c1-64
+Copying blob sha256:9d540e674d16c32186e03e221864b22bc1efa5863a2a8d0ba2bb5d081391dc83
+Copying config sha256:41f299f440416312d2092267c065f879ae276cf72b1239eb21729ff5dcc35628
+Writing manifest to image destination
+17902080 /tmp/notes-0.1.0.tar
+b26bbc5dfe0154106084651c67fd64af58078a209708679e2b68cf77f849cb01
+```
+
+17.9 MB: two 9 MB binaries. With no registry in the lab, the image goes straight into each worker's containerd, through the Mac (the lab VM isn't on the cluster's network):
+
+```
+$ for w in k-w1 k-w2; do limactl shell --workdir / lab -- cat /tmp/notes-0.1.0.tar | limactl shell --workdir / $w -- sudo ctr -n k8s.io images import - | tail -1; limactl shell --workdir / $w -- sudo crictl images | grep -E 'IMAGE|lab/notes'; done
+Importing	elapsed: 0.6 s	total:   0.0 B	(0.0 B/s)	
+IMAGE                                      TAG                 IMAGE ID            SIZE
+localhost/lab/notes                        0.1.0               41f299f440416       17.9MB
+Importing	elapsed: 0.5 s	total:   0.0 B	(0.0 B/s)	
+IMAGE                                      TAG                 IMAGE ID            SIZE
+localhost/lab/notes                        0.1.0               41f299f440416       17.9MB
+```
+
+Same image ID on both. `ctr -n k8s.io` is containerd's own CLI, in the namespace the kubelet uses; a pod asking for `localhost/lab/notes:0.1.0` with the default pull policy (`IfNotPresent` for a fixed tag) finds it there and never contacts a registry. This is how `kind load` works. A real cluster pulls from a registry, and S77 verifies what it pulls.
+
+`notes` goes in like every app since S55: files in `apps/notes`, an Application, `notes` added to the `prod` project, a pull request. Two replicas, spread with S58's `matchLabelKeys`, read-only root filesystem, not root:
+
+```yaml title="apps/notes/deployment.yaml"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notes
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: notes}
+  template:
+    metadata:
+      labels: {app: notes}
+    spec:
+      topologySpreadConstraints:
+        - {maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule,
+           labelSelector: {matchLabels: {app: notes}}, matchLabelKeys: [pod-template-hash]}
+      securityContext: {runAsNonRoot: true}
+      containers:
+        - name: notes
+          image: localhost/lab/notes:0.1.0       # side-loaded into each worker's containerd; no registry
+          env:
+            - {name: VERSION, value: 0.1.0}
+            - {name: FAIL_PCT, value: "2"}
+            - {name: SLOW_PCT, value: "5"}
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false}
+          resources:
+            requests: {cpu: 20m, memory: 16Mi}
+            limits: {memory: 64Mi}
+```
+
+```
+$ ship add-notes 'notes: the instrumented service for phase 9'
+#16 merged: notes: the instrumented service for phase 9
+$ kubectl -n notes get pods -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,NODE:.spec.nodeName,IMAGE:.spec.containers[0].image
+NAME                     STATUS    NODE        IMAGE
+notes-5f86b998d5-jn4xn   Running   lima-k-w1   localhost/lab/notes:0.1.0
+notes-5f86b998d5-wwvpl   Running   lima-k-w2   localhost/lab/notes:0.1.0
+$ kubectl -n notes get events --field-selector reason=Pulled -o custom-columns=MSG:.message --no-headers | sort -u
+Container image "localhost/lab/notes:0.1.0" already present on machine and can be accessed by the pod
+```
+
+"already present on machine": nothing was pulled. The load generator got a second container asking `notes.lab.test` through Traefik five times a second. One pod's counters, read twice, 10 s apart:
+
+```
+$ curl -s 10.200.0.103:8080/metrics | grep -E '^notes_http_requests_total'; sleep 10; curl -s 10.200.0.103:8080/metrics | grep -E '^notes_http_requests_total'
+notes_http_requests_total{code="200",route="/api/notes/{id}"} 41
+notes_http_requests_total{code="500",route="/api/notes/{id}"} 2
+notes_http_requests_total{code="200",route="/api/notes/{id}"} 62
+notes_http_requests_total{code="500",route="/api/notes/{id}"} 2
+$ curl -s 10.200.0.103:8080/metrics | grep -E '^notes_http_request_duration_seconds_(bucket|sum|count)'
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.005"} 0
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.01"} 22
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.025"} 62
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.05"} 62
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.1"} 62
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.25"} 62
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="0.5"} 64
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="1"} 64
+notes_http_request_duration_seconds_bucket{route="/api/notes/{id}",le="+Inf"} 64
+notes_http_request_duration_seconds_sum{route="/api/notes/{id}"} 1.423066004
+notes_http_request_duration_seconds_count{route="/api/notes/{id}"} 64
+$ curl -s 10.200.0.103:8080/metrics | grep -c -E '^(go|process)_'
+44
+```
+
+- 62 − 41 = 21 successful requests in 10 s: **2.1 requests a second** on this pod (the other pod gets the rest). That subtraction, divided by the time, is what PromQL's `rate()` does (S60).
+- No new 500s in those 10 s: the rate of errors was 0, even though the counter says 2.
+- 44 more series came for free: `go_*` and `process_*` from the default registry (memory, goroutines, file descriptors, CPU seconds).
+
+The exporter, beside Prometheus:
+
+```
+$ kubectl apply -f ~/s59/m/gitea-exporter.yaml && kubectl -n monitoring rollout status deploy/gitea-exporter --timeout=120s | tail -1
+deployment.apps/gitea-exporter created
+deployment "gitea-exporter" successfully rolled out
+$ curl -s 10.200.1.142:9101/metrics
+# HELP gitea_pull_requests Pull requests in this repository, by state.
+# TYPE gitea_pull_requests gauge
+gitea_pull_requests{repo="lab/platform",state="closed"} 16
+gitea_pull_requests{repo="lab/platform",state="open"} 0
+# HELP gitea_up 1 if the last scrape of this repository worked, 0 if not.
+# TYPE gitea_up gauge
+gitea_up{repo="lab/platform"} 1
+$ echo opened \#17; curl -s 10.200.1.142:9101/metrics | grep -E '^gitea_pull_requests'
+opened #17
+gitea_pull_requests{repo="lab/platform",state="closed"} 16
+gitea_pull_requests{repo="lab/platform",state="open"} 1
+$ api ana PATCH /repos/lab/platform/pulls/17 '{"state":"closed"}' | jq -r .state; curl -s 10.200.1.142:9101/metrics | grep -E '^gitea_pull_requests'
+closed
+gitea_pull_requests{repo="lab/platform",state="closed"} 17
+gitea_pull_requests{repo="lab/platform",state="open"} 0
+```
+
+Ana opens a pull request (a README) and closes it unmerged. The exporter sees each change at the next scrape, because it asks each time. "Closed" includes the 16 merged ones.
+
+Nothing is scraping `notes` or the exporter yet: S56's Prometheus only knows Traefik. S60 fixes that, and does properly what you did here with `curl` and subtraction.
+
+## Do it yourself
+
+<Steps>
+
+1. Write `hand` and scrape it with `curl`. Restart it: what happens to `hand_hits_total`, and why is that fine for a counter?
+2. Write `notes` and run it locally with `SLOW_PCT=10`. Compute the 50th and 90th percentiles from the buckets by hand, then add a `0.3` bucket and compute them again. How close does the 90th get?
+3. Remove the two `WithLabelValues` lines that create zeros, restart, and look at `/metrics` before the first error. What would an error-rate query see?
+4. Write `gitea-exporter`. Stop Gitea (`kubectl -n gitea scale deploy/gitea --replicas=0`) and scrape it. What does it report, and how long does the scrape take?
+5. Build the image, side-load it into both workers, and ship `notes` by pull request. Check with `crictl images` that nothing was pulled.
+6. Read one pod's counters twice, 30 s apart, and compute its request rate and error rate. Then do it for the other pod. What's the service's rate?
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="Which type fits 'messages waiting in a queue right now'?"
+  options={[
+    'A counter, as messages are counted one by one',
+    'A histogram, as the queue length is distributed',
+    'A gauge, as the number goes up and down freely',
+  ]}
+  answer={2}
+>
+A counter only goes up (or resets on restart). Something that rises and falls is a gauge. Messages **ever** enqueued would be a counter.
+</Quiz>
+
+<Quiz
+  question="notes labels requests with the route pattern /api/notes/{id}, not the path. Why?"
+  options={[
+    'Each path would be a new time series: unbounded cardinality',
+    'Prometheus rejects label values that contain digits or slashes',
+    'The pattern is shorter, so each scrape transfers fewer bytes',
+  ]}
+  answer={0}
+>
+Every distinct label value is another series stored forever. Note IDs are unbounded; the route has one value.
+</Quiz>
+
+<Quiz
+  question="From buckets le=0.25 → 179 and le=0.5 → 201, the 90th percentile came out as 272 ms, but the slow requests took about 310 ms. Why?"
+  options={[
+    'The histogram drops observations above its largest bucket',
+    'Interpolation assumes even spread across a 250 ms wide bucket',
+    'The sum and count were read at different moments in time',
+  ]}
+  answer={1}
+>
+Inside a bucket, only the count is known; the estimate spreads observations evenly across it. Narrower buckets near the values you care about give better percentiles.
+</Quiz>
+
+<Quiz
+  question="An exporter for a database should get its numbers:"
+  options={[
+    'When Prometheus scrapes it, asking the database each time',
+    'Every 15 s on its own timer, caching them for scrapes',
+    'Pushed by the database whenever a value happens to change',
+  ]}
+  answer={0}
+>
+"All scrapes should be synchronous": no timers, no cached values, no timestamps of its own. Prometheus decides when to look.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s59-teachback" prompt="Explain to a teammate, in 5–6 sentences, the three metric types with an example from notes each, why notes uses a histogram rather than an average, and the difference between notes and gitea-exporter." revealLabel="Compare with a model answer">
+*Model answer:* A counter only goes up, like `notes_http_requests_total` by route and code, and what you read from it is its rate; a gauge goes up and down, like requests in flight or Gitea's open pull requests; a histogram counts observations into cumulative buckets plus a sum and count, like `notes_http_request_duration_seconds`. The average from sum over count said 45 ms when every request took either about 12 or about 310 ms, so it described none of them; the buckets show both groups, and percentiles can be estimated from them, as well as the bucket boundaries allow. Buckets also add up across pods, which percentiles computed in each pod don't. `notes` is instrumented directly: its own code updates the numbers as requests happen. `gitea-exporter` measures something else: on every scrape it asks Gitea's API and reports the answer, keeping nothing between scrapes. Labels stay few and bounded, so the route pattern, never the path or a user.
+</Think>
+
+**Next:** S60, Prometheus and PromQL: scraping notes and the exporter by discovery, labels and cardinality, and `rate` versus `increase`, done by Prometheus instead of by hand.
