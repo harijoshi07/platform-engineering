@@ -1,0 +1,510 @@
+---
+title: 'S49 · State on Kubernetes'
+description: "Volumes that live with the pod (emptyDir) and outlive it (PersistentVolumes): claims, a storage class, dynamic provisioning with local-path, the SELinux label it needed, and why a local volume pins its pod to one node. Then Postgres as a StatefulSet: ordered start, stable names, one volume per pod, no replication, a stale DNS answer, and the case for and against running Dristi's database in the cluster."
+sidebar:
+  label: 'S49 · State on Kubernetes'
+  order: 49
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈3 h">
+**a pod's own disk** → **claims and classes** → **a database as a StatefulSet** → **should it live here?** Win: you can say where a pod's data lives, what happens to it when the pod, the node or the StatefulSet goes away, and what Kubernetes does and doesn't do for a database. You'll also be able to make a reasoned call about Dristi's Postgres.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s49-recall-overlay" prompt="S25: a container writes a file into its own filesystem, and the container is removed. Where was the file, and where is it now?" revealLabel="Check">
+In the container's writable layer: the top, per-container layer of the overlay mount, on top of the image's read-only layers. Removing the container removes that layer, so the file is gone. The image is untouched, and a new container starts from the image again. Anything that must outlive a container has to be somewhere else: a volume. ([S25](../../p04-containers/s25-images-are-tarballs/))
+</Think>
+
+<Think id="pf-s49-recall-backup" prompt="S42 and Dristi's backups: what made the rebuild safe to do, in one sentence?" revealLabel="Check">
+Everything that had to survive lived outside the thing being rebuilt: the database backup in S3 and the Elastic IP in a separate configuration with `prevent_destroy`. So the server could be destroyed and recreated from code, and the data restored. Keep that sentence for brick 4. ([S42](../../p06-iac/s42-review-6/))
+</Think>
+
+## The problem
+
+Everything on this cluster so far has been stateless: kill any pod, and a new one is just as good. S47 showed pods get replaced all the time, on a new node, with a new IP and a fresh filesystem. That's fine for `shop`. It's not fine for a database. Kubernetes's answer comes in layers: volumes, then claims on storage, then a controller for pods that need a stable identity. Each layer solves one problem and leaves the next. This session works in a namespace of its own, `s49`, away from S48's policies.
+
+## Brick 1 · A pod's own disk
+
+An **emptyDir** is a directory the kubelet makes when a pod starts on a node, and deletes when the pod goes. Every container in the pod can mount it:
+
+```yaml
+# Two containers, one emptyDir: a directory that lives as long as the pod.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: scratch
+  namespace: s49
+spec:
+  volumes:
+    - name: shared
+      emptyDir: {}
+  containers:
+    - name: writer
+      image: docker.io/library/busybox:1.37
+      command: ["sh", "-c", "trap 'exit 0' TERM; while :; do date -u +%T >> /data/log; sleep 5 & wait; done"]
+      volumeMounts:
+        - {name: shared, mountPath: /data}
+    - name: reader
+      image: docker.io/library/busybox:1.37
+      command: ["sh", "-c", "trap 'exit 0' TERM; sleep infinity & wait"]
+      volumeMounts:
+        - {name: shared, mountPath: /data, readOnly: true}
+```
+
+```
+$ kubectl create namespace s49 && kubectl config set-context --current --namespace=s49
+namespace/s49 created
+Context "default" modified.
+$ kubectl apply -f m/scratch.yaml && kubectl wait --for=condition=Ready pod/scratch --timeout=60s
+pod/scratch created
+pod/scratch condition met
+$ kubectl exec scratch -c reader -- wc -l /data/log
+3 /data/log
+$ kubectl exec scratch -c reader -- sh -c 'echo hi > /data/x'
+sh: can't create /data/x: Read-only file system
+command terminated with exit code 1
+$ kubectl exec scratch -c writer -- kill 1; sleep 6; kubectl get pod scratch; kubectl exec scratch -c reader -- wc -l /data/log
+NAME      READY   STATUS    RESTARTS     AGE
+scratch   2/2     Running   1 (6s ago)   17s
+5 /data/log
+$ time kubectl delete pod scratch 2>&1 | grep -v ^$; kubectl apply -f m/scratch.yaml >/dev/null && kubectl wait --for=condition=Ready pod/scratch --timeout=60s >/dev/null; kubectl exec scratch -c reader -- wc -l /data/log
+pod "scratch" deleted from s49 namespace
+
+real	0m0.574s
+user	0m0.031s
+sys	0m0.008s
+1 /data/log
+```
+
+- Two containers, one directory: `writer` appends, `reader` sees it, and `readOnly: true` holds.
+- `kill 1` in `writer` (S47's trap makes the shell exit cleanly): the container restarted (`RESTARTS 1`), and the log kept growing from 3 lines to 5. An emptyDir belongs to the **pod**, not the container.
+- Delete the pod and make it again: 1 line. A new pod, a new emptyDir.
+
+Good for scratch space, caches, and files one container hands to another. Not for anything you'd miss.
+
+## Brick 2 · Claims and classes
+
+Storage that outlives pods takes three objects. The docs: "A PersistentVolume (PV) is a piece of storage in the cluster that has been provisioned by an administrator or dynamically provisioned using Storage Classes." "A PersistentVolumeClaim (PVC) is a request for storage by a user. It is similar to a Pod. Pods consume node resources and PVCs consume PV resources."
+
+- **PVC**: what the app asks for: "1Gi, mounted read-write by one node". The app's manifest only ever names a claim.
+- **StorageClass**: a kind of storage, and who makes it. In a cloud: "gp3 disks, made by the AWS EBS driver".
+- **PV**: an actual piece of storage, made by the class's **provisioner** when a claim needs one, and bound to that claim.
+
+Provisioners today are mostly **CSI drivers**. "Container Storage Interface (CSI) defines a standard interface for container orchestration systems (like Kubernetes) to expose arbitrary storage systems to their container workloads." It's the same idea as CNI in S48: Kubernetes defines the interface, a vendor's plugin does the work. On AWS that's the EBS CSI driver; here, with no cloud, it's **local-path-provisioner**, which makes each volume a directory on a node's disk. It's the default in k3s. Its manifest is the project's own `deploy/local-path-storage.yaml` for v0.0.38, with the helper image pinned:
+
+```
+$ kubectl apply -f m/local-path-storage.yaml | grep -E 'deployment|storageclass'
+deployment.apps/local-path-provisioner created
+storageclass.storage.k8s.io/local-path created
+$ kubectl get storageclass
+NAME         PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+local-path   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  36s
+```
+
+`WaitForFirstConsumer`: don't make the volume until a pod uses the claim, because only then is the node known. A claim and a pod that uses it:
+
+```yaml
+# A claim for 1Gi from the local-path class, and a pod that writes to it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: notes
+spec:
+  storageClassName: local-path
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: notes
+spec:
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: notes
+  containers:
+    - name: c
+      image: docker.io/library/busybox:1.37
+      command: ["sh", "-c", "trap 'exit 0' TERM; echo \"started $(date -u +%T)\" >> /data/notes; sleep infinity & wait"]
+      volumeMounts:
+        - {name: data, mountPath: /data}
+```
+
+```
+$ kubectl apply -f m/notes.yaml | head -1; kubectl get pvc notes
+persistentvolumeclaim/notes created
+NAME    STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+notes   Pending                                      local-path     <unset>                 0s
+$ kubectl apply -f m/notes.yaml | tail -1; sleep 20; kubectl get pvc notes; kubectl get pod notes
+pod/notes configured
+NAME    STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+notes   Pending                                      local-path     <unset>                 21s
+NAME    READY   STATUS    RESTARTS   AGE
+notes   0/1     Pending   0          21s
+```
+
+The claim waited, as it should, then provisioning failed. The provisioner makes each volume with a short-lived **helper pod**, and:
+
+```
+$ kubectl get events --field-selector reason=ProvisioningFailed -o jsonpath='{.items[-1:].message}' | fold -w 160
+failed to create volume pvc-ef4b6c6d-6ed6-492e-85c7-9b776be1155d: helper pod helper-pod-create-pvc-ef4b6c6d-6ed6-492e-85c7-9b776be1155d failed: container helper
+-pod exited with code 1 (Error)
+```
+
+On the node it ran on, k-w2, the audit log:
+
+```
+$ sudo grep 'avc:  denied' /var/log/audit/audit.log | grep -v sshd | tail -1 | grep -oE 'denied .* comm="[a-z]+" name="[^"]+"|tcontext=[^ ]+'
+denied  { write } for  pid=16311 comm="mkdir" name="local-path-provisioner"
+tcontext=system_u:object_r:usr_t:s0
+```
+
+SELinux again, as in S48, but the right fix is different. There, a node agent needed to write host config, so it got `privileged`. Here, an unprivileged pod needs to write **container data**, and the fix is to label that directory as container data. Fedora's container-selinux package already says it should be: I reached for `semanage fcontext -a`, and it replied that the rule was "already defined". The directory just didn't have the label, because the kubelet created it, and a new directory takes its parent's label (`/opt`'s `usr_t`), not the policy's. `restorecon` applies the policy:
+
+```
+$ sudo mkdir /opt/local-path-provisioner && ls -dZ /opt/local-path-provisioner
+unconfined_u:object_r:usr_t:s0 /opt/local-path-provisioner
+$ matchpathcon /opt/local-path-provisioner
+/opt/local-path-provisioner	system_u:object_r:container_file_t:s0
+$ sudo restorecon -v /opt/local-path-provisioner
+Relabeled /opt/local-path-provisioner from unconfined_u:object_r:usr_t:s0 to unconfined_u:object_r:container_file_t:s0
+```
+
+Do that on both workers. Then the claim again:
+
+```
+$ kubectl apply -f m/notes.yaml
+persistentvolumeclaim/notes created
+pod/notes created
+$ kubectl get pvc notes; kubectl get pv
+NAME    STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+notes   Bound    pvc-bb459119-e71d-4ed8-b3a1-217f7e58fa5c   1Gi        RWO            local-path     <unset>                 3s
+NAME                                       CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS     CLAIM       STORAGECLASS   VOLUMEATTRIBUTESCLASS   REASON   AGE
+pvc-bb459119-e71d-4ed8-b3a1-217f7e58fa5c   1Gi        RWO            Delete           Bound      s49/notes   local-path     <unset>                          1s
+pvc-ef4b6c6d-6ed6-492e-85c7-9b776be1155d   1Gi        RWO            Delete           Released   s49/notes   local-path     <unset>                          1s
+$ kubectl get pod notes -o wide | cut -c1-80; kubectl exec notes -- cat /data/notes
+NAME    READY   STATUS    RESTARTS   AGE   IP            NODE        NOMINATED N
+notes   1/1     Running   0          3s    10.200.0.11   lima-k-w1   <none>     
+started 03:36:25
+$ kubectl get pv pvc-bb459119-e71d-4ed8-b3a1-217f7e58fa5c -o jsonpath='{.spec.hostPath.path}{"\n"}{.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0]}{"\n"}'
+/opt/local-path-provisioner/pvc-bb459119-e71d-4ed8-b3a1-217f7e58fa5c_s49_notes
+{"key":"kubernetes.io/hostname","operator":"In","values":["lima-k-w1"]}
+```
+
+`Bound`, and a PV made for it. (The `Released` one is from the failed claim: the provisioner made it on a retry after the label was fixed, just as I deleted that claim. `reclaimPolicy: Delete` removed it moments later.) The PV is a directory on k-w1, and it carries **node affinity**: only `lima-k-w1` can use it. Delete the pod and make it again:
+
+```
+$ kubectl delete pod notes && kubectl apply -f m/notes.yaml | tail -1 && kubectl wait --for=condition=Ready pod/notes --timeout=60s >/dev/null && kubectl exec notes -- cat /data/notes
+pod "notes" deleted from s49 namespace
+pod/notes created
+started 03:36:25
+started 03:36:27
+```
+
+The first line survived. Now the catch. Mark k-w1 unschedulable (`cordon`, the first step of draining a node for maintenance) and recreate the pod:
+
+```
+$ kubectl cordon lima-k-w1
+node/lima-k-w1 cordoned
+$ kubectl delete pod notes && kubectl apply -f m/notes.yaml | tail -1; sleep 5; kubectl get pod notes
+pod "notes" deleted from s49 namespace
+pod/notes created
+NAME    READY   STATUS    RESTARTS   AGE
+notes   0/1     Pending   0          5s
+$ kubectl get events --field-selector involvedObject.name=notes,reason=FailedScheduling -o jsonpath='{.items[-1:].message}' | tr ',' '\n'; echo
+0/2 nodes are available: 1 node(s) didn't match PersistentVolume's node affinity
+ 1 node(s) were unschedulable. preemption: 0/2 nodes are available: 2 Preemption is not helpful for scheduling.
+$ kubectl uncordon lima-k-w1 && kubectl wait --for=condition=Ready pod/notes --timeout=60s && kubectl exec notes -- cat /data/notes
+node/lima-k-w1 uncordoned
+pod/notes condition met
+started 03:36:25
+started 03:36:27
+started 03:37:20
+```
+
+`didn't match PersistentVolume's node affinity`: the data is on k-w1's disk, so the pod can run only there. With k-w1 cordoned, or dead, it waits. That's the deal with local storage: fast and simple, and **as available as one node**. Cloud volumes (EBS) can be detached from a dead node and attached to another in the same zone; network storage (NFS, Ceph, EFS) can be mounted anywhere. Both cost something local disks don't.
+
+<Think id="pf-s49-think-local" prompt="k-w1 dies for good. What happens to the notes pod and its data on this cluster, and what would be different with an EBS-backed StorageClass?" revealLabel="Check">
+Here: the pod can never be scheduled again (only k-w1 matches the PV's node affinity), and the data is on k-w1's disk, so it's gone with it, unless something copied it elsewhere. With EBS: the volume is a separate network disk in one availability zone. Once Kubernetes decides the node is gone, the volume is detached and the pod rescheduled to another node in the same zone, which attaches it: minutes of downtime, no data loss. A different zone still can't use it; that needs a snapshot, or a database that replicates.
+</Think>
+
+## Brick 3 · A database as a StatefulSet
+
+A Deployment's pods are interchangeable: random names, any of them can go. A database's aren't: `pg-0` has *its* data, and clients may need to reach a specific one. A **StatefulSet** gives each pod a stable name, a stable DNS name through a headless Service (S48), and its own claim, made from a template:
+
+```yaml
+# Postgres as a StatefulSet: stable names (pg-0, pg-1), one volume each, created in order.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pg
+spec:
+  clusterIP: None              # headless: gives each pod a DNS name, pg-0.pg, pg-1.pg
+  selector: {app: pg}
+  ports:
+    - port: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pg
+spec:
+  serviceName: pg              # the headless Service above
+  replicas: 2
+  selector:
+    matchLabels: {app: pg}
+  template:
+    metadata:
+      labels: {app: pg}
+    spec:
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:18-alpine
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: pg, key: password}
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: [pg_isready, -U, postgres]
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql   # the image's volume; Postgres 18 keeps its data under it
+  volumeClaimTemplates:        # one PVC per pod: data-pg-0, data-pg-1
+    - metadata:
+        name: data
+      spec:
+        storageClassName: local-path
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+```
+
+The password goes into a Secret straight from `openssl`, never echoed:
+
+```
+$ kubectl create secret generic pg --from-literal=password=$(openssl rand -hex 16)
+secret/pg created
+$ kubectl apply -f m/pg.yaml
+service/pg created
+statefulset.apps/pg created
+# +0 s: pg-0 0/1 Pending   
+# +4 s: pg-0 0/1 ContainerCreating   
+# +5 s: pg-0 0/1 Running   
+# +10 s: pg-0 1/1 Running   pg-1 0/1 Pending   
+# +14 s: pg-0 1/1 Running   pg-1 0/1 ContainerCreating   
+# +15 s: pg-0 1/1 Running   pg-1 0/1 Running   
+# +21 s: pg-0 1/1 Running   pg-1 1/1 Running   
+$ kubectl get pods -l app=pg -o wide | cut -c1-80; kubectl get pvc
+NAME   READY   STATUS    RESTARTS   AGE   IP            NODE        NOMINATED NO
+pg-0   1/1     Running   0          21s   10.200.1.23   lima-k-w2   <none>      
+pg-1   1/1     Running   0          11s   10.200.0.18   lima-k-w1   <none>      
+NAME        STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+data-pg-0   Bound    pvc-6dff5d2b-085c-4e3e-920e-c003cbf69f37   1Gi        RWO            local-path     <unset>                 21s
+data-pg-1   Bound    pvc-65da17f6-3ef6-455a-86d8-6294739d87de   1Gi        RWO            local-path     <unset>                 11s
+notes       Bound    pvc-bb459119-e71d-4ed8-b3a1-217f7e58fa5c   1Gi        RWO            local-path     <unset>                 6m38s
+```
+
+- **In order**: `pg-1` wasn't even created until `pg-0` was ready (+10 s). Stopping and scaling down go in reverse. Databases that elect a leader or join a cluster often depend on this.
+- **One claim per pod**, named after it: `data-pg-0`, `data-pg-1`, from `volumeClaimTemplates`.
+- They landed on different nodes, each pinned there by its volume now.
+
+From a `psql` pod in the same namespace:
+
+```
+$ kubectl exec psql -- getent hosts pg-0.pg pg-1.pg
+10.200.1.23       pg-0.pg.s49.svc.cluster.local  pg-0.pg.s49.svc.cluster.local pg-0.pg
+10.200.0.18       pg-1.pg.s49.svc.cluster.local  pg-1.pg.s49.svc.cluster.local pg-1.pg
+$ kubectl exec psql -- getent ahostsv4 pg.s49.svc.cluster.local | awk '{print $1}' | sort -u
+10.200.0.18
+10.200.1.23
+```
+
+Each pod has its own name, `pg-0.pg`, through the headless Service (the docs: "StatefulSets currently require a Headless Service to be responsible for the network identity of the Pods. You are responsible for creating this Service."), and `pg` alone returns both. Now write to `pg-0` and read from `pg-1`:
+
+```
+$ kubectl exec psql -- psql -h pg-0.pg -qc "create table orders(id int, item text); insert into orders values (1, 'tea')" -c 'select * from orders'
+ id | item 
+----+------
+  1 | tea
+(1 row)
+
+$ kubectl exec psql -- psql -h pg-1.pg -c 'select * from orders'
+ERROR:  relation "orders" does not exist
+LINE 1: select * from orders
+                      ^
+command terminated with exit code 1
+```
+
+`relation "orders" does not exist`. **Two databases, not one with a replica.** A StatefulSet gives pods names and disks; it knows nothing about Postgres. Replication, picking a primary, failing over, are Postgres's job, configured by you or by an **operator** (brick 4). Now kill `pg-0`:
+
+```
+$ kubectl delete pod pg-0; kubectl wait --for=condition=Ready pod/pg-0 --timeout=120s; kubectl get pod pg-0 -o wide | cut -c1-80
+pod "pg-0" deleted from s49 namespace
+pod/pg-0 condition met
+NAME   READY   STATUS    RESTARTS   AGE   IP            NODE        NOMINATED NO
+pg-0   1/1     Running   0          1s    10.200.1.25   lima-k-w2   <none>      
+$ kubectl exec psql -- psql -h pg-0.pg -c 'select * from orders'
+psql: error: connection to server at "pg-0.pg" (10.200.1.23), port 5432 failed: Host is unreachable
+	Is the server running on that host and accepting TCP/IP connections?
+command terminated with exit code 2
+```
+
+Back in a second with the same name, on the same node (its volume is there), with a **new IP**. And the first query went to the **old** address: the name had been looked up before the new pod's address was in DNS. A stable name isn't a stable address. A few seconds later:
+
+```
+$ kubectl exec psql -- getent hosts pg-0.pg; kubectl exec psql -- psql -h pg-0.pg -c 'select * from orders'
+10.200.1.25       pg-0.pg.s49.svc.cluster.local  pg-0.pg.s49.svc.cluster.local pg-0.pg
+ id | item 
+----+------
+  1 | tea
+(1 row)
+```
+
+New address, same data. Clients of a StatefulSet must re-resolve and retry on failure, which good database drivers do and naive ones don't. Last, scale down and back up:
+
+```
+$ kubectl scale statefulset pg --replicas=1; sleep 10; kubectl get pods -l app=pg; kubectl get pvc
+statefulset.apps/pg scaled
+NAME   READY   STATUS    RESTARTS   AGE
+pg-0   1/1     Running   0          83s
+NAME        STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+data-pg-0   Bound    pvc-6dff5d2b-085c-4e3e-920e-c003cbf69f37   1Gi        RWO            local-path     <unset>                 106s
+data-pg-1   Bound    pvc-65da17f6-3ef6-455a-86d8-6294739d87de   1Gi        RWO            local-path     <unset>                 96s
+notes       Bound    pvc-bb459119-e71d-4ed8-b3a1-217f7e58fa5c   1Gi        RWO            local-path     <unset>                 8m3s
+```
+
+```
+$ kubectl get pods -l app=pg; kubectl get pvc -l app=pg -o custom-columns=PVC:.metadata.name,VOLUME:.spec.volumeName 2>/dev/null || true; kubectl get pvc data-pg-0 data-pg-1 -o custom-columns=PVC:.metadata.name,VOLUME:.spec.volumeName
+NAME   READY   STATUS    RESTARTS   AGE
+pg-0   1/1     Running   0          106s
+pg-1   1/1     Running   0          13s
+PVC         VOLUME
+data-pg-0   pvc-6dff5d2b-085c-4e3e-920e-c003cbf69f37
+data-pg-1   pvc-65da17f6-3ef6-455a-86d8-6294739d87de
+PVC         VOLUME
+data-pg-0   pvc-6dff5d2b-085c-4e3e-920e-c003cbf69f37
+data-pg-1   pvc-65da17f6-3ef6-455a-86d8-6294739d87de
+```
+
+`pg-1` went, its claim stayed. Back up, the new `pg-1` got the same volume (`pvc-65da17f6…`). The docs: "Deleting and/or scaling a StatefulSet down will not delete the volumes associated with the StatefulSet. This is done to ensure data safety, which is generally more valuable than an automatic purge of all related StatefulSet resources." (The PVCs carry the pods' labels, so `-l app=pg` finds them too.)
+
+## Brick 4 · Should it live here?
+
+What you've seen Kubernetes do for a database: keep it running, give it a name and its disk back after a restart, in order. What it doesn't do, and what Dristi's Postgres needs anyway:
+
+| Need | StatefulSet alone | An operator (CloudNativePG, for example) | Managed (RDS) | One VM (Dristi today) |
+|---|---|---|---|---|
+| Restart on crash | yes | yes | yes | systemd |
+| Replica + automatic failover | no | yes | yes (Multi-AZ) | no |
+| Backups, point-in-time restore | no | yes, to object storage | yes | your scripts (Dristi lesson 10) |
+| Major version upgrades | by hand | assisted | assisted | by hand |
+| Survives losing a node or zone | not with local disks | yes, via replicas | yes | no |
+| Who's paged at 3 a.m. | you | you, with help | AWS, mostly | you |
+
+An **operator** is S43's reconcile loop, written by people who know a database: a custom resource (`kind: Cluster`, `instances: 3`), and a controller that turns it into StatefulSet-like pods, replication, failover and backups. It's the honest way to run a database on Kubernetes, and it's a serious system in its own right.
+
+The S42 sentence applies: rebuildable things in one place, things that must survive in another. A cluster is very good at the first kind. For Dristi, one small Postgres, one team, the backups already work, so the database stays **out** of the cluster: on its VM today, perhaps RDS later. The app moves in (the phase gate), and connects to it through a Service. Kubernetes can point a name at something outside: an `ExternalName` Service, or a Service without a selector plus an EndpointSlice you write. Bring Postgres in when you need what an operator gives and you're ready to run it, not before.
+
+<Think id="pf-s49-think-where" prompt="A teammate says: 'Everything should run on Kubernetes, so the database should too.' Give two good reasons to agree in some cases, and two to disagree for Dristi now." revealLabel="Check">
+For: one way to deploy, monitor and back up everything (an operator gives replicas, failover and backups as code); and moving environments or clouds is easier when the database is a manifest, not a provider's service. Against, for Dristi now: the cluster becomes the thing that must never be lost, so rebuilding it is no longer routine. And the operator, storage and failover are new systems to learn and be paged for, for one small database whose VM and backups already work. The point is where state lives, not where code runs.
+</Think>
+
+## 📖 Primary source
+
+Kubernetes docs, [*StatefulSets*](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/), from the top through "Deployment and Scaling Guarantees" (20 minutes); note every guarantee it lists, and what's under "Limitations". Then [*Persistent Volumes*](https://kubernetes.io/docs/concepts/storage/persistent-volumes/), "Lifecycle of a volume and claim" (15 minutes): provisioning, binding, using, reclaiming. Map each step to something you saw today.
+
+## Hands-on
+
+<Steps>
+
+1. Make namespace `s49` and set it as your context's default. Run `scratch`: restart a container, then delete the pod. When does the data go?
+
+2. Install local-path-provisioner. If the claim fails, find the denial, compare `ls -dZ` with `matchpathcon` on the directory, and fix it with `restorecon`.
+
+3. Make `notes`, delete and recreate the pod, then cordon its node and recreate it again. Read the scheduling message, then uncordon.
+
+4. Make the Secret and the StatefulSet, and watch `kubectl get pods -w` while it starts. Then write to `pg-0`, read from `pg-1`, and explain the result.
+
+5. Delete `pg-0` and run a query straight after it's Ready. Did you get the old address? Repeat until you see it, and say where the old answer could have come from.
+
+6. Scale `pg` to 1 and delete the StatefulSet. What's left? Make it again: is the data there?
+
+7. Clean up when done: `kubectl delete namespace s49` (this time the claims go too, and their directories on the nodes). Set your context back with `kubectl config set-context --current --namespace=default`.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A pod with an emptyDir has a container that crashes and restarts. The data in the emptyDir is:"
+  options={[
+    'Still there: an emptyDir lives as long as the pod',
+    'Gone: each container start gets a new empty directory',
+    'Moved to a PersistentVolume made for the pod by the kubelet',
+  ]}
+  answer={0}
+>
+An emptyDir belongs to the pod. Container restarts keep it; deleting the pod (or the pod moving to another node) removes it.
+</Quiz>
+
+<Quiz
+  question="A PVC on a WaitForFirstConsumer class stays Pending. No pod uses it yet. Is that a problem?"
+  options={[
+    'Yes: the provisioner has failed and must be restarted',
+    'No: the volume is made once a pod using it is scheduled',
+    'Yes: the claim must be bound before any pod can mount it',
+  ]}
+  answer={1}
+>
+`WaitForFirstConsumer` delays provisioning until a pod that uses the claim is scheduled, so the volume can be made where the pod will run. A Pending claim with no user is expected.
+</Quiz>
+
+<Quiz
+  question="You write a row to pg-0 of a two-replica Postgres StatefulSet. On pg-1, the row is:"
+  options={[
+    'There at once, as the StatefulSet replicates the volumes',
+    'There after a few seconds, once the PVCs have synchronised',
+    'Not there: the two pods are independent databases',
+  ]}
+  answer={2}
+>
+A StatefulSet gives names, order and a volume per pod. Replication is the database's job, set up by you or an operator.
+</Quiz>
+
+<Quiz
+  question="You scale a StatefulSet from 3 to 1. What happens to data-pg-1 and data-pg-2?"
+  options={[
+    'They are deleted along with the pods, to free the storage',
+    'They stay, and are reattached if you scale back up to 3',
+    'They are merged into data-pg-0 before the pods are removed',
+  ]}
+  answer={1}
+>
+Scaling down or deleting a StatefulSet never deletes its claims; the docs call it data safety. Scale back up and `pg-1`, `pg-2` get their old volumes. Deleting the claims is up to you.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s49-teachback" prompt="Explain to a teammate, in 5–6 sentences, how a pod in a StatefulSet gets its disk, what happens to that disk when the pod, the StatefulSet, or the node goes away, and why that led you to keep Dristi's Postgres out of the cluster." revealLabel="Compare with a model answer">
+*Model answer:* The StatefulSet makes a claim per pod from its `volumeClaimTemplates` (`data-pg-0`), and when the pod is scheduled, the StorageClass's provisioner makes a volume and binds it: with local-path, a directory on that node, pinned there by node affinity. If the pod is deleted, it comes back with the same name and reattaches the same claim, though with a new IP, so clients must re-resolve. Scaling down or deleting the StatefulSet leaves the claims, so the data waits to be reattached or deleted by hand. If the node dies, a local volume dies with it; a cloud volume can move within its zone. And nothing in all that replicates or backs up the database: that's Postgres's job, or an operator's. For one small database whose VM and backups already work, putting it in the cluster adds an operator and storage to run, and makes the cluster something that must never be lost; so the app moves in, and the data stays where it's safe.
+</Think>
+
+**Next:** S50, getting traffic in: why NodePorts aren't the answer, Ingress and the Gateway API, an actual gateway on this cluster, and certificates from cert-manager.
