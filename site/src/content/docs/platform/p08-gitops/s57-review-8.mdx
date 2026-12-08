@@ -1,0 +1,285 @@
+---
+title: 'S57 · Review #8 and the GitOps gate'
+description: "A cumulative check of sessions 53 to 56 from memory, mixed questions, a teach-back of a change's path from a pull request to production traffic, and a gate for phase 8: delete every app's namespace at once and let git rebuild the cluster. Four apps came back by themselves in 45 s; Dristi didn't, and finding out why is the gate."
+sidebar:
+  label: 'S57 · Review #8 + gate'
+  order: 57
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: review ≈1 h · the gate in its own sittings (expect 3–5 h)">
+**recall without notes** → **mixed questions** → **teach-back and retro** → **the rebuild gate**. Win: you delete every app's namespace at once, everything git describes comes back with no one touching it, and you can say exactly what didn't and why. The [GitOps sheet](../sheet-gitops/) is the one page to keep.
+</Aside>
+
+<Aside type="note" title="How review works">
+Same as [S42](../../p06-iac/s42-review-6/): do the recall boxes **before** opening any session or the sheet, then check, and reread only what you got wrong.
+</Aside>
+
+## Part 1 · Recall, from memory
+
+<Think id="pf-s57-recall-cron" prompt="S53: the CronJob that applied a git repository every minute. What did it get right, and what four things did it get wrong?" revealLabel="Check">
+Right: the cluster followed git, about 20 s after a push, and a change by hand to a field in git was put back at the next run. Wrong: a field git didn't mention (an env var added by hand) stayed forever; a file deleted from git stayed in the cluster; a release whose image couldn't be pulled was reported `Complete`; a broken file half-applied the commit and failed every run after, with an error that pointed elsewhere. ([S53](../s53-gitops-from-scratch/))
+</Think>
+
+<Think id="pf-s57-recall-argo" prompt="S54: what do Argo CD's repo server and application controller each do, what do Synced and Healthy each compare, and what did self-heal do with a hand-scaled Deployment?" revealLabel="Check">
+The repo server clones and renders (plain YAML, Kustomize, Helm); the controller compares the rendered manifests with the live objects, syncs, and judges health. Sync status compares git with the cluster; health judges the live objects (Synced and Degraded: git is applied, and what it says is broken). Self-heal put `replicas` back within a second; an env var git never mentions stayed, Synced. ([S54](../s54-argo-cd/))
+</Think>
+
+<Think id="pf-s57-recall-poll" prompt="S54 and S55: how long did Argo CD take to notice a push by polling, and with webhooks? Name the two receivers and the three things that broke Gitea's webhooks." revealLabel="Check">
+Polling: 183 and 207 s (120 s plus jitter, then the sync). Webhooks: 3–5 s from merge to serving. `argocd-server`'s `/api/webhook` refreshes Applications; the ApplicationSet controller has its own on port 7000. Gitea refused private addresses (allow list), refused argocd-server's self-signed certificate (TLS), and the payload's repository URL didn't match the Applications' `repoURL` (one name everywhere). ([S54](../s54-argo-cd/), [S55](../s55-environments-and-promotion/))
+</Think>
+
+<Think id="pf-s57-recall-envs" prompt="S55: how are dev, staging and prod laid out in the repository, what makes them three Applications, and what keeps a fourth from appearing by accident?" revealLabel="Check">
+A Kustomize base and one overlay directory per environment, differing in namespace, hostname, replicas and the image tag. An ApplicationSet with the git directory generator turns each directory under `apps/shop/envs/` into an Application. AppProjects allow each Application only its own namespaces, so a new `qa` directory was generated and refused (`InvalidSpecError`) before anything was created. ([S55](../s55-environments-and-promotion/))
+</Think>
+
+<Think id="pf-s57-recall-review" prompt="S55: what did branch protection refuse, in order, when Ana tried to ship 1.37.0 to dev?" revealLabel="Check">
+A direct push to `main` (`pre-receive hook declined`), a merge with no approval ("Does not have enough approvals"), and Ana approving her own pull request. Chihiro's approval let the merge through. `dismiss_stale_approvals` voids an approval when the pull request changes after it. ([S55](../s55-environments-and-promotion/))
+</Think>
+
+<Think id="pf-s57-recall-canary" prompt="S56: the steps of web's Rollout, what the analysis measured, and the two surprises before the bad release." revealLabel="Check">
+20%, analysis, 50%, analysis, then everyone; weights set on the HTTPRoute by the Gateway API plugin. The analysis asked Prometheus for the canary's share of 5xx answers over 30 s, from Traefik's counts, every 10 s, six times, failing above 5%, with one failure allowed. Surprises: Argo CD went OutOfSync mid-release because the route's defaulted fields weren't in git, and the first measurement of a good release was NaN (0 requests over 0), fixed with `initialDelay`. ([S56](../s56-canaries-with-metrics/))
+</Think>
+
+<Think id="pf-s57-recall-abort" prompt="S56: the bad release. How long until it aborted, what share of requests failed, and what did the abort change and not change?" revealLabel="Check">
+44 s after the merge; 23 of 408 requests failed (5.6%), against 30% for the same bug shipped to everyone. The abort set the weights back to the stable version, marked the Rollout Degraded and scaled the canary down 30 s later. It didn't change git: a revert by pull request did, and the Rollout was Healthy 2 s after that merge. ([S56](../s56-canaries-with-metrics/))
+</Think>
+
+## Part 2 · Mixed questions
+
+<Quiz
+  question="There's no webhook. How long after a merge does Argo CD usually sync the change?"
+  options={[
+    'Within a second, since it watches the git server',
+    'Only when someone presses Sync in the web UI',
+    'A few minutes: it polls every 120 s, plus jitter',
+  ]}
+  answer={2}
+>
+Argo CD polls each repository on a timer (120 s here, plus up to 60 s of jitter) unless a webhook tells it sooner. S54 measured 183 and 207 s.
+</Quiz>
+
+<Quiz
+  question="Self-heal is on. Someone scales a Deployment from 3 to 6 replicas by hand; its file says 3. What happens?"
+  options={[
+    'Back to 3 within about a second, as replicas is in git',
+    'It stays at 6, and the app reports OutOfSync until synced',
+    'It stays at 6, since a human change outranks a controller',
+  ]}
+  answer={0}
+>
+Self-heal syncs as soon as a tracked field differs. A field git doesn't mention isn't tracked, which is S54's env var.
+</Quiz>
+
+<Quiz
+  question="A Secret was made by hand in an app's namespace, and the namespace is deleted. Argo CD rebuilds the app. The Secret:"
+  options={[
+    'Comes back, as Argo CD keeps a copy of everything it saw',
+    'Is gone; pods that need it fail until someone makes it',
+    'Comes back, as Kubernetes keeps Secrets in etcd for a day',
+  ]}
+  answer={1}
+>
+Argo CD recreates what git describes. The gate below shows the pods stuck in `CreateContainerConfigError` until the Secret was made again. Keeping secrets in git safely is S75.
+</Quiz>
+
+<Quiz
+  question="An auto-sync fails, retries its limit, and stops. Nothing in git changes. What does Argo CD do next?"
+  options={[
+    'Tries again every 3 minutes, until the sync works',
+    'Deletes the Application, which the root then recreates',
+    'Nothing for that revision; a new commit or a manual sync',
+  ]}
+  answer={2}
+>
+Automated sync tries a given revision once (plus its retries). The log says "failed previous sync attempt to [revision] and will not retry". A new commit, or `argocd app sync`, starts a new attempt.
+</Quiz>
+
+<Quiz
+  question="Ana adds apps/shop/envs/prod2. The ApplicationSet puts any directory not named prod in project nonprod. What happens?"
+  options={[
+    'shop-prod2 is generated and refused by the project',
+    'shop-prod2 deploys, since prod2 contains the word prod',
+    'Nothing, since prod2 isn\'t in the ApplicationSet list',
+  ]}
+  answer={0}
+>
+The generator makes an Application for every matching directory. `nonprod` allows only `shop-dev` and `shop-staging`, so `shop-prod2` is invalid before anything is applied. What stops someone changing the template or the projects is review.
+</Quiz>
+
+<Quiz
+  question="A canary's analysis passes at 20% and 50%. Which bug can it still miss?"
+  options={[
+    'A version that fails a third of its requests at once',
+    'One whose errors only appear after an hour of running',
+    'One that never becomes ready and blocks the rollout',
+  ]}
+  answer={1}
+>
+Each analysis watches about a minute of traffic. A slow leak or a daily job shows up later, which is S33's bake, and phase 9's alerts. A version that never becomes ready doesn't get past the first step.
+</Quiz>
+
+## Part 3 · Teach-back and retro
+
+<Think id="pf-s57-teachback" prompt="Explain to a new teammate how a change gets from a laptop to production traffic on this platform, and what stops it at each step if it's wrong. Use: pull request, approval, webhook, ApplicationSet, AppProject, sync, health, Rollout, analysis, revert." revealLabel="Compare with a model answer">
+*Model answer:* You push a branch and open a pull request; `main` is protected, so it needs an approval from someone other than you, and a change pushed after the approval voids it. When it merges, Gitea's webhooks tell Argo CD and the ApplicationSet controller, which notice within seconds instead of minutes. The ApplicationSet turns each environment directory into an Application, and each Application's AppProject limits where it may deploy, so a new or misplaced environment is refused before anything is applied. Argo CD syncs: it renders the manifests and applies them, and its health check reports a release that can't start as Degraded, which stops promotion at dev. In prod the Deployment is a Rollout: it gives the new version 20% and then 50% of real traffic and asks Prometheus for its error rate, and too many errors abort it, putting all traffic back on the old version. Nothing in the cluster changes git, so the fix for anything that went wrong is a revert, by pull request like everything else.
+</Think>
+
+<Think id="pf-s57-retro" prompt="Retro, honestly: which phase 8 session was hardest, which hands-on did you skip, and what in this setup would you not trust with a real team yet?" revealLabel="Done">
+Write your own. Mine: the webhooks took longer to get right than anything else in the phase. And I wouldn't trust: secrets made by hand, a git server with one admin and a single SQLite file, an AppProject template a developer can edit, and an analysis that judges one number with no comparison against the old version.
+</Think>
+
+## Part 4 · The rebuild gate
+
+The plan doesn't set a gate for phase 8, so here is one in GitOps' own terms: **the cluster's apps can be rebuilt from git, and you know exactly what can't.** As in S52, twice: Gate A in the lab, Gate B with the real apps.
+
+### Gate A · The lab
+
+Delete every app's namespace at once (shop's three environments, web, Dristi's stand-in), leave Argo CD and the root alone, and watch each Application's health once a second. web's load generator keeps running in its own namespace and counts answers.
+
+```
+$ apps
+NAME           SYNC     HEALTH
+dristi         Synced   Healthy
+root           Synced   Healthy
+shop-dev       Synced   Healthy
+shop-prod      Synced   Healthy
+shop-staging   Synced   Healthy
+web            Synced   Healthy
+$ kubectl get ns shop-dev shop-staging shop-prod web dristi-lab --no-headers | awk '{print $1, $2}'
+shop-dev Active
+shop-staging Active
+shop-prod Active
+web Active
+dristi-lab Active
+```
+
+```
+$ kubectl delete ns shop-dev shop-staging shop-prod web dristi-lab --wait=false
+namespace "shop-dev" deleted
+namespace "shop-staging" deleted
+namespace "shop-prod" deleted
+namespace "web" deleted
+namespace "dristi-lab" deleted
++0s  shop-dev=Healthy shop-staging=Healthy shop-prod=Healthy web=Healthy dristi=Healthy 
++7s  shop-dev=Progressing shop-staging=Progressing shop-prod=Progressing web=Progressing dristi=Progressing 
++12s  shop-dev=Progressing shop-staging=Progressing shop-prod=Progressing web=Missing dristi=Progressing 
++22s  shop-dev=Progressing shop-staging=Progressing shop-prod=Progressing web=Healthy dristi=Progressing 
++24s  shop-dev=Progressing shop-staging=Progressing shop-prod=Progressing web=Progressing dristi=Progressing 
++26s  shop-dev=Progressing shop-staging=Progressing shop-prod=Progressing web=Healthy dristi=Progressing 
++28s  shop-dev=Progressing shop-staging=Degraded shop-prod=Missing web=Healthy dristi=Progressing 
++29s  shop-dev=Missing shop-staging=Missing shop-prod=Missing web=Healthy dristi=Missing 
++39s  shop-dev=Healthy shop-staging=Healthy shop-prod=Degraded web=Healthy dristi=Missing 
++42s  shop-dev=Progressing shop-staging=Healthy shop-prod=Progressing web=Healthy dristi=Missing 
++43s  shop-dev=Healthy shop-staging=Healthy shop-prod=Healthy web=Healthy dristi=Missing 
++44s  shop-dev=Healthy shop-staging=Progressing shop-prod=Healthy web=Healthy dristi=Missing 
++45s  shop-dev=Healthy shop-staging=Healthy shop-prod=Healthy web=Healthy dristi=Missing 
+# stopped watching at +420s
+$ apps
+NAME           SYNC        HEALTH
+dristi         OutOfSync   Missing
+root           Synced      Healthy
+shop-dev       Synced      Healthy
+shop-prod      Synced      Healthy
+shop-staging   Synced      Healthy
+web            Synced      Healthy
+$ kubectl -n load logs deploy/loadgen --since-time=$SINCE | uniq -c | head -8
+     54 web v3
+    159 other
+   3640 web v3
+```
+
+The four apps whose Applications say `CreateNamespace=true` came back by themselves: web at +22 s, shop's three by +45 s. They flicker through Progressing, Missing and Degraded while their namespaces finish terminating (pods get their grace period, shop's with a 5 s `preStop`), and while Argo CD's first attempts to recreate objects in a terminating namespace fail and retry. web's load generator saw 159 failed requests in that window.
+
+Dristi didn't come back:
+
+```
+$ kubectl -n dristi-lab get pods --no-headers | awk '{print $1, $3}'
+No resources found in dristi-lab namespace.
+$ kubectl -n dristi-lab get events --field-selector reason=Failed -o custom-columns=MSG:.message --no-headers | sort -u | head -2
+```
+
+No pods, no events: nothing was even created.
+
+```
+$ kubectl -n argocd get application dristi -o jsonpath='{.status.operationState.phase}: {.status.operationState.message}{"\n"}'
+Failed: one or more objects failed to apply, reason: namespaces "dristi-lab" not found (retried 5 times).
+```
+
+Dristi's Application (S54's file) has no `CreateNamespace`: its namespace was made by hand in S51 (`kubectl create namespace dristi-lab`), and nothing in git describes it. Argo CD retried five times over five minutes and stopped. The fix in git, by pull request:
+
+```
+$ git diff | grep -E '^[-+] '
++    syncOptions: [CreateNamespace=true]
++    retry: {limit: 5, backoff: {duration: 5s, factor: 2}}
+$ ship dristi-ns 'dristi: create its namespace, retry failed syncs'
+#15 merged: dristi: create its namespace, retry failed syncs
+# 309 s after the merge:
+$ kubectl -n dristi-lab get pods --no-headers | awk '{print $1, $3}'; kubectl -n argocd get application dristi -o jsonpath='{.status.sync.status} {.status.health.status}{"\n"}'
+No resources found in dristi-lab namespace.
+OutOfSync Missing
+$ kubectl -n dristi-lab get events -o custom-columns=MSG:.message --no-headers | grep -i secret | sort -u | head -2
+```
+
+Five minutes later, still nothing. The controller's log says why:
+
+```
+$ kubectl -n argocd logs statefulset/argocd-application-controller --since=20m | grep '"application":"dristi"' | grep -o 'Skipping auto-sync: failed previous sync attempt to \[[0-9a-f]\{7\}' | sort -u
+Skipping auto-sync: failed previous sync attempt to [d2021b8
+Skipping auto-sync: failed previous sync attempt to [ff82522
+```
+
+Two revisions it won't retry. The second is the fix's own commit: the merge changed `main`, the webhook refreshed every Application on the repository, and Dristi's started syncing the new revision **before** the root had applied Dristi's new spec with `CreateNamespace`. That sync failed the old way, used up its retries, and the revision was marked as tried. Automated sync tries a revision once; a new commit or a person starts another attempt. Here, a person:
+
+```
+$ argocd app sync dristi --core --timeout 120 2>&1 | grep -E '^(Phase|Message|Operation):' 
+Operation:          Sync
+Phase:              Succeeded
+Message:            successfully synced (all tasks run)
+# 12 s after the sync:
+$ kubectl -n dristi-lab get pods --no-headers | awk '{print $1, $3}'; kubectl -n argocd get application dristi -o jsonpath='{.status.sync.status} {.status.health.status}{"\n"}'
+dristi-85b66bb576-kqkjb CreateContainerConfigError
+dristi-85b66bb576-lt5ct CreateContainerConfigError
+Synced Progressing
+```
+
+The namespace and the Deployment are back, and the pods are stuck in `CreateContainerConfigError`: the Secret `dristi-env` was made by hand in S51, outside git, and went with the namespace. Made again the same way (generated values, never typed):
+
+```
+$ kubectl -n dristi-lab create secret generic dristi-env --from-literal=DRISTI_AUTH_SECRET="$(openssl rand -hex 24)" --from-literal=DRISTI_DB_URL=jdbc:postgresql://db.internal.example:5432/dristi
+secret/dristi-env created
+# dristi Healthy 7 s after the Secret
+$ kubectl -n argocd get applications -o custom-columns=NAME:.metadata.name,SYNC:.status.sync.status,HEALTH:.status.health.status
+NAME           SYNC     HEALTH
+dristi         Synced   Healthy
+root           Synced   Healthy
+shop-dev       Synced   Healthy
+shop-prod      Synced   Healthy
+shop-staging   Synced   Healthy
+web            Synced   Healthy
+```
+
+Everything Synced and Healthy.
+
+<Think id="pf-s57-gate-explain" prompt="Before you write your own: list everything this drill needed that git didn't have, and for each, where it should live instead." revealLabel="Check against mine">
+The namespace `dristi-lab`: in git, as `CreateNamespace=true` on the Application or a Namespace manifest. The Secret `dristi-env`: not in git as plain data; until S75, a written procedure that makes it with generated values, and after S75, an encrypted file or a secrets operator. The manual `argocd app sync`: nothing, if retries are configured before the failure; when a fix arrives after a failed revision, someone has to start the sync, so the runbook says so. Also outside git and outside the drill: Argo CD itself, the root Application, Gitea and its data, the Gateway, cert-manager and Prometheus. Rebuilding from nothing needs those first, in order.
+</Think>
+
+**Stretch.** Delete the `argocd` namespace instead (Applications included), reinstall Argo CD, apply only the root Application, and time how long until every app is Healthy. What did you have to do by hand, and in which order?
+
+### Gate B · Dristi and the wallet
+
+The same, with the real apps on the cluster from S52's Gate B.
+
+1. **Repository.** A repository in your Gitea for both apps: Dristi's chart, and the wallet's chart or Kustomize base, each with a `dev` and a `prod` environment. Protect `main` with the review rule from S55, and one reviewer who isn't you.
+2. **Applications.** An ApplicationSet or Application files, under the root, with AppProjects that allow each app only its own namespaces. Every namespace is created by git. Every Secret has a written procedure (generated values, never typed into a terminal or a chat).
+3. **Promotion.** Ship a new version of each app to dev and then to prod by pull request.
+4. **Canary.** Make Dristi's prod Deployment a Rollout with an analysis on Traefik's counts for its route, with `initialDelay`. Ship a version that fails a share of requests on purpose (an env var the app reads, or a bad config), and see it abort.
+5. **Rebuild.** Delete both apps' namespaces, rebuild from git plus your written procedures, and time it. Write it up next to the charts: the timeline, what needed a person, and why.
+
+Pass when everything git describes comes back with no one touching it, what doesn't is written down with how to restore it, and a release reaches prod only through review and a canary that aborts on its own.
+
+**Next:** Phase 9, observability. S58 starts with logs: structured logs from the apps, shipped off the nodes, and queried when something goes wrong.

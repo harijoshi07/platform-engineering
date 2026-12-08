@@ -1,0 +1,117 @@
+---
+title: 'Sheet · GitOps'
+description: "Phase 8 on one page: what GitOps promises and what a naive loop misses, Argo CD's parts, statuses and sync options, app of apps, environments as overlays with an ApplicationSet and AppProjects, webhooks, promotion and review by pull request, canaries with Argo Rollouts and analysis, and what a rebuild from git does and doesn't bring back."
+sidebar:
+  label: 'Sheet · GitOps'
+  order: 58
+---
+
+From sessions [S53](../s53-gitops-from-scratch/) to [S57](../s57-review-8/). Lab: the hand-built cluster from phase 7 (workers at 2.5 GiB), Argo CD 3.6, Gitea 28.4, Argo Rollouts 1.10 with the Gateway API plugin 0.18, Prometheus 3.16, Traefik 3.8.
+
+## The idea (S53)
+
+Git holds the desired state; an agent in the cluster pulls it and keeps the cluster matching it. Changes are commits, so the history, the review and the rollback are git's. The agent pulls: nothing outside needs credentials to the cluster.
+
+| A loop that runs `kubectl apply` on a timer… | Needs |
+|---|---|
+| leaves fields git doesn't mention (an env var added by hand) | only the agent can write |
+| leaves objects whose files were deleted | tracking what it created, then pruning |
+| reports a release that can't pull its image as done | health, not "apply succeeded" |
+| half-applies a broken commit | validate the whole commit first |
+
+## Argo CD (S54)
+
+| Part | Job |
+|---|---|
+| repo server | clones, renders (plain YAML, Kustomize, Helm via `helm template`) |
+| application controller | compares rendered with live, syncs, judges health; a ClusterRole on everything |
+| server | API, UI, CLI; `/api/webhook` |
+| ApplicationSet controller | Applications from generators; its own webhook on :7000 |
+
+| Status | Compares | Values |
+|---|---|---|
+| sync | git with the live objects (tracked fields only) | Synced, OutOfSync |
+| health | the live objects themselves | Healthy, Progressing, Degraded, Suspended, Missing |
+
+Synced + Degraded: git is applied, and what it says is broken. Fix in git (revert).
+
+| Setting | Does |
+|---|---|
+| `automated` | sync when git changes (polls every 120 s + jitter, or on webhook) |
+| `prune: true` | delete objects whose files left git (off by default) |
+| `selfHeal: true` | undo hand changes to tracked fields, in about a second |
+| `retry` | retry a failed sync with backoff; **without it, a failed revision isn't retried** |
+| `CreateNamespace=true` | make the destination namespace (needs `Namespace` in the project's cluster whitelist) |
+| `ignoreDifferences` + `RespectIgnoreDifferences=true` | a field another controller owns (Rollouts' weights) |
+| resources finalizer | deleting the Application deletes what it deployed (without it, objects stay) |
+
+**App of apps**: one Application applied by hand (the root) syncs a directory of Application files. Adding a service is a pull request.
+
+`argocd ... --core` talks to the cluster through your kubeconfig (set the context namespace to `argocd`).
+
+## Environments (S55)
+
+```
+apps/shop/base/            deployment, service, route: shared by every environment
+apps/shop/envs/dev/        namespace, hostname, images: newTag   ← promotion changes this line
+apps/shop/envs/staging/
+apps/shop/envs/prod/       + replicas: 2
+argocd/shop.yaml           ApplicationSet: git directory generator → shop-dev, shop-staging, shop-prod
+argocd/projects.yaml       AppProjects nonprod, prod: repository, destinations, cluster kinds
+```
+
+- One branch, a directory per environment. `git diff --no-index envs/dev envs/staging` shows what differs; only the tag should move.
+- **AppProject**: which repositories, which clusters and namespaces, which cluster-scoped kinds. `default` allows everything. A destination outside the project: `InvalidSpecError`, nothing applied.
+- A **templated project** field is a privilege: whoever edits the template or the directory names picks the project. Review `argocd/` as tightly as anything.
+
+## Review and webhooks (S55)
+
+| Branch protection on `main` | Stops |
+|---|---|
+| `enable_push: false` | direct pushes (`pre-receive hook declined`) |
+| `required_approvals: 1` + whitelist | merges without a reviewer's approval; self-approval |
+| `dismiss_stale_approvals` | a change slipped in after approval |
+| `block_on_rejected_reviews` | merging over "request changes" |
+
+Webhooks from the git server: to `argocd-server/api/webhook` (refreshes Applications whose `repoURL` matches the payload) and to the ApplicationSet controller. Gotchas: the git server's allow list for private addresses, TLS to argocd-server, and **one URL for the repository everywhere**. Payloads are untrusted; a webhook can only trigger a refresh. 3–5 s instead of ~3 min.
+
+## Canaries (S56)
+
+| Piece | Here |
+|---|---|
+| metrics | Traefik `--metrics.prometheus=true` → `traefik_service_requests_total{service, code}` |
+| collector | Prometheus, scraping Traefik's pods every 5 s |
+| controller | Argo Rollouts: `Rollout` = Deployment + strategy |
+| traffic | stable and canary Services (Rollouts adds the pod-template hash to their selectors), one HTTPRoute, weights set by the Gateway API plugin |
+| judgement | `AnalysisTemplate`: Prometheus query, `successCondition`, `interval`, `count`, `failureLimit`, `initialDelay` |
+
+```yaml
+steps:
+  - setWeight: 20
+  - analysis: {templates: [{templateName: error-rate}]}   # blocks; fail → abort
+  - setWeight: 50
+  - analysis: {templates: [{templateName: error-rate}]}
+```
+
+- The share is the **weight**, not the pod count.
+- No requests in the window → `0/0` = NaN → a failed measurement. Wait for evidence (`initialDelay`), like S33's `MIN_REQ`.
+- Write the route's defaulted fields (`group`, `kind`, the `/` match) in git, or Argo CD reports OutOfSync mid-release.
+- Abort: weights back to stable, canary scaled down after 30 s, Rollout `Degraded`. Git unchanged: revert by pull request; the Rollout is Healthy at once.
+- Lab: a version failing 30% of requests aborted in 44 s, failing 5.6% of all requests.
+
+## Rebuild from git (S57)
+
+Deleting every app namespace: what git described came back by itself in 45 s. What didn't: a namespace made by hand, a Secret made by hand, and a sync that had used up its retries on a revision. Anything not in git needs a written procedure.
+
+## When something's wrong
+
+| You see | Look at |
+|---|---|
+| change not deployed after minutes | webhook deliveries in the git server; polling interval; `argocd app get` for the revision |
+| OutOfSync that won't clear | `argocd app diff`: defaulted fields, another controller's field (ignore it) |
+| Synced, Degraded | the live objects: pods, events, `progressDeadlineSeconds`; revert in git |
+| `SyncError`, no new attempts | "will not retry" in the controller log: new commit or `argocd app sync` |
+| `InvalidSpecError` | the AppProject's destinations and repositories |
+| `CreateContainerConfigError` | a missing Secret or ConfigMap (not in git?) |
+| Rollout Degraded `RolloutAborted` | the AnalysisRun's measurements and message |
+| analysis fails on a good release | NaN (no traffic yet), the query's label match, the window |
