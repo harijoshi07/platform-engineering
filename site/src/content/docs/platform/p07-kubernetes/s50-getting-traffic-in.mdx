@@ -1,0 +1,685 @@
+---
+title: 'S50 · Getting traffic in'
+description: "Why NodePorts and a bare LoadBalancer aren't the front door, Ingress and why it's frozen, the Gateway API and its split between platform and app teams, Traefik as a gateway on the hard-way cluster, HTTPRoutes with a network policy and a 90/10 canary, and certificates from cert-manager, including the webhook the API server couldn't reach, HTTPS, a redirect and a rotation."
+sidebar:
+  label: 'S50 · Getting traffic in'
+  order: 50
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈3 h">
+**the front door problem** → **a gateway on the cluster** → **routes** → **certificates** → **HTTPS at the gateway**. Win: requests for `shop.lab.test` reach your pods through one gateway, by name, over HTTPS, with a certificate cert-manager issued and replaces on its own. On the way you send a tenth of the traffic to a new version with one number in a manifest.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s50-recall-nodeport" prompt="S48: a NodePort Service. What does it open, on which machines, and what does a client need to know to use it?" revealLabel="Check">
+A port from a high range (30000–32767 by default) on **every** node, which kube-proxy forwards to the Service's pods. A client needs a node's IP and that port number: `192.168.104.3:30080`. Any node works, even one with no shop pod on it. ([S48](../s48-cluster-networking/))
+</Think>
+
+<Think id="pf-s50-recall-ca" prompt="S12: curl says 'unable to get local issuer certificate' for a server you set up with your own CA. What's wrong, and what are the two honest fixes?" revealLabel="Check">
+The chain doesn't end at an anchor curl trusts: your CA isn't in its trust store. Either give curl the CA (`--cacert ca.crt`) or install the CA in the system trust store. `-k` isn't a fix; it turns off every check. ([S12](../../p02-networks/s12-tls-and-pki/))
+</Think>
+
+## The problem
+
+`shop` runs, and S48 reached it with a NodePort: `http://192.168.104.3:30080`. That's not something you'd give a user. A real front door must answer on ports 80 and 443, by **name** (`shop.example.com`, `api.example.com`, on one IP), with a certificate, and be able to send `/api` to one Service and `/` to another. Kubernetes has a separate API for that layer. Today you run it on the hard-way cluster.
+
+## Brick 1 · The front door problem
+
+What a Service can do on its own:
+
+- **NodePort**: high ports, on node IPs. No names, no TLS, no paths. One port per Service.
+- **LoadBalancer**: asks the cloud for a load balancer in front of the NodePorts. On AWS that's a real load balancer with its own address. Here, with no cloud:
+
+```
+$ kubectl expose deployment shop --name=shop-lb --type=LoadBalancer --port=80 --target-port=8080; sleep 20; kubectl get svc shop-lb
+service/shop-lb exposed
+NAME      TYPE           CLUSTER-IP    EXTERNAL-IP   PORT(S)        AGE
+shop-lb   LoadBalancer   10.32.0.201   <pending>     80:31250/TCP   20s
+```
+
+`<pending>` forever: nothing in this cluster makes load balancers. (MetalLB is the usual answer on bare metal.) Even in a cloud, it's one load balancer per Service, each with its own bill, still at layer 4: TCP in, TCP out, no names, no paths, no certificates.
+
+What you want is one layer-7 proxy (S14's HAProxy, S31's Caddy) that owns ports 80/443, terminates TLS, and routes by host and path to many Services. Kubernetes's first API for that was **Ingress**: one object listing hosts, paths and backend Services, read by an **ingress controller** (a proxy that watches Ingresses and configures itself). It still works, and it's everywhere, but the docs now say:
+
+> The Kubernetes project recommends using Gateway instead of Ingress. The Ingress API has been frozen.
+
+Two reasons:
+
+1. **It's too small.** Ingress knows hosts, paths and a TLS secret. Weights, header matches, redirects, timeouts: none of it is in the API, so every controller added its own **annotations** (`nginx.ingress.kubernetes.io/canary-weight: "10"`). Your manifests then work with one controller only.
+2. **One object, one owner.** The same Ingress holds the platform's decisions (which proxy, which ports, which certificate) and the app team's (which paths go where). The Gateway API's design notes put it this way: "In practice, though, clusters and their infrastructure tend to be shared, which the original Ingress model doesn’t capture very well."
+
+And the most used controller is going away. The Kubernetes blog, November 2025, on ingress-nginx: "Best-effort maintenance will continue until March 2026. Afterward, there will be no further releases, no bugfixes, and no updates to resolve any security vulnerabilities that may be discovered." And: "Consider migrating to Gateway API, the modern replacement for Ingress."
+
+The **Gateway API** splits the front door into objects that different people own. The docs: "Gateway API is a family of API kinds that provide dynamic infrastructure provisioning and advanced traffic routing."
+
+| Object | Says | Owner |
+|---|---|---|
+| **GatewayClass** | "gateways of this kind are run by controller X" | whoever installs the proxy |
+| **Gateway** | "listen on these ports, for these names, with these certificates, and accept routes from these namespaces" | the platform team |
+| **HTTPRoute** | "requests for this host and path go to these Services, with these weights" | the app team, in its own namespace |
+
+One analogy, then: a building. The GatewayClass is the security company you hired. The Gateway is the front desk with its opening hours and its list of tenants allowed to put up signs. Each HTTPRoute is a tenant's sign saying which floor it's on. Tenants change their signs without asking the front desk, and can't move the front desk.
+
+<Think id="pf-s50-think-annotation" prompt="Before reading on: in S31 you sent a tenth of the traffic to a canary by editing Caddy's config. With Ingress, where would that 10 have to go, and what happens to it if you change controllers?" revealLabel="Check">
+Into a controller-specific annotation, because the Ingress API has no field for weights. Change controllers and the annotation is ignored (or means something else). The canary silently stops being a canary. In the Gateway API, `weight` is a field of the HTTPRoute, so every implementation reads the same number.
+</Think>
+
+## Brick 2 · A gateway on the cluster
+
+The Gateway API is not built into the API server. Its objects are **CRDs** (custom resource definitions: new kinds, added to the API server by applying their schema), installed from the project's release, v1.7.0, `standard-install.yaml`:
+
+```
+$ kubectl apply --server-side -f up/standard-install.yaml | grep -c serverside-applied; kubectl api-resources --api-group=gateway.networking.k8s.io | awk '{print $1, $NF}' | column -t
+12
+NAME                KIND
+backendtlspolicies  BackendTLSPolicy
+gatewayclasses      GatewayClass
+gateways            Gateway
+grpcroutes          GRPCRoute
+httproutes          HTTPRoute
+listenersets        ListenerSet
+referencegrants     ReferenceGrant
+tcproutes           TCPRoute
+tlsroutes           TLSRoute
+udproutes           UDPRoute
+```
+
+The API server now knows those kinds, but nothing acts on them yet. That's the controller's job, and there are many: Envoy Gateway, Istio, Cilium, NGINX Gateway Fabric, Traefik. This lab uses **Traefik** v3.8.1 because it's one small binary that's easy to read. Its RBAC is Traefik's own `kubernetes-gateway-rbac.yml` for v3.8.1, with the binding moved to namespace `traefik`. The rest:
+
+```yaml
+# Traefik v3.8 as a Gateway API implementation: one Deployment, reached through NodePorts.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: traefik
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: traefik-controller
+  namespace: traefik
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: traefik
+  namespace: traefik
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: traefik}
+  template:
+    metadata:
+      labels: {app: traefik}
+    spec:
+      serviceAccountName: traefik-controller
+      containers:
+        - name: traefik
+          image: docker.io/library/traefik:v3.8.1
+          args:
+            - --entryPoints.web.address=:8000        # a Gateway listener on port 8000 uses this
+            - --entryPoints.websecure.address=:8443
+            - --providers.kubernetesgateway=true     # read Gateways and HTTPRoutes
+            - --ping=true
+            - --accesslog=true
+          ports:
+            - {name: web, containerPort: 8000}
+            - {name: websecure, containerPort: 8443}
+          readinessProbe:
+            httpGet: {path: /ping, port: 8080}
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {memory: 256Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: traefik
+  namespace: traefik
+spec:
+  type: NodePort          # no cloud load balancer here; in a cloud this would be type: LoadBalancer
+  selector: {app: traefik}
+  ports:
+    - {name: web, port: 80, targetPort: 8000, nodePort: 31080}
+    - {name: websecure, port: 443, targetPort: 8443, nodePort: 31443}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: traefik
+spec:
+  controllerName: traefik.io/gateway-controller
+```
+
+And the platform team's object:
+
+```yaml
+# The platform team's part: one Gateway, listening for HTTP, open to routes from any namespace.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: main
+  namespace: traefik
+spec:
+  gatewayClassName: traefik
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8000
+      allowedRoutes:
+        namespaces: {from: All}
+```
+
+```
+$ kubectl apply -f m/traefik-rbac.yaml -f m/traefik.yaml
+clusterrole.rbac.authorization.k8s.io/gateway-role created
+clusterrolebinding.rbac.authorization.k8s.io/gateway-controller created
+namespace/traefik created
+serviceaccount/traefik-controller created
+deployment.apps/traefik created
+service/traefik created
+gatewayclass.gateway.networking.k8s.io/traefik created
+$ kubectl apply -f m/gateway.yaml; sleep 3; kubectl get gatewayclass; kubectl -n traefik get gateway; kubectl -n traefik get pods,service
+gateway.gateway.networking.k8s.io/main created
+NAME      CONTROLLER                      ACCEPTED   AGE
+traefik   traefik.io/gateway-controller   True       70s
+NAME   CLASS     ADDRESS   PROGRAMMED   AGE
+main   traefik             True         3s
+NAME                           READY   STATUS    RESTARTS   AGE
+pod/traefik-6c6c5f9d98-tqgg6   1/1     Running   0          73s
+
+NAME              TYPE       CLUSTER-IP    EXTERNAL-IP   PORT(S)                      AGE
+service/traefik   NodePort   10.32.0.135   <none>        80:31080/TCP,443:31443/TCP   73s
+```
+
+- The **GatewayClass** is `ACCEPTED`: Traefik saw a class with its controller name and took it.
+- The **Gateway** is `PROGRAMMED`: Traefik configured a listener on its `web` entry point (port 8000). `ADDRESS` is empty because the Service is a NodePort; in a cloud, the LoadBalancer's address would show up here.
+- `from: All` lets routes from any namespace attach. A stricter platform uses `from: Selector` with a namespace label.
+
+## Brick 3 · Routes
+
+The app team's part, in `default`, next to `shop`:
+
+```yaml
+# The app team's part: send requests for shop.lab.test to the shop Service.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: default
+spec:
+  parentRefs:
+    - name: main
+      namespace: traefik
+  hostnames: [shop.lab.test]
+  rules:
+    - backendRefs:
+        - name: shop
+          port: 80
+```
+
+`parentRefs` names the Gateway in another namespace; `hostnames` is what the route answers for. From k-cp, with the `Host` header set by hand:
+
+```
+$ kubectl apply -f m/shop-route.yaml && sleep 3 && kubectl get httproute shop -o jsonpath='{range .status.parents[0].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+httproute.gateway.networking.k8s.io/shop created
+Accepted=True Accepted
+ResolvedRefs=True ResolvedRefs
+$ curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: shop.lab.test' http://192.168.104.3:31080/
+502
+$ curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: other.lab.test' http://192.168.104.3:31080/
+404
+```
+
+The route is `Accepted` and its Service resolved. Requests for a name nobody claimed get Traefik's own **404**: the gateway is up, no route matches. But `shop.lab.test` gets a **502 Bad Gateway**: the route matched and Traefik couldn't reach a backend.
+
+<Think id="pf-s50-think-502" prompt="The route is fine, the pods are Ready, and curl to the Service from a pod worked in S48. What did S48 leave in the default namespace that a new client in another namespace would hit?" revealLabel="Check">
+The `deny-ingress` NetworkPolicy. Every pod in `default` refuses traffic unless another policy allows it, and the only allow was `shop-from-frontend` (pods labelled `role=frontend` in `default`). Traefik runs in namespace `traefik`, so its connections to the shop pods are dropped.
+</Think>
+
+The gateway is a client like any other. Let its namespace in, on the pods' port, and look at Traefik's access log:
+
+```yaml
+# S48's deny-ingress blocks everything in default; let the gateway's namespace reach shop.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: shop-from-gateway
+  namespace: default
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [shop, shop-v3]}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: traefik}
+      ports:
+        - port: 8080
+```
+
+```
+$ kubectl apply -f m/shop-from-gateway.yaml; sleep 5; curl -s --resolve shop.lab.test:31080:192.168.104.3 http://shop.lab.test:31080/
+networkpolicy.networking.k8s.io/shop-from-gateway created
+hello from shop-5bc6588fc9-vf5m5, v2
+$ kubectl -n traefik logs deployment/traefik --tail=3 | cut -c1-160
+192.168.104.3 - - [08/Dec/2026:03:51:15 +0000] "GET / HTTP/1.1" 502 11 "-" "-" 1 "listener-web-http-5b3226d4ebd42b7200f1@kubernetesgateway -> httproute-default-
+192.168.104.3 - - [08/Dec/2026:03:51:15 +0000] "GET / HTTP/1.1" 404 19 "-" "-" 2 "listener-web-http-5b3226d4ebd42b7200f1@kubernetesgateway" "-" 0ms
+192.168.104.3 - - [08/Dec/2026:03:51:20 +0000] "GET / HTTP/1.1" 200 37 "-" "-" 3 "listener-web-http-5b3226d4ebd42b7200f1@kubernetesgateway -> httproute-default-
+```
+
+(Log lines cut at 160 characters.) The three requests are in the log: the 502, the 404 with no route behind the listener, and the 200 through `httproute-default-…`. `--resolve` makes curl send the right name, on the right port, to the node's IP, without editing `/etc/hosts`.
+
+**A canary.** S31's canary meant editing Caddy's config. Here it's a second Service and a weight. `shop-v3` is a separate Deployment and Service (label `app=shop-v3`, already allowed by the policy above):
+
+```yaml
+# Same route, two backends: 90% of requests to v2, 10% to v3.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: default
+spec:
+  parentRefs:
+    - name: main
+      namespace: traefik
+  hostnames: [shop.lab.test]
+  rules:
+    - backendRefs:
+        - name: shop
+          port: 80
+          weight: 90
+        - name: shop-v3
+          port: 80
+          weight: 10
+```
+
+```
+$ kubectl apply -f m/shop-route-canary.yaml; sleep 3
+httproute.gateway.networking.k8s.io/shop configured
+$ for i in $(seq 200); do curl -s --resolve shop.lab.test:31080:192.168.104.3 http://shop.lab.test:31080/; done | awk '{print $NF}' | sort | uniq -c
+    180 v2
+     20 v3
+```
+
+Exactly 180 and 20 out of 200: Traefik's weighted round robin is deterministic, not a dice roll. A different implementation may spread the same weights differently, but over many requests every one gives 90/10. Moving everyone to v3, then back:
+
+```
+$ kubectl patch httproute shop --type=json -p '[{"op":"replace","path":"/spec/rules/0/backendRefs/0/weight","value":0},{"op":"replace","path":"/spec/rules/0/backendRefs/1/weight","value":100}]'; sleep 3
+httproute.gateway.networking.k8s.io/shop patched
+$ for i in $(seq 50); do curl -s --resolve shop.lab.test:31080:192.168.104.3 http://shop.lab.test:31080/; done | awk '{print $NF}' | sort | uniq -c
+     50 v3
+$ kubectl apply -f m/shop-route.yaml; sleep 3; for i in $(seq 50); do curl -s --resolve shop.lab.test:31080:192.168.104.3 http://shop.lab.test:31080/; done | awk '{print $NF}' | sort | uniq -c
+httproute.gateway.networking.k8s.io/shop configured
+     50 v2
+```
+
+The promotion and the rollback are each one apply, and Deployments don't change. That's the Gateway API's version of S31's blue-green switch.
+
+## Brick 4 · Certificates
+
+HTTPS at the gateway needs a certificate for `shop.lab.test` in a Secret. You could make one with openssl, as in S12, and put it in a Secret by hand. Then you'd also have to remember to replace it before it expires, for every name. **cert-manager** does that. Its docs: "cert-manager creates TLS certificates for workloads in your Kubernetes or OpenShift cluster and renews the certificates before they expire."
+
+It adds a few CRDs and a controller: you write a **Certificate** ("I want a cert for these names, in this Secret"), pointing at an **Issuer** ("certificates come from here": Let's Encrypt, Vault, or a CA whose key is in a Secret), and cert-manager keeps the Secret filled and fresh. Installed from its v1.21.3 release manifest:
+
+```
+$ kubectl apply -f up/cert-manager.yaml >/dev/null && kubectl -n cert-manager rollout status deploy --timeout=180s
+Waiting for deployment "cert-manager" rollout to finish: 0 of 1 updated replicas are available...
+deployment "cert-manager" successfully rolled out
+deployment "cert-manager-cainjector" successfully rolled out
+Waiting for deployment "cert-manager-webhook" rollout to finish: 0 of 1 updated replicas are available...
+deployment "cert-manager-webhook" successfully rolled out
+$ kubectl -n cert-manager get pods -o wide | awk '{print $1, $2, $3, $7}'
+NAME READY STATUS NODE
+cert-manager-64497b768f-vdw8g 1/1 Running lima-k-w1
+cert-manager-cainjector-b7d8cdb95-f7bjg 1/1 Running lima-k-w2
+cert-manager-webhook-58fc97f776-kmxfg 1/1 Running lima-k-w2
+```
+
+Three Deployments. The third, `cert-manager-webhook`, is an **admission webhook**: the API server calls it over HTTPS to validate every cert-manager object before storing it. Admission webhooks run after authentication and authorization, before anything reaches etcd. The first object:
+
+```
+$ kubectl apply -f m/issuers.yaml
+Error from server (InternalError): error when creating "m/issuers.yaml": Internal error occurred: failed calling webhook "webhook.cert-manager.io": failed to call webhook: Post "https://cert-manager-webhook.cert-manager.svc:443/validate?timeout=30s": net/http: TLS handshake timeout
+Error from server (InternalError): error when creating "m/issuers.yaml": Internal error occurred: failed calling webhook "webhook.cert-manager.io": failed to call webhook: Post "https://cert-manager-webhook.cert-manager.svc:443/validate?timeout=30s": net/http: TLS handshake timeout
+Error from server (InternalError): error when creating "m/issuers.yaml": Internal error occurred: failed calling webhook "webhook.cert-manager.io": failed to call webhook: Post "https://cert-manager-webhook.cert-manager.svc:443/validate?timeout=30s": net/http: TLS handshake timeout
+```
+
+A **TLS handshake timeout**. The API server is the client here, and it runs on k-cp, which has no kube-proxy. To call a webhook Service it dialed the Service's ClusterIP:
+
+```
+$ kubectl -n cert-manager get svc cert-manager-webhook -o jsonpath='{.spec.clusterIP}{"\n"}'
+10.32.0.163
+$ ip route get 10.32.0.163 | cut -d' ' -f1-5
+10.32.0.163 via 192.168.104.2 dev eth0
+    cache
+$ curl -sk --max-time 5 -o /dev/null -w 'connect %{time_connect}s, tls %{time_appconnect}s, code %{http_code}\n' https://10.32.0.163:443/healthz; echo exit=$?
+connect 0.000000s, tls 0.000000s, code 000
+exit=28
+$ echo endpoint 10.200.1.30; ip route get 10.200.1.30 | cut -d' ' -f1-5
+endpoint 10.200.1.30
+10.200.1.30 via 192.168.104.4 dev eth0
+    cache
+$ curl -sk --max-time 5 -o /dev/null -w 'connect %{time_connect}s, tls %{time_appconnect}s, code %{http_code}\n' https://10.200.1.30:10250/livez; echo exit=$?
+connect 0.001571s, tls 0.016542s, code 404
+exit=0
+$ grep -n aggregator /etc/systemd/system/kube-apiserver.service
+```
+
+- The ClusterIP has no special route on k-cp, so it goes to Lima's gateway, `192.168.104.2`, and nowhere after that. curl gave up after 5 s with nothing connected (`exit=28`).
+- The pod's own IP is routed to k-w2 (S46's `pod-routes` on k-cp), and the TLS handshake completed there in 16 ms. (The 404 is the webhook's answer to a path it doesn't serve; what matters is that HTTP answered.)
+
+On a kubeadm cluster this never shows up: the control plane is a node like the others, with a kube-proxy. On the hard way, the API server needs to be told to dial endpoints itself. The flag's docs: "Turns on aggregator routing requests to endpoints IP rather than cluster IP." Despite the name, the setting also covers webhooks. Added to the unit, next to S46's kubelet flag, and the API server restarted:
+
+```
+$ grep -n -E 'aggregator|kubelet-preferred' /etc/systemd/system/kube-apiserver.service
+22:  --kubelet-preferred-address-types=InternalIP \
+23:  --enable-aggregator-routing=true
+```
+
+Now the issuers. A private CA in three objects: a self-signed issuer that's used once, to sign the CA's own certificate; the CA certificate; and an issuer that signs with it:
+
+```yaml
+# 1. A self-signed issuer, used once: to sign our own lab CA.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: selfsigned
+spec:
+  selfSigned: {}
+---
+# 2. The lab CA itself: a certificate with isCA, signed by itself.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: lab-ca
+  namespace: cert-manager
+spec:
+  isCA: true
+  commonName: lab-ca
+  secretName: lab-ca
+  privateKey: {algorithm: ECDSA, size: 256}
+  issuerRef: {name: selfsigned, kind: ClusterIssuer}
+---
+# 3. An issuer that signs with the lab CA. Every app certificate points here.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: lab-ca
+spec:
+  ca:
+    secretName: lab-ca
+```
+
+The certificate the gateway needs. It lives in `traefik`, next to the Gateway that uses it, because the platform team owns the listener:
+
+```yaml
+# Ask for a certificate for shop.lab.test. cert-manager writes it to Secret shop-tls.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: shop-tls
+  namespace: traefik
+spec:
+  secretName: shop-tls
+  dnsNames: [shop.lab.test]
+  duration: 2160h      # 90 days
+  renewBefore: 720h    # renew 30 days before expiry
+  privateKey: {algorithm: ECDSA, size: 256}
+  issuerRef: {name: lab-ca, kind: ClusterIssuer}
+```
+
+```
+$ kubectl apply -f m/issuers.yaml
+clusterissuer.cert-manager.io/selfsigned created
+certificate.cert-manager.io/lab-ca created
+clusterissuer.cert-manager.io/lab-ca created
+$ kubectl wait --for=condition=Ready certificate/lab-ca -n cert-manager --timeout=60s && kubectl get clusterissuer
+certificate.cert-manager.io/lab-ca condition met
+NAME         READY   AGE
+lab-ca       True    13s
+selfsigned   True    13s
+$ kubectl apply -f m/shop-cert.yaml && kubectl -n traefik wait --for=condition=Ready certificate/shop-tls --timeout=60s
+certificate.cert-manager.io/shop-tls created
+certificate.cert-manager.io/shop-tls condition met
+$ kubectl -n traefik get certificate,secret shop-tls
+NAME                                   READY   SECRET     AGE
+certificate.cert-manager.io/shop-tls   True    shop-tls   1s
+
+NAME              TYPE                DATA   AGE
+secret/shop-tls   kubernetes.io/tls   3      1s
+$ kubectl -n traefik get secret shop-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -subject -issuer -ext subjectAltName -dates
+subject=
+issuer=CN=lab-ca
+X509v3 Subject Alternative Name: critical
+    DNS:shop.lab.test
+notBefore=Dec  8 03:56:23 2026 GMT
+notAfter=Mar  8 03:56:23 2027 GMT
+```
+
+- The webhook let all four objects through, and the Certificate was `Ready` within a second.
+- `issuer=CN=lab-ca`, `DNS:shop.lab.test`, 90 days. `renewBefore: 720h` has cert-manager replace it on its own 30 days before the end.
+- `subject=` is empty. cert-manager puts the name only in the SAN, which is what clients check (S12). When the subject is empty, RFC 5280 requires the SAN to be marked `critical`, and it is.
+
+## Brick 5 · HTTPS at the gateway
+
+The platform team adds an HTTPS listener to the Gateway. `tls.mode: Terminate`: TLS ends at Traefik, which talks plain HTTP to the pods, inside the cluster.
+
+```yaml
+# The platform team's part, now with HTTPS. The certificate lives here, next to the Gateway.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: main
+  namespace: traefik
+spec:
+  gatewayClassName: traefik
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8000
+      allowedRoutes:
+        namespaces: {from: All}
+    - name: https
+      protocol: HTTPS
+      port: 8443
+      hostname: shop.lab.test
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: shop-tls
+      allowedRoutes:
+        namespaces: {from: All}
+```
+
+The app team moves its route to the `https` listener (`sectionName`), and plain HTTP gets a second route whose only rule is a redirect:
+
+```yaml
+# The app route now attaches to the https listener only...
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: default
+spec:
+  parentRefs:
+    - name: main
+      namespace: traefik
+      sectionName: https
+  hostnames: [shop.lab.test]
+  rules:
+    - backendRefs:
+        - name: shop
+          port: 80
+---
+# ...and plain http gets a redirect. (Port 31443 because this lab uses a NodePort.)
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop-redirect
+  namespace: default
+spec:
+  parentRefs:
+    - name: main
+      namespace: traefik
+      sectionName: http
+  hostnames: [shop.lab.test]
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            port: 31443
+            statusCode: 301
+```
+
+```
+$ kubectl apply -f m/gateway-tls.yaml -f m/shop-route-https.yaml; sleep 4
+gateway.gateway.networking.k8s.io/main configured
+httproute.gateway.networking.k8s.io/shop configured
+httproute.gateway.networking.k8s.io/shop-redirect created
+$ kubectl -n traefik get gateway main -o jsonpath='{range .status.listeners[*]}{.name}: {.attachedRoutes} route(s), {.conditions[?(@.type=="Programmed")].status}{"\n"}{end}'
+http: 1 route(s), True
+https: 1 route(s), True
+$ kubectl -n cert-manager get secret lab-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > lab-ca.crt; head -1 lab-ca.crt
+-----BEGIN CERTIFICATE-----
+$ curl -s --resolve shop.lab.test:31443:192.168.104.3 --resolve shop.lab.test:31080:192.168.104.3 https://shop.lab.test:31443/; echo exit=$?
+exit=60
+$ curl -s --resolve shop.lab.test:31443:192.168.104.3 --resolve shop.lab.test:31080:192.168.104.3 --cacert lab-ca.crt https://shop.lab.test:31443/
+hello from shop-5bc6588fc9-jmc2r, v2
+$ curl -sI --resolve shop.lab.test:31443:192.168.104.3 --resolve shop.lab.test:31080:192.168.104.3 http://shop.lab.test:31080/ | grep -i -E '^(HTTP|location)'
+HTTP/1.1 301 Moved Permanently
+Location: https://shop.lab.test:31443/
+$ curl -sL --resolve shop.lab.test:31443:192.168.104.3 --resolve shop.lab.test:31080:192.168.104.3 --cacert lab-ca.crt http://shop.lab.test:31080/
+hello from shop-5bc6588fc9-vf5m5, v2
+```
+
+- Both listeners are `Programmed`, each with its one route.
+- Without the CA, curl refuses (`exit=60`: S12's "unable to get local issuer certificate"). With `--cacert`, the page.
+- Plain HTTP gets a `301` to `https://…:31443/`, and `-L` follows it to the page. (With a cloud load balancer on 443, the `port: 31443` line goes.)
+
+**Rotation.** What happens when the Secret disappears, as it would if someone deleted it, or as cert-manager's renewal replaces its contents:
+
+```
+$ serial
+serial=07A62B68474CDC0627C8CBE9403333BEFABB147A
+$ kubectl -n traefik delete secret shop-tls; sleep 8; kubectl -n traefik get secret shop-tls
+secret "shop-tls" deleted from traefik namespace
+NAME       TYPE                DATA   AGE
+shop-tls   kubernetes.io/tls   3      8s
+$ serial
+serial=2B3BD2106B65955D0A54C574579EE8C2D29B5504
+$ curl -s --resolve shop.lab.test:31443:192.168.104.3 --resolve shop.lab.test:31080:192.168.104.3 --cacert lab-ca.crt https://shop.lab.test:31443/
+hello from shop-5bc6588fc9-ggd9g, v2
+```
+
+cert-manager saw the Secret was gone and issued a new certificate (a new serial) within 8 s. Traefik watches Secrets too, and served the new one without a restart. That's the whole renewal story: nobody touches the gateway.
+
+<Aside type="note" title="With a real name: Let's Encrypt (not run here)">
+This lab's names are private, so no public CA can check them. With a real domain pointing at the gateway, only the issuer changes. A ClusterIssuer for Let's Encrypt using the HTTP-01 challenge ([Dristi lesson 6](../../../lessons/0006-trust/)) through the Gateway API:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: <you>@example.com
+    privateKeySecretRef:
+      name: letsencrypt-account-key
+    solvers:
+      - http01:
+          gatewayHTTPRoute:
+            parentRefs:
+              - name: main
+                namespace: traefik
+                kind: Gateway
+```
+
+cert-manager then makes a temporary HTTPRoute for `/.well-known/acme-challenge/…` on that Gateway. The Gateway needs an HTTP listener reachable from the internet on port 80; cert-manager's docs say you can re-use your existing Gateway "as long as it has a listener on port 80". Change `issuerRef` in the Certificate to `letsencrypt`, and that's all.
+</Aside>
+
+## Where this leaves Dristi
+
+Dristi's VM runs Caddy, which already does all of this for one app: ports 80/443, a Let's Encrypt certificate it renews itself, a reverse proxy to the app. On a cluster, the jobs are split: the Gateway API controller is the proxy, cert-manager does the certificates, HTTPRoutes say where each name goes. That's more objects for one app. It pays when there are many apps and teams sharing one front door, and when you want canaries and redirects to be in the manifests instead of in one config file.
+
+## Do it yourself
+
+<Steps>
+
+1. On k-cp, check the Gateway API kinds, the GatewayClass and the Gateway: `kubectl get gatewayclass`, `kubectl -n traefik get gateway main`. Read the listener status with `-o yaml`.
+2. Make a second HTTPRoute in `default` for `api.lab.test` with a `PathPrefix` match on `/v3` going to `shop-v3`, and everything else on that host to `shop`. Test both with `--resolve`.
+3. Point `shop.lab.test` at a Service that doesn't exist. Read the route's `ResolvedRefs` condition and the status code curl gets.
+4. Change the canary weights to 3 and 1 and count 100 requests. Predict the split first.
+5. Issue a second Certificate for `api.lab.test`, add a second HTTPS listener on port 8443 with `hostname: api.lab.test` that uses it, and check with `openssl s_client -servername` that the gateway picks the certificate by name (SNI, S12).
+6. Delete the `lab-ca` Secret in `cert-manager` and watch `kubectl -n cert-manager get certificate,secret`. Does the CA come back with the same key? Does curl with your saved `lab-ca.crt` still trust `shop.lab.test`? Explain what you see before you fix it.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A request through the gateway for a hostname no HTTPRoute claims gets:"
+  options={[
+    'A 502: the gateway could not reach any backend Service',
+    'A 404: the gateway is up, and no route matches the request',
+    'A refused connection: the listener only accepts known names',
+  ]}
+  answer={1}
+>
+The listener accepts the connection; with no route for that host, Traefik answers 404. A 502 means a route matched but its backend couldn't be reached, as with the network policy.
+</Quiz>
+
+<Quiz
+  question="With Ingress, how do you send 10% of traffic to a canary?"
+  options={[
+    'Through a controller-specific annotation, as the API has no field',
+    'With the weight field on each backend listed in the Ingress spec',
+    'By giving the canary Deployment a tenth of the total replicas',
+  ]}
+  answer={0}
+>
+The Ingress API has hosts, paths and TLS, and that's all. Weights, header matches and redirects live in annotations that only one controller understands. The Gateway API's HTTPRoute has `weight` as a field. (Replica ratios give a rough split, but tie traffic to pod counts.)
+</Quiz>
+
+<Quiz
+  question="On the hard-way cluster, the API server could not call cert-manager's webhook. Why?"
+  options={[
+    'The webhook certificate was not trusted by the API server yet',
+    'The NetworkPolicy in default blocked the API server traffic',
+    'k-cp has no kube-proxy, so the ClusterIP led nowhere at all',
+  ]}
+  answer={2}
+>
+ClusterIPs only work where kube-proxy (or a replacement) has set up the translation. k-cp has none, so the packets went to Lima's gateway. `--enable-aggregator-routing=true` makes the API server dial the endpoint (pod) IPs, which k-cp can route to.
+</Quiz>
+
+<Quiz
+  question="You delete the Secret that holds the gateway's certificate. What happens next here?"
+  options={[
+    'HTTPS fails until someone runs cert-manager by hand again',
+    'cert-manager reissues it and Traefik serves the new one',
+    'Traefik keeps the old certificate until it is restarted',
+  ]}
+  answer={1}
+>
+cert-manager watches the Secrets its Certificates own and reissues a missing one; the serial changed within 8 s. Traefik watches the Secret referenced by the listener and loaded the new certificate without a restart.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s50-teachback" prompt="Explain to a teammate, in 5–6 sentences, how a request for https://shop.lab.test reaches a shop pod on this cluster, which object each team owns along the way, and what keeps the certificate valid." revealLabel="Compare with a model answer">
+*Model answer:* The request reaches Traefik through its Service (a NodePort here, a cloud load balancer in production), where the Gateway `main`'s `https` listener terminates TLS with the certificate in the `shop-tls` Secret. Traefik matches the host against HTTPRoutes attached to that listener, finds `shop` in `default`, and proxies plain HTTP to one of the Service's ready pods, which the namespace's network policy must allow from the `traefik` namespace. The platform team owns the GatewayClass (which controller), the Gateway (ports, names, certificates, which namespaces may attach) and the cert-manager issuers; the app team owns the HTTPRoute, including weights for a canary and the redirect from HTTP. cert-manager keeps `shop-tls` filled: it issues from the `lab-ca` issuer, renews before expiry, and reissues if the Secret disappears, and Traefik picks up the new Secret by itself. Nothing in the path is configured by hand on a machine; it's all objects in the API.
+</Think>
+
+**Next:** S51, packaging: Helm and Kustomize, what each one is for, and Dristi as a package you can install into this cluster.
