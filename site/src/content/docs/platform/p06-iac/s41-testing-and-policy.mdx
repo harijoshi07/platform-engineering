@@ -1,0 +1,510 @@
+---
+title: 'S41 · Testing and policy'
+description: "tofu test for the server module: unit tests against a mocked AWS provider that catch v1.0.0's missing IMDSv2 in 3 seconds, an integration test that applies to Moto and cleans up, trivy's built-in checks with a recorded exception, and a conftest policy on the plan JSON that stops an SSH rule the module's validation never sees."
+sidebar:
+  label: 'S41 · Testing and policy'
+  order: 41
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2.5 h">
+**unit tests with a mock** → **a real apply, then cleanup** → **built-in checks** → **your own rules, on the plan**. Win: a test that fails on module v1.0.0 and passes on v1.1.0 without touching any AWS, and a policy that fails the pull request adding "SSH from anywhere, just for today" to staging, a rule the module's own validation can't see.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s41-recall-validation" prompt="S39: what does the module's validation block check, and for which values does it run?" revealLabel="Check">
+That `ssh_cidr` isn't `0.0.0.0/0`. It runs on the module's input variable, so it covers every caller of the module, and nothing else: a rule written outside the module, in an environment's own files, never passes through it. ([S39](../s39-modules/))
+</Think>
+
+<Think id="pf-s41-recall-trivy" prompt="S27: what did trivy scan there, and what was the real work after the scan?" revealLabel="Check">
+Container images, for known vulnerabilities in their packages. The work was reading the findings, not counting them: each has a status, and scanners report what's installed, not what's reachable, so you decide which ones matter (the cheapest fix was not shipping the package at all). trivy also scans configuration files, which is today's use. ([S27](../../p04-containers/s27-image-hygiene/))
+</Think>
+
+## The problem
+
+The `server` module is now used by two environments, and soon by more. Every change to it is reviewed, planned and applied through S40's workflow. But a reviewer reading a 200-line plan misses things, and the module's promises (IMDSv2 on, SSH from one address, names from the input) exist only as long as nobody breaks them by accident. Application code has tests for this. Infrastructure code can have them too, at three levels:
+
+- **Tests** check that the module does what it promises, for chosen inputs, on every change to the module.
+- **Built-in checks** compare the code with lists of common mistakes that someone else maintains.
+- **Policy** checks every plan, from any module or file, against your organisation's rules.
+
+**The lab.** A clone of S39's module repository at `~/s41/modules`, the S40 environments with their state in Moto, and one new tool: conftest, a single Go binary like trivy:
+
+```
+$ grep ' conftest_0.71.1_Linux_arm64.tar.gz$' checksums.txt | sha256sum -c
+conftest_0.71.1_Linux_arm64.tar.gz: OK
+$ tar xzf conftest_0.71.1_Linux_arm64.tar.gz conftest && mv conftest ~/bin/ && conftest --version
+Conftest: 0.71.1
+OPA: 1.21.1
+```
+
+## Brick 1 · Unit tests with a mock
+
+The OpenTofu docs: "The `tofu test` command lets you test your OpenTofu configuration". Test files end in `.tftest.hcl` and sit in a `tests/` directory in the module. Each `run` block plans (or applies) the module with some inputs, then checks `assert` conditions on the result:
+
+```hcl title="modules/server/tests/unit.tftest.hcl"
+# Unit tests: plan only, against a mock AWS. No network, no account, about a second.
+mock_provider "aws" {
+  mock_data "aws_ami" {
+    defaults = {
+      id = "ami-0123456789abcdef0"
+    }
+  }
+}
+
+variables {
+  name     = "dristi-test"
+  ssh_cidr = "203.0.113.10/32"
+}
+
+run "names_follow_the_name_input" {
+  command = plan
+
+  assert {
+    condition     = aws_security_group.web.name == "dristi-test-web"
+    error_message = "The security group should be named <name>-web."
+  }
+  assert {
+    condition     = aws_instance.dristi.tags["Name"] == "dristi-test"
+    error_message = "The instance's Name tag should be the name input."
+  }
+}
+
+run "ssh_only_from_the_given_range" {
+  command = plan
+
+  assert {
+    condition     = aws_vpc_security_group_ingress_rule.ssh.cidr_ipv4 == "203.0.113.10/32"
+    error_message = "Port 22 should be open only to ssh_cidr."
+  }
+}
+
+run "imdsv2_is_required" {
+  command = plan
+
+  assert {
+    # try(): a missing block is a failed check, not an error that stops the file.
+    condition     = try(aws_instance.dristi.metadata_options[0].http_tokens, "optional") == "required"
+    error_message = "The instance must require IMDSv2 tokens."
+  }
+}
+
+run "ssh_from_the_world_is_refused" {
+  command = plan
+
+  variables {
+    ssh_cidr = "0.0.0.0/0"
+  }
+
+  expect_failures = [var.ssh_cidr]
+}
+```
+
+`mock_provider "aws"` replaces the real AWS provider with one that answers every request with made-up values: "A `mock_provider` block allows you to replace provider configuration by a mocked one." With `command = plan`, nothing is created, and the module never talks to any AWS, real or Moto. `mock_data` gives the AMI lookup an ID, since the instance needs one. The last run passes a bad input and expects the variable's validation to fail it, which is how you test that a rule exists: `expect_failures = [var.ssh_cidr]`.
+
+The tests are written against v1.1.0's promises. Run them against v1.0.0 first, which doesn't set IMDSv2. The first version of the test had `condition = aws_instance.dristi.metadata_options[0].http_tokens == "required"`, without the `try()`:
+
+```
+$ git switch -q --detach v1.0.0; mkdir -p server/tests; cp ~/s41/tests/unit.tftest.hcl server/tests/
+$ cd server && tofu init -no-color >/dev/null && tofu test -no-color -filter=tests/unit.tftest.hcl; echo "exit $?"; cd ..
+tests/unit.tftest.hcl... fail
+  run "names_follow_the_name_input"... pass
+  run "ssh_only_from_the_given_range"... pass
+  run "imdsv2_is_required"... fail
+
+Error: Invalid index
+
+  on tests/unit.tftest.hcl line 41, in run "imdsv2_is_required":
+  41:     condition     = aws_instance.dristi.metadata_options[0].http_tokens == "required"
+    ├────────────────
+    │ aws_instance.dristi.metadata_options is empty list of object
+
+The given key does not identify an element in this collection value: the
+collection has no elements.
+  run "ssh_from_the_world_is_refused"... skip
+
+Failure! 2 passed, 1 failed, 1 skipped.
+exit 1
+```
+
+It failed, but not with the test's message. On v1.0.0 there's no `metadata_options` block, so `[0]` isn't a failed check, it's an error, and an error stops the file: the last run was skipped. With `try(…, "optional")`, a missing block counts as `"optional"`:
+
+```
+$ cd server && tofu init -no-color >/dev/null && tofu test -no-color -filter=tests/unit.tftest.hcl; echo "exit $?"; cd ..
+tests/unit.tftest.hcl... fail
+  run "names_follow_the_name_input"... pass
+  run "ssh_only_from_the_given_range"... pass
+  run "imdsv2_is_required"... fail
+
+Error: Test assertion failed
+
+  on tests/unit.tftest.hcl line 42, in run "imdsv2_is_required":
+  42:     condition     = try(aws_instance.dristi.metadata_options[0].http_tokens, "optional") == "required"
+    ├────────────────
+    │ aws_instance.dristi.metadata_options is empty list of object
+    ├────────────────
+    │ Diff: 
+    │     "optional" -> "required"
+
+The instance must require IMDSv2 tokens.
+  run "ssh_from_the_world_is_refused"... pass
+
+Failure! 3 passed, 1 failed.
+exit 1
+```
+
+Now the test fails the way a test should: the condition, the values (`"optional" -> "required"`), and the message written for the person who broke it, and the other runs still ran. On v1.1.0:
+
+```
+$ rm -rf server/tests server/.terraform*; git switch -q --detach v1.1.0; mkdir -p server/tests; cp ~/s41/tests/unit.tftest.hcl server/tests/
+$ cd server && tofu init -no-color >/dev/null && time tofu test -no-color -filter=tests/unit.tftest.hcl; cd ..
+tests/unit.tftest.hcl... pass
+  run "names_follow_the_name_input"... pass
+  run "ssh_only_from_the_given_range"... pass
+  run "imdsv2_is_required"... pass
+  run "ssh_from_the_world_is_refused"... pass
+
+Success! 4 passed, 0 failed.
+
+real	0m3.027s
+user	0m3.092s
+sys	0m0.738s
+```
+
+Four checks in about 3 seconds, with no network and no account. That's fast enough to run on every commit to the module, before anyone reviews it.
+
+<Think id="pf-s41-think-mock" prompt="A mocked plan can't tell you whether AWS accepts the configuration. So what are these tests worth?" revealLabel="Check">
+They test the module's own logic: names built from inputs, which values pass through to which attribute, that IMDSv2 is set, that the validation rule exists. Those are the things a refactor breaks by accident, and they're the module's promises to its callers. Whether AWS accepts it (a valid instance type, a real AMI, permissions) needs a real apply, which is brick 2.
+</Think>
+
+## Brick 2 · A real apply, then cleanup
+
+The second file has no mock. It configures the provider for Moto, and its run block uses the default, `command = apply`:
+
+```hcl title="modules/server/tests/moto.tftest.hcl"
+# Integration test: a real apply against Moto, checked, then destroyed by tofu test.
+provider "aws" {
+  region     = "ap-south-1"
+  access_key = "test"
+  secret_key = "test"
+
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+
+  endpoints {
+    ec2 = "http://127.0.0.1:5000"
+    sts = "http://127.0.0.1:5000"
+  }
+}
+
+variables {
+  name     = "dristi-it"
+  ssh_cidr = "203.0.113.10/32"
+}
+
+run "server_comes_up" {
+  command = apply
+
+  assert {
+    condition     = aws_instance.dristi.instance_state == "running"
+    error_message = "The instance should be running."
+  }
+  assert {
+    condition     = aws_eip_association.dristi.instance_id == aws_instance.dristi.id
+    error_message = "The Elastic IP should be attached to the instance."
+  }
+  assert {
+    condition     = output.public_ip == aws_eip.dristi.public_ip
+    error_message = "public_ip should be the Elastic IP's address."
+  }
+}
+```
+
+```
+$ cd server && tofu test -no-color -filter=tests/moto.tftest.hcl; cd ..
+tests/moto.tftest.hcl... pass
+  run "server_comes_up"... pass
+
+Success! 1 passed, 0 failed.
+$ aws ec2 describe-instances --filters Name=tag:Name,Values=dristi-it --query 'Reservations[].Instances[].State.Name' --output text
+terminated
+$ aws ec2 describe-security-groups --filters Name=group-name,Values=dristi-it-web --query 'length(SecurityGroups)'
+0
+```
+
+The test created the group, rules, instance and Elastic IP, checked that the instance runs and that the IP is attached to it, then destroyed everything it made: "Once the test is complete, OpenTofu destroys the resources it created." The instance is `terminated` and the group is gone.
+
+Run without `-filter`, `tofu test` runs every file:
+
+```
+$ cd server && tofu init -no-color >/dev/null && tofu test -no-color; cd ..
+tests/moto.tftest.hcl... pass
+  run "server_comes_up"... pass
+tests/unit.tftest.hcl... pass
+  run "names_follow_the_name_input"... pass
+  run "ssh_only_from_the_given_range"... pass
+  run "imdsv2_is_required"... pass
+  run "ssh_from_the_world_is_refused"... pass
+
+Success! 5 passed, 0 failed.
+```
+
+Against real AWS, the same file without the endpoints runs in a sandbox account kept for tests, and it costs real minutes and money: an instance has to boot. So the usual split is unit tests on every commit, and apply tests before a module release (S39's tags), or nightly. And give the sandbox account a budget alarm, because a test that crashes halfway can leave resources behind.
+
+## Brick 3 · Built-in checks
+
+Tests check what you thought to test. trivy (S27) also has a long list of checks for common mistakes in configuration, written by people who've seen many of them: "Trivy provides built-in checks to detect configuration issues in popular Infrastructure as Code files". On v1.0.0 of the module:
+
+```
+$ git switch -q --detach v1.0.0; trivy config --quiet --severity HIGH,CRITICAL server/
+
+Report Summary
+
+┌─────────┬───────────┬───────────────────┐
+│ Target  │   Type    │ Misconfigurations │
+├─────────┼───────────┼───────────────────┤
+│ .       │ terraform │         0         │
+├─────────┼───────────┼───────────────────┤
+│ main.tf │ terraform │         3         │
+└─────────┴───────────┴───────────────────┘
+Legend:
+- '-': Not scanned
+- '0': Clean (no security findings detected)
+
+
+main.tf (terraform)
+```
+
+Three findings, each with a line and a reason. The first one (AWS-0028) is the bug v1.1.0 fixed: a scanner run on v1.0.0 would have found it before anyone wrote a test. On v1.1.0, the same scan reports only the other two, AWS-0104 and AWS-0131.
+
+Each remaining finding is a decision, as the CVEs were in S27:
+
+- **AWS-0104, egress to anywhere.** Dristi's server pulls images and OS updates from many hosts, and restricting that properly needs a proxy or VPC endpoints. Accept it, with the reason written next to the code.
+- **AWS-0131, unencrypted root disk.** Fix it: `root_block_device { encrypted = true }`. But on an existing instance that forces a replacement, so for production it's a planned change, not a quick one. That makes a good v1.2.0, and S39's release process exists for exactly this.
+
+An accepted finding goes in the code, as a comment trivy reads, with the reason and a date:
+
+```
+$ git diff --stat; grep -B2 'egress_rule" "all"' server/main.tf
+ server/main.tf | 2 ++
+ 1 file changed, 2 insertions(+)
+# Accepted: the server pulls images and OS updates from many hosts. Reviewed 2026-12.
+#trivy:ignore:AWS-0104
+resource "aws_vpc_security_group_egress_rule" "all" {
+$ trivy config --quiet --severity HIGH,CRITICAL server/ | grep -E '^(AWS-|Failures|Tests)'
+Tests: 1 (SUCCESSES: 0, FAILURES: 1)
+Failures: 1 (HIGH: 1, CRITICAL: 0)
+AWS-0131 (HIGH): Root block device is not encrypted.
+```
+
+The ignore covers one rule, on one resource. Anyone reading the code sees the decision and the reason, and a new egress rule elsewhere is still reported.
+
+## Brick 4 · Your own rules, on the plan
+
+Someone debugging staging from a café opens a pull request with this file in `envs/staging`:
+
+```hcl title="envs/staging/debug.tf"
+# "Just for today": SSH from anywhere, to debug a staging problem from a café.
+data "aws_security_group" "web" {
+  name = "dristi-staging-web"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "debug_ssh" {
+  security_group_id = data.aws_security_group.web.id
+  ip_protocol       = "tcp"
+  from_port         = 22
+  to_port           = 22
+  cidr_ipv4         = "0.0.0.0/0"
+}
+```
+
+The module's validation never sees it, since it isn't the module's input. Review might catch it, or might not on a busy afternoon. So write the rule once, as **policy**, and check it against every plan. Conftest is "a utility to help you write tests against structured configuration data", in Rego, the language of the Open Policy Agent. The input is the plan as JSON (`tofu show -json tfplan`):
+
+```
+$ cat ~/s41/infra/envs/staging/debug.tf >/dev/null; tofu init -no-color >/dev/null; tofu validate -no-color
+Success! The configuration is valid.
+$ tofu plan -no-color -out=tfplan | grep -E '^  # |^Plan:'
+  # aws_vpc_security_group_ingress_rule.debug_ssh will be created
+Plan: 1 to add, 0 to change, 0 to destroy.
+$ tofu show -json tfplan > plan.json; jq '.resource_changes | length' plan.json
+9
+$ jq '.resource_changes[] | select(.address == "aws_vpc_security_group_ingress_rule.debug_ssh") | {address, actions: .change.actions, cidr: .change.after.cidr_ipv4}' plan.json
+{
+  "address": "aws_vpc_security_group_ingress_rule.debug_ssh",
+  "actions": [
+    "create"
+  ],
+  "cidr": "0.0.0.0/0"
+}
+```
+
+`resource_changes` lists every resource in the plan, unchanged ones included (here 9: one new, eight `no-op`), with its planned values in `change.after`. A policy over it checks the whole configuration as it will be after apply, not just the diff, and it doesn't matter which module or file a resource came from:
+
+```rego title="policy/network.rego"
+# Dristi's rules for every plan, whatever module or file the resource came from.
+package main
+
+# Port 22 from the whole internet, in any ingress rule.
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_vpc_security_group_ingress_rule"
+	not "delete" in rc.change.actions
+	rc.change.after.cidr_ipv4 == "0.0.0.0/0"
+	rc.change.after.from_port <= 22
+	rc.change.after.to_port >= 22
+	msg := sprintf("%s: port 22 open to 0.0.0.0/0", [rc.address])
+}
+
+# Every instance requires IMDSv2 tokens.
+deny contains msg if {
+	some rc in input.resource_changes
+	rc.type == "aws_instance"
+	not "delete" in rc.change.actions
+	not imdsv2_required(rc.change.after)
+	msg := sprintf("%s: metadata_options.http_tokens must be \"required\"", [rc.address])
+}
+
+imdsv2_required(after) if after.metadata_options[0].http_tokens == "required"
+
+# Every resource that can carry tags has a Name tag (a warning, not a failure).
+warn contains msg if {
+	some rc in input.resource_changes
+	rc.mode == "managed"
+	not "delete" in rc.change.actions
+	"tags" in object.keys(rc.change.after)
+	not rc.change.after.tags.Name
+	msg := sprintf("%s: no Name tag", [rc.address])
+}
+```
+
+`deny` rules fail the check; `warn` rules report and pass, which is how a new rule starts before you make it strict. Against staging's plan:
+
+```
+$ conftest test --no-color -p ~/s41/policy plan.json; echo "exit $?"
+WARN - plan.json - main - aws_vpc_security_group_ingress_rule.debug_ssh: no Name tag
+WARN - plan.json - main - module.server.aws_security_group.web: no Name tag
+WARN - plan.json - main - module.server.aws_vpc_security_group_egress_rule.all: no Name tag
+WARN - plan.json - main - module.server.aws_vpc_security_group_ingress_rule.http: no Name tag
+WARN - plan.json - main - module.server.aws_vpc_security_group_ingress_rule.https: no Name tag
+WARN - plan.json - main - module.server.aws_vpc_security_group_ingress_rule.ssh: no Name tag
+FAIL - plan.json - main - aws_vpc_security_group_ingress_rule.debug_ssh: port 22 open to 0.0.0.0/0
+
+7 tests, 0 passed, 6 warnings, 1 failure, 0 exceptions
+exit 1
+```
+
+One failure, with the address, and exit code 1, which fails the CI step. And against production's plan, which has no such rule and has IMDSv2 on:
+
+```
+$ tofu init -no-color >/dev/null; tofu plan -no-color -out=tfplan >/dev/null; tofu show -json tfplan > plan.json; conftest test --no-color -p ~/s41/policy plan.json; echo "exit $?"
+WARN - plan.json - main - module.server.aws_security_group.web: no Name tag
+WARN - plan.json - main - module.server.aws_vpc_security_group_egress_rule.all: no Name tag
+WARN - plan.json - main - module.server.aws_vpc_security_group_ingress_rule.http: no Name tag
+WARN - plan.json - main - module.server.aws_vpc_security_group_ingress_rule.https: no Name tag
+WARN - plan.json - main - module.server.aws_vpc_security_group_ingress_rule.ssh: no Name tag
+
+6 tests, 1 passed, 5 warnings, 0 failures, 0 exceptions
+exit 0
+```
+
+Exit 0, and the warnings show the module doesn't tag its security group or rules: a fix for the module, not a reason to block today's change. In S40's plan job, the policy is two more lines after `tofu plan`:
+
+```yaml
+      - run: tofu show -json tfplan > plan.json
+      - run: conftest test --no-color -p ../../policy plan.json
+```
+
+The policy directory lives in the infrastructure repository, and changes to it are reviewed like any other code, ideally by the security-minded people the rules come from.
+
+<Aside type="caution" title="What a plan-time policy can't see">
+It checks what OpenTofu is about to do. A rule someone adds in the console, like S36's hand-added SSH rule, never appears in any plan (S36 showed OpenTofu doesn't see it at all). That needs a check of the account itself: AWS Config rules, or a scheduled scan of the real resources. Policy on the plan and checks on the account cover different doors.
+</Aside>
+
+## 📖 Primary source
+
+The OpenTofu docs, [*Command: test*](https://opentofu.org/docs/cli/commands/test/) (20 minutes: run blocks, `command`, `expect_failures`, and mock providers). Then the [Conftest](https://www.conftest.dev/) front page (5 minutes) for its rule types.
+
+## Hands-on
+
+<Steps>
+
+1. Write `unit.tftest.hcl` without the `try()`, run it on v1.0.0 and v1.1.0, then add the `try()` and run it on v1.0.0 again. Compare the two failures.
+
+2. Add a test for the instance type: by default `t4g.small`, and `t4g.micro` when the input says so (two run blocks, the second with its own `variables`). Make it fail by changing the default in the module.
+
+3. Run `moto.tftest.hcl`. While it runs, in another terminal, list the instances in Moto. Then make the test fail on purpose (assert `instance_state == "stopped"`). Is everything still cleaned up?
+
+4. Run trivy on the module at v1.0.0 and v1.1.0. Write down a decision for each finding: fix, accept (with the reason), or not applicable. Add the ignore comment for the one you accept.
+
+5. Write a v1.2.0 of the module with `root_block_device { encrypted = true }`. Run the tests and trivy, then plan staging with it. What does the plan do to the instance, and how would you roll it out to production?
+
+6. Add `debug.tf` to staging, plan, and run conftest. Then add a rule that denies any `aws_s3_bucket` without a matching `aws_s3_bucket_public_access_block` in the same plan (hint: collect the `bucket` values of each type into sets).
+
+7. Write `conftest verify` tests for `network.rego`: a small JSON input that should fail and one that should pass, so the policy itself is tested. (`conftest verify` runs rules named `test_…`.)
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="Why do the unit tests use mock_provider instead of the real AWS provider?"
+  options={[
+    'Because tofu test cannot run against real AWS at all',
+    'To test the module\'s logic in seconds, with no account',
+    'Because mocks also check what AWS would accept',
+  ]}
+  answer={1}
+>
+A mocked plan exercises the module's own logic (names, inputs, required settings, validation) quickly and without credentials, so it can run on every commit. What AWS accepts needs a real apply, in a sandbox, less often.
+</Quiz>
+
+<Quiz
+  question="A test's condition indexes metadata_options[0], and the block is missing. What happens without try()?"
+  options={[
+    'The assertion fails with the test\'s own error message',
+    'OpenTofu treats the missing block as passing the test',
+    'An Invalid index error, and the following runs are skipped',
+  ]}
+  answer={2}
+>
+Indexing an empty list is an error, not a false condition, so you get "Invalid index" instead of your message, and the file stops. `try(expr, fallback)` turns the missing value into one the condition can compare, so the test fails cleanly and the rest still run.
+</Quiz>
+
+<Quiz
+  question="An environment adds its own rule opening port 22 to 0.0.0.0/0. What catches it?"
+  options={[
+    'A policy over the plan JSON, which sees every resource',
+    'The module\'s validation block on its ssh_cidr input',
+    'tofu validate, which checks security rules for AWS',
+  ]}
+  answer={0}
+>
+The module's validation only checks values passed to the module. `tofu validate` checks syntax and types. A policy over `resource_changes` sees every resource the plan will leave in place, whatever file it came from.
+</Quiz>
+
+<Quiz
+  question="trivy reports egress to 0.0.0.0/0 and the team decides it's acceptable. What should happen?"
+  options={[
+    'Lower trivy\'s severity setting until the finding goes away',
+    'Delete the egress rule so the scanner has nothing to report',
+    'Add an ignore for that rule there, with the reason and a date',
+  ]}
+  answer={2}
+>
+An inline ignore records one decision about one resource where readers see it, and everything else stays checked. Lowering the severity filter hides every finding of that level, and deleting the rule breaks the server.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s41-teachback" prompt="Explain to a teammate, in 5–6 sentences, how Dristi's infrastructure code is checked before it reaches AWS, using: tofu test, mock provider, apply test, trivy, accepted finding, conftest, plan JSON, warn." revealLabel="Compare with a model answer">
+*Model answer:* The server module has tests that `tofu test` runs: unit tests that plan it against a mock AWS provider in a few seconds, checking names, the SSH range, IMDSv2 and that bad inputs are refused, and an apply test that builds it in a sandbox, checks it, and destroys it before each release. trivy scans the code against a list of known mistakes; each finding is fixed or accepted, and an accepted one gets an inline ignore with the reason and a date. Every plan in CI is also turned into JSON and checked by conftest against our own rules, like no SSH from the world and IMDSv2 on every instance, whatever file a resource comes from. Rules start as `warn`, and become `deny` once the code passes them. None of this sees changes made in the console, so the nightly drift check and account-level rules still matter.
+</Think>
+
+**Next:** S42, Review #6: phase 6 brought together, the gate (bringing Dristi's real AWS under OpenTofu, safely), and the infrastructure-as-code sheet.
