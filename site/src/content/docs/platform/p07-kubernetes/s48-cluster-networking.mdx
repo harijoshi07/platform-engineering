@@ -1,0 +1,627 @@
+---
+title: 'S48 · Cluster networking'
+description: "On the hand-built cluster: S46's bridge and static routes replaced by a real CNI plugin (kube-router: BGP routes, pod egress, network policy), and what broke on the way (SELinux, two bridges). Then CoreDNS and the systemd-resolved loop, what ndots:5 costs, NodePort and headless Services, and network policies, including the egress rule that breaks DNS."
+sidebar:
+  label: 'S48 · Cluster networking'
+  order: 48
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈3.5 h">
+**a real network plugin** → **names** → **more kinds of Service** → **who may talk to whom**. Win: by the end, `http://shop` works by name from any pod, and nodes learn each other's pod routes by themselves. You'll also have a namespace where nothing reaches a pod unless a policy says so, and you'll know the two things that most often break cluster DNS.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s48-recall-net" prompt="S46: what did each node need so that a pod on k-w1 could reach a pod on k-w2, and which part did you configure by hand?" revealLabel="Check">
+On each node, the CNI `bridge` plugin: a bridge with the node's first pod address, and a veth per pod with an address from the node's /24. Between nodes, a route to each other node's /24 via that node's IP, which I wrote by hand into a `pod-routes` unit. Plus `ip_forward` on, and `ipMasq: false` so pod addresses travel unchanged. ([S46](../s46-the-hard-way-2/))
+</Think>
+
+<Think id="pf-s48-recall-dns" prompt="S11: on a Fedora machine, what's in /etc/resolv.conf, and what's listening at that address?" revealLabel="Check">
+`nameserver 127.0.0.53`: `/etc/resolv.conf` is a symlink to systemd-resolved's `stub-resolv.conf`. systemd-resolved, a local caching service, listens on that loopback address and forwards to the real servers it got from the network. Programs that speak DNS themselves read `resolv.conf` and end up at resolved. Keep that in mind for brick 2. ([S11](../../p02-networks/s11-dns-all-the-way-down/))
+</Think>
+
+## The problem
+
+S46's network was two routes typed into a unit file. With two nodes, that's fine. With twenty, every node needs nineteen routes, and adding a node means editing all of them. And it can't do two things a real cluster needs: pods can't reach the internet, and nothing can limit who talks to whom. The docs are clear about who does that: "Network policies are implemented by the network plugin. … Creating a NetworkPolicy resource without a controller that implements it will have no effect."
+
+Pods can't find each other by name either: `http://shop` failed in S47. Today, a real CNI plugin, a cluster DNS server, and rules about traffic.
+
+## Brick 1 · A real network plugin
+
+There are many CNI plugins: Calico, Cilium, Flannel and others. This one is **kube-router**: small, a single DaemonSet, and its parts map onto what you built by hand. It still uses the `bridge` plugin on each node; it shares pod routes between nodes over **BGP**, the protocol the internet's routers use to tell each other which addresses are behind them; and it enforces network policies with firewall rules. (Cilium, with eBPF, is the common choice in production now; it needs more memory than these 1.5 GiB nodes have to spare.)
+
+First, hand the job over. On each worker, stop the route unit, remove its route and S46's CNI config. k-cp keeps its `pod-routes`: it isn't a node, so it won't run kube-router.
+
+```
+$ sudo systemctl disable --now pod-routes 2>&1 | grep -v Removed; sudo ip route del $(ip route | grep -oE '10\.200\.[0-9]+\.0/24 via [0-9.]+' | head -1); sudo rm /etc/cni/net.d/10-bridge.conf; ls /etc/cni/net.d; ip route | grep 10.200
+99-loopback.conf
+10.200.0.0/24 dev cni0 proto kernel scope link src 10.200.0.1 
+```
+
+Its manifest is kube-router's own `daemonset/generic-kuberouter.yaml` for v2.12.1, with the image pinned instead of `latest`. The interesting parts: the DaemonSet runs on every node with `hostNetwork: true` (it configures the node, not a pod), the main container is `privileged`, and an init container copies the CNI config into the host's `/etc/cni/net.d`. Apply it:
+
+```
+$ kubectl apply -f m/kube-router.yaml
+configmap/kube-router-cfg created
+daemonset.apps/kube-router created
+serviceaccount/kube-router created
+clusterrole.rbac.authorization.k8s.io/kube-router created
+clusterrolebinding.rbac.authorization.k8s.io/kube-router created
+$ kubectl -n kube-system get pods -o wide | cut -c1-100
+NAME                READY   STATUS                  RESTARTS      AGE   IP              NODE        
+kube-router-f9dqq   0/1     Init:CrashLoopBackOff   4 (72s ago)   3m    192.168.104.3   lima-k-w1   
+kube-router-h67zk   0/1     Init:CrashLoopBackOff   4 (77s ago)   3m    192.168.104.4   lima-k-w2   
+```
+
+The init container keeps failing. Its log, and the node's audit log:
+
+```
+$ kubectl -n kube-system logs kube-router-f9dqq -c install-cni | tail -4
++ '[' '!' -f /etc/cni/net.d/10-kuberouter.conflist ]
++ '[' -f /etc/cni/net.d/99-loopback.conf ]
++ rm -f /etc/cni/net.d/99-loopback.conf
+rm: can't remove '/etc/cni/net.d/99-loopback.conf': Permission denied
+```
+
+```
+$ sudo grep 'avc:  denied' /var/log/audit/audit.log | grep -v sshd | tail -1 | grep -oE 'denied .* comm="[a-z]+" name="[^"]+"|scontext=[^ ]+|tcontext=[^ ]+|tclass=[a-z]+' | tr '\n' ' '; echo
+denied  { write } for  pid=7483 comm="rm" name="net.d" scontext=system_u:system_r:container_t:s0:c223,c370 tcontext=unconfined_u:object_r:etc_t:s0 tclass=dir 
+```
+
+S46's `enable_selinux` at work. The init container isn't privileged, so it runs as `container_t`, and SELinux doesn't let `container_t` write to a directory labelled `etc_t` on the host. The main container is privileged (`spc_t`), but the init container wasn't, which was fine on hosts without SELinux. It configures the node, so it needs the same: `securityContext: {privileged: true}` on the init container too.
+
+```
+$ kubectl apply -f m/kube-router.yaml | grep daemonset
+daemonset.apps/kube-router configured
+$ kubectl -n kube-system get pods -l k8s-app=kube-router -o wide | cut -c1-100
+NAME                READY   STATUS    RESTARTS   AGE   IP              NODE        NOMINATED NODE   
+kube-router-hhvjq   1/1     Running   0          6s    192.168.104.4   lima-k-w2   <none>           
+kube-router-n7d8c   1/1     Running   0          6s    192.168.104.3   lima-k-w1   <none>           
+```
+
+What it did on k-w1:
+
+```
+$ ls /etc/cni/net.d; sudo cat /etc/cni/net.d/10-kuberouter.conflist
+10-kuberouter.conflist
+{"cniVersion":"1.0.0","name":"mynet","plugins":[{"bridge":"kube-bridge","ipam":{"ranges":[[{"subnet":"10.200.0.0/24"}]],"type":"host-local"},"isDefaultGateway":true,"mtu":1500,"name":"kubernetes","type":"bridge"}]}
+$ ip route | grep 10.200
+10.200.0.0/24 dev cni0 proto kernel scope link src 10.200.0.1 
+10.200.1.0/24 via 192.168.104.4 dev eth0 proto 17 
+```
+
+The CNI config now has the node's own /24 in it: kube-router read the node's `podCIDR` and wrote it in. And the route to k-w2's pods is back, but not written by me: `proto 17` instead of `static`. kube-router learned it from k-w2 over BGP:
+
+```
+$ kubectl -n kube-system exec ds/kube-router -c kube-router -- gobgp neighbor
+Peer             AS  Up/Down State       |#Received  Accepted
+192.168.104.3 64512 00:00:23 Establ      |        1         1
+$ kubectl -n kube-system exec ds/kube-router -c kube-router -- gobgp global rib
+   Network              Next Hop             AS_PATH              Age        Attrs
+*> 10.200.0.0/24        192.168.104.3                             00:00:23   [{Origin: i} {LocalPref: 100}]
+*> 10.200.1.0/24        192.168.104.4                             20795d 02:53:34 [{Origin: i}]
+```
+
+Each node tells its peers "10.200.X.0/24 is behind me", and installs what it hears as routes. (The odd age on the node's own route is gobgp counting from 1970.) Add a third node and it announces its own /24; nobody edits anything.
+
+Then, move the pods onto the new network:
+
+```
+$ kubectl rollout restart deployment/shop && kubectl rollout status deployment/shop | tail -1
+deployment.apps/shop restarted
+error: deployment "shop" exceeded its progress deadline
+Waiting for deployment "shop" rollout to finish: 1 out of 3 new replicas have been updated...
+$ kubectl get pods -o wide | cut -c1-90
+NAME                    READY   STATUS    RESTARTS      AGE   IP            NODE        NO
+client                  1/1     Running   0             0s    10.200.0.2    lima-k-w1   <n
+shop-5bc6588fc9-8gzjt   0/1     Running   0             31s   10.200.1.2    lima-k-w2   <n
+shop-75476b95b6-5g7zb   1/1     Running   1 (12m ago)   12m   10.200.0.15   lima-k-w1   <n
+shop-75476b95b6-d8ttw   1/1     Running   0             12m   10.200.1.12   lima-k-w2   <n
+shop-75476b95b6-jzg8r   1/1     Running   0             12m   10.200.0.14   lima-k-w1   <n
+$ kubectl exec client -- wget -qO- http://10.200.1.2:8080
+wget: can't connect to remote host (10.200.1.2): Connection timed out
+command terminated with exit code 1
+```
+
+The new pod never got ready, the rollout stalled (S47's progress deadline), and even a plain connection timed out. On k-w2:
+
+```
+$ ip -br addr show type bridge
+cni0             UP             10.200.1.1/24 fe80::58d9:30ff:fe09:89ef/64 
+kube-bridge      UP             10.200.1.1/24 fe80::88f5:26ff:fe18:aea5/64 
+$ ip route | grep 10.200
+10.200.0.0/24 via 192.168.104.3 dev eth0 proto 17 
+10.200.1.0/24 dev cni0 proto kernel scope link src 10.200.1.1 
+10.200.1.0/24 dev kube-bridge proto kernel scope link src 10.200.1.1 
+$ ip route get 10.200.1.2 | head -1 | cut -d' ' -f1-5
+10.200.1.2 dev cni0 src 10.200.1.1
+```
+
+Two bridges, the old `cni0` and kube-router's `kube-bridge`, both with 10.200.1.1/24, and two routes to the same subnet. The kernel picks `cni0`, so packets for new pods go to the old bridge, where they aren't. Old pods, old bridge; new pods, new bridge; one subnet. **A cluster's network plugin isn't something to swap under running pods.** Clear the old network off both workers, and recreate every pod:
+
+```
+$ sudo ip link delete cni0 && sudo ip link delete kube-bridge && sudo rm -rf /var/lib/cni/networks/pods && ip route | grep 10.200
+10.200.0.0/24 via 192.168.104.3 dev eth0 proto 17 
+```
+
+```
+$ kubectl delete pods --all --wait=false
+pod "client" deleted from default namespace
+pod "shop-5bc6588fc9-8gzjt" deleted from default namespace
+pod "shop-75476b95b6-5g7zb" deleted from default namespace
+pod "shop-75476b95b6-d8ttw" deleted from default namespace
+pod "shop-75476b95b6-jzg8r" deleted from default namespace
+```
+
+```
+$ kubectl run client --image=docker.io/library/busybox:1.37 -- sleep infinity && kubectl wait --for=condition=Ready pod/client --timeout=60s
+pod/client created
+pod/client condition met
+$ kubectl get pods -o wide | cut -c1-90
+NAME                    READY   STATUS    RESTARTS   AGE   IP           NODE        NOMINA
+client                  1/1     Running   0          0s    10.200.0.5   lima-k-w1   <none>
+shop-5bc6588fc9-ggd9g   1/1     Running   0          30s   10.200.1.6   lima-k-w2   <none>
+shop-5bc6588fc9-jmc2r   1/1     Running   0          39s   10.200.1.3   lima-k-w2   <none>
+shop-5bc6588fc9-vf5m5   1/1     Running   0          34s   10.200.0.4   lima-k-w1   <none>
+$ kubectl exec client -- wget -qO- http://10.200.1.6:8080
+hello from shop-5bc6588fc9-ggd9g, v2
+$ kubectl exec client -- nc -z -w 3 1.1.1.1 53 && echo 'reached 1.1.1.1:53'
+reached 1.1.1.1:53
+```
+
+Across nodes again, and something S46 couldn't do: out to the internet. kube-router masquerades traffic from pods to addresses outside the cluster, so replies come back to the node, which passes them to the pod. Pod-to-pod traffic still keeps its real addresses.
+
+## Brick 2 · Names
+
+**CoreDNS** is the cluster's DNS server: a Deployment in `kube-system`, behind a Service at `10.32.0.10`, the address S46's kubelet config already gives every pod. It watches Services and EndpointSlices through the API server and answers for `<service>.<namespace>.svc.cluster.local`; for anything else, it forwards. The manifest is CoreDNS's own `kubernetes/coredns.yaml.sed`, filled in as its `deploy.sh` does, image `v1.15.0`. The heart of it, the Corefile:
+
+```
+.:53 {
+    errors
+    health {
+      lameduck 5s
+    }
+    ready
+    kubernetes cluster.local in-addr.arpa ip6.arpa {
+      fallthrough in-addr.arpa ip6.arpa
+    }
+    prometheus :9153
+    forward . /etc/resolv.conf {
+      max_concurrent 1000
+    }
+    cache 30
+    loop
+    reload
+    loadbalance
+}
+```
+
+`kubernetes cluster.local …`: answer for the cluster's names. `forward . /etc/resolv.conf`: send everything else to whatever the pod's `resolv.conf` says. Remember that one.
+
+```
+$ kubectl apply -f m/coredns.yaml
+serviceaccount/coredns created
+clusterrole.rbac.authorization.k8s.io/system:coredns created
+clusterrolebinding.rbac.authorization.k8s.io/system:coredns created
+configmap/coredns created
+deployment.apps/coredns created
+service/kube-dns created
+$ kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide | cut -c1-90; kubectl -n kube-system get service kube-dns
+NAME                       READY   STATUS    RESTARTS     AGE   IP           NODE        N
+coredns-79d5d4f7c4-6kbmx   1/1     Running   1 (2s ago)   9s    10.200.1.7   lima-k-w2   <
+NAME       TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)                  AGE
+kube-dns   ClusterIP   10.32.0.10   <none>        53/UDP,53/TCP,9153/TCP   9s
+$ kubectl exec client -- nslookup dl.k8s.io. | tail -3
+nslookup: write to '10.32.0.10': Connection refused
+command terminated with exit code 1
+;; connection timed out; no servers could be reached
+```
+
+Already restarted once in 9 seconds, and DNS is refused. Its log:
+
+```
+$ kubectl -n kube-system get pods -l k8s-app=kube-dns
+NAME                       READY   STATUS             RESTARTS     AGE
+coredns-79d5d4f7c4-6kbmx   0/1     CrashLoopBackOff   1 (7s ago)   16s
+$ kubectl -n kube-system logs coredns-79d5d4f7c4-6kbmx --previous | tail -1
+[FATAL] plugin/loop: Loop (127.0.0.1:38854 -> :53) detected for zone ".", see https://coredns.io/plugins/loop#troubleshooting. Query: "HINFO 3791667643897639853.2595838020672244634."
+```
+
+The `loop` plugin sent itself a random query, saw it come back, and stopped CoreDNS on purpose. Its README names the usual cause: "CoreDNS forwarding requests directly to itself. e.g. via a loopback address such as `127.0.0.1`, `::1` or `127.0.0.53`". And the reason:
+
+> "in certain configurations `systemd-resolved` will put the loopback address `127.0.0.53` as a nameserver into `/etc/resolv.conf`. Kubernetes (via `kubelet`) by default will pass this `/etc/resolv.conf` file to all Pods using the `default` dnsPolicy"
+
+CoreDNS runs with `dnsPolicy: Default` (the node's resolver, since it can't use itself), so it got Fedora's `nameserver 127.0.0.53`. Inside CoreDNS's own network namespace, 127.0.0.53 is CoreDNS. The Kubernetes docs: "kubeadm automatically detects systemd-resolved, and adjusts the kubelet flags accordingly". We're not kubeadm, so it's one line in each worker's kubelet config:
+
+```
+$ grep -c nameserver /run/systemd/resolve/resolv.conf; grep -E '^nameserver' /etc/resolv.conf /run/systemd/resolve/resolv.conf
+1
+/etc/resolv.conf:nameserver 127.0.0.53
+/run/systemd/resolve/resolv.conf:nameserver 192.168.104.2
+$ echo 'resolvConf: /run/systemd/resolve/resolv.conf' | sudo tee -a /var/lib/kubelet/kubelet-config.yaml && sudo systemctl restart kubelet
+resolvConf: /run/systemd/resolve/resolv.conf
+```
+
+Then restart CoreDNS (two replicas, as kubeadm runs it) and a client:
+
+```
+$ kubectl -n kube-system scale deployment/coredns --replicas=2 && kubectl -n kube-system rollout restart deployment/coredns && kubectl -n kube-system rollout status deployment/coredns --timeout=120s | tail -1
+deployment.apps/coredns scaled
+deployment.apps/coredns restarted
+deployment "coredns" successfully rolled out
+$ kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide | cut -c1-90
+NAME                       READY   STATUS    RESTARTS   AGE   IP           NODE        NOM
+coredns-54f5d9b4cd-7z2hh   1/1     Running   0          31s   10.200.1.8   lima-k-w2   <no
+coredns-54f5d9b4cd-h84kb   1/1     Running   0          31s   10.200.0.6   lima-k-w1   <no
+$ kubectl exec client -- nslookup shop.default.svc.cluster.local | tail -2
+Address: 10.32.0.43
+$ kubectl exec client -- nslookup -type=a dl.k8s.io. | tail -3
+Name:	dl.k8s.io
+Address: 151.101.1.91
+$ kubectl exec client -- wget -qO- http://shop
+hello from shop-5bc6588fc9-vf5m5, v2
+```
+
+```
+$ kubectl exec client -- cat /etc/resolv.conf | sed -E '/^search/s/ [^ ]+$/ …/'
+search default.svc.cluster.local svc.cluster.local cluster.local …
+nameserver 10.32.0.10
+options ndots:5
+```
+
+The kubelet writes each pod's `resolv.conf`: CoreDNS as the server, three cluster search domains, the node's own search domain after them (cut here), and `ndots:5`. The rule the resolver follows: a name with fewer dots than `ndots` is tried with each `search` domain appended first, in order, and only then as given; a name ending in a dot is taken as complete. That's why `http://shop` works: `shop` has no dots, so the resolver tries `shop.default.svc.cluster.local` first, and it exists. The cost is every other name. With CoreDNS's `log` plugin added to the Corefile, the queries behind one connection to `kubernetes.io`, then to `registry.k8s.io.` with a trailing dot:
+
+```
+$ kubectl exec client -- nc -z -w 3 kubernetes.io 443 && echo connected
+connected
+$ # what CoreDNS logged for kubernetes.io
+      1 AAAA kubernetes.io.
+      1 A kubernetes.io.
+      1 AAAA kubernetes.io.cluster.local.
+      1 A kubernetes.io.cluster.local.
+      1 AAAA kubernetes.io.default.svc.cluster.local.
+      1 A kubernetes.io.default.svc.cluster.local.
+      1 AAAA kubernetes.io.<node search domain>.
+      1 A kubernetes.io.<node search domain>.
+      1 AAAA kubernetes.io.svc.cluster.local.
+      1 A kubernetes.io.svc.cluster.local.
+```
+
+```
+$ kubectl exec client -- nc -z -w 3 registry.k8s.io. 443 && echo connected
+connected
+$ # what CoreDNS logged for registry.k8s.io
+      1 AAAA registry.k8s.io.
+      1 A registry.k8s.io.
+```
+
+Ten queries for one external name: four wrong guesses (A and AAAA each) before the real one. One trailing dot, two queries. For an app that calls an external API a thousand times a second, that's 5× the DNS load, and four failed lookups' worth of latency when the cache is cold. Fixes: a trailing dot in external names you configure, or a lower `ndots` for that pod (`dnsConfig.options`).
+
+<Think id="pf-s48-think-dnsdown" prompt="Both CoreDNS pods are down. What still works in the cluster, and what doesn't?" revealLabel="Check">
+Anything already connected keeps working: connections are by IP, and Services are nftables rules on each node, which don't involve DNS. Anything that connects by IP keeps working too. What fails is every new lookup: a pod opening a new connection to `http://shop`, or to any external name, gets no answer. Apps that resolve once at start-up survive until they restart; apps that resolve on each request fail at once. That's why CoreDNS runs two or more replicas, on different nodes.
+</Think>
+
+## Brick 3 · More kinds of Service
+
+S46's Service was a **ClusterIP**: a virtual address that works inside the cluster. Two more kinds, for the same three pods:
+
+```yaml
+# Two more ways to reach the same three shop pods.
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop-np
+spec:
+  type: NodePort          # a port on every node, forwarded to the pods
+  selector: {app: shop}
+  ports:
+    - port: 80
+      targetPort: 8080
+      nodePort: 30080     # from 30000-32767; leave it out to get a random one
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop-headless
+spec:
+  clusterIP: None         # headless: no virtual IP, DNS returns the pods themselves
+  selector: {app: shop}
+  ports:
+    - port: 8080
+```
+
+```
+$ kubectl apply -f m/shop-services.yaml && kubectl get services
+service/shop-np created
+service/shop-headless created
+NAME            TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)        AGE
+kubernetes      ClusterIP   10.32.0.1    <none>        443/TCP        92m
+shop            ClusterIP   10.32.0.43   <none>        80/TCP         23m
+shop-headless   ClusterIP   None         <none>        8080/TCP       0s
+shop-np         NodePort    10.32.0.98   <none>        80:30080/TCP   0s
+$ for n in 192.168.104.3 192.168.104.4; do curl -s http://$n:30080; done
+hello from shop-5bc6588fc9-vf5m5, v2
+hello from shop-5bc6588fc9-jmc2r, v2
+$ kubectl exec client -- nslookup shop.default.svc.cluster.local | grep -A1 Name
+Name:	shop.default.svc.cluster.local
+Address: 10.32.0.43
+$ kubectl exec client -- nslookup shop-headless.default.svc.cluster.local | grep -A1 Name
+Name:	shop-headless.default.svc.cluster.local
+Address: 10.200.1.3
+Name:	shop-headless.default.svc.cluster.local
+Address: 10.200.0.4
+Name:	shop-headless.default.svc.cluster.local
+Address: 10.200.1.6
+$ kubectl get pods -l app=shop -o custom-columns=NAME:.metadata.name,IP:.status.podIP
+NAME                    IP
+shop-5bc6588fc9-ggd9g   10.200.1.6
+shop-5bc6588fc9-jmc2r   10.200.1.3
+shop-5bc6588fc9-vf5m5   10.200.0.4
+```
+
+- **NodePort**: port 30080 on **every** node forwards to the pods, here reached from k-cp, which isn't even a node. It's how traffic gets in from outside without a load balancer, and what a cloud load balancer sends to underneath. kube-proxy adds it to a map, next to the ClusterIP rules:
+
+```
+$ sudo nft list table ip kube-proxy | grep -A4 'map service-nodeports'
+	map service-nodeports {
+		type inet_proto . inet_service : verdict
+		comment "NodePort traffic"
+		elements = { tcp . 30080 : goto external-MUAQDIEG-default/shop-np/tcp/ }
+	}
+```
+
+- **Headless** (`clusterIP: None`): no virtual IP and no kube-proxy rules. DNS returns the pods' own addresses, all three. For clients that want to pick a pod themselves, or talk to a specific one: databases with a primary and replicas, which is S49's StatefulSets.
+- **LoadBalancer** asks the cloud for a load balancer in front of the NodePorts. With no cloud here it would stay `<pending>` forever; S50 is about getting traffic in.
+
+## Brick 4 · Who may talk to whom
+
+By default, every pod can reach every pod: S46's network model. The docs: "By default, a pod is non-isolated for ingress; all inbound connections are allowed. A pod is isolated for ingress if there is any NetworkPolicy that both selects the pod and has "Ingress" in its policyTypes". So: one policy that selects every pod and allows nothing, then one rule per thing that should work.
+
+```yaml
+# Every pod in this namespace: no incoming traffic, unless another policy allows it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-ingress
+spec:
+  podSelector: {}           # all pods in the namespace
+  policyTypes: [Ingress]    # and no ingress rules: nothing allowed in
+```
+
+```yaml
+# shop accepts connections on 8080 from pods labelled role=frontend, in this namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: shop-from-frontend
+spec:
+  podSelector:
+    matchLabels: {app: shop}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {role: frontend}
+      ports:
+        - port: 8080
+```
+
+```
+$ kubectl exec client -- wget -q -T 3 -O- http://shop
+hello from shop-5bc6588fc9-ggd9g, v2
+$ kubectl apply -f m/deny-ingress.yaml
+networkpolicy.networking.k8s.io/deny-ingress created
+$ kubectl exec client -- wget -q -T 3 -O- http://shop
+wget: can't connect to remote host (10.32.0.43): Connection refused
+command terminated with exit code 1
+$ curl -sS -m 3 http://192.168.104.3:30080
+curl: (7) Failed to connect to 192.168.104.3:30080 after 0 ms: Could not connect to server
+```
+
+`deny-ingress` selects every pod in `default` and has no rules, so nothing gets in: not `client`, and not the NodePort. kube-router rejects rather than drops, so the error is "Connection refused" at once, not a timeout.
+
+```
+$ kubectl apply -f m/shop-from-frontend.yaml
+networkpolicy.networking.k8s.io/shop-from-frontend created
+$ kubectl exec client -- wget -q -T 3 -O- http://shop
+wget: can't connect to remote host (10.32.0.43): Connection refused
+command terminated with exit code 1
+$ kubectl label pod client role=frontend
+pod/client labeled
+$ kubectl exec client -- wget -q -T 3 -O- http://shop
+hello from shop-5bc6588fc9-ggd9g, v2
+$ kubectl exec other -- wget -q -T 3 -O- http://shop
+wget: can't connect to remote host (10.32.0.43): Connection refused
+command terminated with exit code 1
+$ kubectl get networkpolicies
+NAME                 POD-SELECTOR   AGE
+deny-ingress         <none>         17s
+shop-from-frontend   app=shop       11s
+```
+
+`shop-from-frontend` allows port 8080 from pods labelled `role: frontend`. `client` gets in only after it's labelled; `other`, unlabelled, doesn't. Policies only ever **add** permissions: with two policies selecting `shop`, a connection is allowed if either allows it. That's why "deny everything, then allow" works.
+
+Note what still works: the kubelet's probes. All three shop pods stayed `1/1`, because traffic from the pod's own node is allowed. Without that, `deny-ingress` would have taken every pod out of every Service.
+
+Now the other direction. `client` should only call `shop`:
+
+```yaml
+# client may only talk to shop.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: client-egress
+spec:
+  podSelector:
+    matchLabels: {run: client}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: shop}
+      ports:
+        - port: 8080
+```
+
+```
+$ kubectl apply -f m/client-egress.yaml
+networkpolicy.networking.k8s.io/client-egress created
+$ kubectl exec client -- wget -q -T 3 -O- http://shop
+wget: bad address 'shop'
+command terminated with exit code 1
+$ kubectl exec client -- wget -q -T 3 -O- http://10.32.0.43
+hello from shop-5bc6588fc9-jmc2r, v2
+$ kubectl apply -f m/client-egress-dns.yaml
+networkpolicy.networking.k8s.io/client-egress configured
+$ kubectl exec client -- wget -q -T 3 -O- http://shop
+hello from shop-5bc6588fc9-ggd9g, v2
+$ kubectl exec client -- nc -z -w 3 1.1.1.1 53 || echo blocked
+command terminated with exit code 1
+blocked
+```
+
+`bad address 'shop'`: the policy blocked the **DNS** lookup before the connection was ever tried. By IP, it works. It's the most common mistake with egress policies: allow DNS to CoreDNS (`kube-system`, `k8s-app: kube-dns`, port 53 UDP and TCP) and it works by name, while the internet stays blocked:
+
+```yaml
+# client may only talk to shop, and to the cluster's DNS to find it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: client-egress
+spec:
+  podSelector:
+    matchLabels: {run: client}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: shop}
+      ports:
+        - port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+```
+
+On a node, kube-router turns these into iptables rules (through iptables-nft, so they're nftables tables underneath, next to kube-proxy's):
+
+```
+$ sudo nft list tables
+table ip kube-proxy
+table ip6 kube-proxy
+table ip filter
+table ip nat
+$ sudo nft list table ip filter | grep -oE 'chain KUBE-[A-Z0-9-]+' | sed -E 's/(NWPLCY|POD-FW)-[A-Z0-9]+/\1-…/' | sort | uniq -c
+# Warning: table ip filter is managed by iptables-nft, do not touch!
+      6 chain KUBE-NWPLCY-…
+      3 chain KUBE-POD-FW-…
+      1 chain KUBE-ROUTER-FORWARD
+      1 chain KUBE-ROUTER-INPUT
+      1 chain KUBE-ROUTER-OUTPUT
+```
+
+<Aside type="note" title="The network, by layer">
+
+| Question | Answered by | On this cluster |
+|---|---|---|
+| Does a pod get an address? | CNI plugin, per pod | kube-router's `bridge` config, the node's /24 |
+| Can it reach a pod on another node? | routes between nodes | kube-router, BGP (was: `pod-routes`) |
+| Can it reach the internet? | masquerade on the way out | kube-router (was: no) |
+| What's behind a Service IP? | kube-proxy | nftables maps: ClusterIP, NodePort |
+| What's `shop`'s address? | CoreDNS | `shop.default.svc.cluster.local`, via the pod's `resolv.conf` |
+| May this connection happen? | NetworkPolicy, enforced by the CNI plugin | kube-router's iptables rules; without a plugin that enforces them, policies do nothing |
+
+</Aside>
+
+## 📖 Primary source
+
+Kubernetes docs, [*Network Policies*](https://kubernetes.io/docs/concepts/services-networking/network-policies/) (20 minutes): read "The two sorts of pod isolation" carefully, then the `namespaceSelector` and `podSelector` example. One rule has both in the same list entry, and another has them as two entries. Explain the difference, because S74 builds on it. Then CoreDNS's [*loop* plugin README](https://github.com/coredns/coredns/blob/master/plugin/loop/README.md) (5 minutes).
+
+## Hands-on
+
+<Steps>
+
+1. Hand the network to kube-router: stop `pod-routes` on the workers, remove S46's config, apply the manifest. If the init container fails, find the denial in `/var/log/audit/audit.log` before you fix it.
+
+2. Check BGP with `gobgp neighbor` and `gobgp global rib`, and see the learned route with `ip route`. Then clear the old bridge and recreate the pods.
+
+3. Install CoreDNS and watch it hit the loop. Fix the kubelet's `resolvConf`, then look up `shop`, `shop.default.svc.cluster.local`, and an external name.
+
+4. Add `log` to the Corefile and count the queries for an external name with and without a trailing dot. Then give `client` `dnsConfig: {options: [{name: ndots, value: "1"}]}` and count again. What still works by short name?
+
+5. Make the NodePort and the headless Service. Scale shop to 5: what changes in the headless lookup?
+
+6. Apply the four policies in order, testing after each one. Then write one more: `other` may reach `shop`, but only from the `default` namespace. Test it from a pod in a new namespace.
+
+7. Leave the policies in place, or delete them (`kubectl delete networkpolicy --all`) before S49. Your choice: S49's database will need its own.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you. (Your node's own search domain will show up in pods' `resolv.conf` and in DNS logs. It names your network provider; keep it out of anything you share.)
+
+## Check yourself
+
+<Quiz
+  question="You apply a NetworkPolicy, and nothing changes: all traffic still flows. Most likely?"
+  options={[
+    'Policies only take effect after the pods are recreated',
+    'The network plugin doesn\'t implement NetworkPolicy at all',
+    'The API server rejected it, but kubectl printed no error',
+  ]}
+  answer={1}
+>
+Policies are enforced by the CNI plugin. With one that doesn't implement them (like S46's plain bridge, or Flannel), the API server stores the object and nothing enforces it.
+</Quiz>
+
+<Quiz
+  question="CoreDNS crash-loops with 'Loop … detected'. On Fedora or Ubuntu nodes, the usual cause?"
+  options={[
+    'Two CoreDNS replicas forwarding queries to each other',
+    'The kube-dns Service has the wrong cluster IP address',
+    'Pods inherit nameserver 127.0.0.53, which is CoreDNS itself',
+  ]}
+  answer={2}
+>
+systemd-resolved puts `127.0.0.53` in `/etc/resolv.conf`, and CoreDNS's pod inherits it and forwards there, which inside its own network namespace is itself. Point the kubelet's `resolvConf` at `/run/systemd/resolve/resolv.conf`.
+</Quiz>
+
+<Quiz
+  question="An egress policy allows a pod to reach app=api on 8080. Calls to http://api fail. Why?"
+  options={[
+    'Egress to CoreDNS on port 53 isn\'t allowed, so lookups fail',
+    'Egress rules can only allow traffic to Service addresses',
+    'The api pods also need an ingress policy for the pod',
+  ]}
+  answer={0}
+>
+Once a pod is isolated for egress, everything not allowed is blocked, including DNS. The name never resolves (`bad address`). Add a rule for port 53 to the kube-dns pods.
+</Quiz>
+
+<Quiz
+  question="With ndots:5, a pod connects to api.example.com. How many names does the resolver try?"
+  options={[
+    'One: api.example.com, because it already has dots in it',
+    'The search domains first, then api.example.com itself',
+    'Only the search domains, unless one of them is .com',
+  ]}
+  answer={1}
+>
+Two dots is fewer than 5, so each search domain is appended and tried first (three cluster ones, plus any from the node), each for A and AAAA, and only then the name as given. A trailing dot (`api.example.com.`) skips all that.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s48-teachback" prompt="Explain to a teammate, in 5–6 sentences, what happens between `wget http://shop` in one pod and the request arriving at a shop pod on another node, naming each component; and what a deny-all ingress policy changes." revealLabel="Compare with a model answer">
+*Model answer:* The pod's resolver reads the `resolv.conf` the kubelet wrote, tries `shop.default.svc.cluster.local` first because of the search list, and asks CoreDNS at 10.32.0.10. CoreDNS, which watches Services through the API server, answers with the Service's ClusterIP. The pod connects to that IP; on its own node, kube-proxy's nftables rules DNAT the packet to one of the shop pods' addresses. If that pod is on another node, the route kube-router learned over BGP sends the packet there, and that node's bridge delivers it, with the client pod's real address as the source. With a deny-all ingress policy in the namespace, kube-router's firewall on the receiving node rejects the connection unless another policy allows it, for example by the client's labels; DNS and the kubelet's probes still need to keep working.
+</Think>
+
+**Next:** S49, state on Kubernetes: volumes, PersistentVolumes and the CSI, StatefulSets with stable names (the headless Service again), and whether Dristi's Postgres should live in the cluster at all.
