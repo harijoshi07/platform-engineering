@@ -1,0 +1,103 @@
+---
+title: 'Sheet · Infrastructure as code'
+description: "Phase 6 on one page: the plan/apply loop, plan symbols and what forces a replacement, state and its S3 backend with locking and encryption, import/moved/removed, modules and environments, the CI workflow, and the three levels of checks."
+sidebar:
+  label: 'Sheet · IaC'
+  order: 43
+---
+
+From sessions [S35](../s35-why-code/) to [S41](../s41-testing-and-policy/). Lab: OpenTofu 1.13, hashicorp/aws 6.x, Moto 5.2 as the AWS stand-in, act 0.2, trivy, conftest 0.71.
+
+## The loop (S35, S36)
+
+Code says what should exist. `plan` reads every managed object back from the cloud (refresh), compares, and lists the difference; `apply` makes it and records each object's ID in state. Idempotent: run it twice and the second does nothing.
+
+```bash
+tofu init                    # providers → .terraform/, versions+hashes → .terraform.lock.hcl (commit it)
+tofu fmt -check && tofu validate
+tofu plan -out=tfplan        # save what you reviewed
+tofu apply tfplan            # apply exactly that; refused as stale if the state moved on
+```
+
+| Plan symbol | Meaning | Look for |
+|---|---|---|
+| `+` | create | an unexpected create during import: you're about to duplicate something |
+| `~` | update in place | usually safe |
+| `-/+` | replace (`# forces replacement`) | instance, group, database: downtime or data loss. Find the attribute that forces it |
+| `-` | destroy (`because … not in configuration`) | anything at all, in an import |
+
+Changes travel along references: replacing a security group replaced its 4 rules and updated the instance. A plan only covers what's in state: a rule added by hand next to separately managed rules is invisible.
+
+## State (S37)
+
+- Maps each address (`module.server.aws_instance.dristi`) to a real ID, with every attribute, **including secrets in plain text**. `sensitive` only hides values in the terminal. Never in git (`*.tfstate*` in `.gitignore`).
+- Lost state means a plan to create everything again: orphans, new passwords, name conflicts.
+- Repairs: `tofu state list | show | mv | rm`. Never edit the JSON.
+
+```hcl
+terraform {
+  backend "s3" {
+    bucket       = "…-tofu-state"   # versioning on; public access blocked; few readers
+    key          = "prod/terraform.tfstate"
+    region       = "ap-south-1"
+    use_lockfile = true             # writes KEY.tflock; a second writer gets 412 and stops
+  }
+  encryption {
+    key_provider "pbkdf2" "main" { passphrase = var.state_passphrase } # ≥16 chars, from env/secrets
+    method "aes_gcm" "main" { keys = key_provider.pbkdf2.main }
+    state { method = method.aes_gcm.main }   # add a fallback "unencrypted" method only while migrating
+    plan  { method = method.aes_gcm.main }
+  }
+}
+```
+
+Moving to a backend: `tofu init -migrate-state`. After enabling encryption, delete the bucket's old plain-text versions. A stuck lock: `tofu force-unlock ID`, only when sure its holder is dead.
+
+## Changing addresses and ownership (S36, S38, S39)
+
+| Block | Does | Use for |
+|---|---|---|
+| `import { to = ADDR, id = "…" }` | adopts an existing object | clicked resources; done when the plan adds and destroys nothing |
+| `moved { from = A, to = B }` | renames in state | refactors, moving into a module (8 moves, 0 changes) |
+| `removed { from = A; lifecycle { destroy = false } }` | forgets without deleting | handing a resource to another configuration |
+| `lifecycle { prevent_destroy = true }` | refuses any plan that destroys it | backups, the address DNS points at |
+
+Import order: inventory with the CLI (follow links from what you know; untagged things hide), import blocks, change the **code** to match reality, plan until 0 add / 0 destroy, apply, delete the blocks. `tofu plan -generate-config-out=f.tf` writes a first draft: remove defaults, computed values (`tags_all`), nulls and conflicts.
+
+## Modules and environments (S39)
+
+```text
+modules/server/   variables (with validation) → resources → outputs; declares providers, never configures them
+envs/staging/     module "server" { source = "git::https://…/modules.git//server?ref=v1.1.0"  name = "dristi-staging" … }
+envs/prod/        same module, its own ref, inputs, backend key, and (for real) AWS account
+```
+
+- One directory and one state per environment: blast radius of one. Workspaces share code, backend and credentials: not for environments.
+- Pin modules by **tag**; release to staging first, promote with a one-line `ref` change.
+- A module source must be reachable from CI: no `file://`.
+- Split what must survive (backups, Elastic IP, IAM) from what can be rebuilt (the server), in separate configurations.
+
+## CI (S40)
+
+| When | Job | Key points |
+|---|---|---|
+| pull request | plan, per environment | `-input=false`, `-lock-timeout`, `shell: bash` (pipefail), summary for the reviewer, plan as artifact |
+| merge | plan → apply staging → apply prod | apply the **saved** plan; `environment: prod` with required reviewers; `concurrency` per environment |
+| nightly | drift | `plan -detailed-exitcode -lock=false`: 0 none, 1 error, **2 changes** → fails |
+
+Credentials: OIDC (`id-token: write`, `configure-aws-credentials`), no stored keys. Plan role reads (and writes the lock); apply roles trusted only for their environment. Plan files hold secrets: encrypt them, keep retention short.
+
+## Checks (S41)
+
+| Level | Tool | Catches | When |
+|---|---|---|---|
+| unit test | `tofu test`, `mock_provider`, `command = plan` | the module's own promises (names, IMDSv2, validation via `expect_failures`) | every commit, ~3 s |
+| apply test | `tofu test`, real provider, `command = apply` | what the cloud accepts; destroys after | before a module release |
+| built-in checks | `trivy config` | known mistakes (AWS-0028 IMDSv2, -0104 egress, -0131 root disk) | every PR; accept with `#trivy:ignore:ID` and a reason |
+| policy | `conftest test -p policy plan.json` on `tofu show -json` | your rules, on every resource in the plan, from any file | every PR; start rules as `warn`, then `deny` |
+
+In tests, `try(x[0].y, default)` so a missing block fails the assertion instead of erroring. None of these see console changes: that's the drift job, plus account-level rules.
+
+## Rebuild (S42)
+
+Persistent configuration first (`prevent_destroy`), server finds the IP by tag (`data "aws_eip"`). Rebuild = make replacement-forcing fixes now, `destroy` server, `apply` server, run the first-boot steps, restore the backup, check DNS still points at the kept IP.

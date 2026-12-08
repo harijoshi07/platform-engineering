@@ -1,0 +1,261 @@
+---
+title: 'S42 · Review #6 and the rebuild gate'
+description: "A cumulative check of sessions 35 to 41 from memory, mixed questions, a teach-back of Dristi's infrastructure as code from click to CI, and the phase 6 gate: bring a clicked account under code, split what must survive from what can be rebuilt, and destroy and recreate the server without losing the address or the backups. In the lab first, then for Dristi."
+sidebar:
+  label: 'S42 · Review #6 + gate'
+  order: 42
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: review ≈1 h · the gate in its own sittings (expect 4–8 h)">
+**recall without notes** → **mixed questions** → **teach-back and retro** → **the rebuild gate**. Win: you rebuild Dristi's server from code, keeping its address and its backups. In the lab, 15 checks pass after a destroy and an apply. For real, Dristi is live again within the hour. The [IaC sheet](../sheet-iac/) is the one page to keep.
+</Aside>
+
+<Aside type="note" title="How review works">
+Same as [S34](../../p05-delivery/s34-review-5/): do the recall boxes **before** opening any session or the sheet, then check, and reread only what you got wrong.
+</Aside>
+
+## Part 1 · Recall, from memory
+
+<Think id="pf-s42-recall-script" prompt="S35: what made apply.sh idempotent, which drift could it fix and which only report, and which two edits did it get wrong?" revealLabel="Check">
+It compared what should exist (`desired.json`) with what does and acted only on differences, so a second run did nothing. It closed a port opened by hand and reattached the Elastic IP, but only reported the instance type, because changing it needs a stop. Renaming the server planned a new one and left the old running, and removing the IP planned an IP called `null`: with no record of what it created, it couldn't delete anything.
+</Think>
+
+<Think id="pf-s42-recall-tofu" prompt="S36: what does tofu init do, what is a resource address, which change to the security group forced a replacement, and what couldn't OpenTofu see?" revealLabel="Check">
+`init` downloads the providers and records their versions and hashes in `.terraform.lock.hcl`. An address is `TYPE.NAME`; references between resources form the graph. Changing the group's description forced a replacement (5 to add, 1 to change, 5 to destroy). A `moved` block made a rename cost nothing. A rule added by hand to a group managed with separate rule resources was invisible to the plan.
+</Think>
+
+<Think id="pf-s42-recall-state" prompt="S37: what's in the state that makes it sensitive, what happened when it was lost, and the three things that protect it in S3?" revealLabel="Check">
+Every attribute of every resource, including the generated password in plain text. Losing it made the plan create all 9 resources again, and the apply made a new password and an orphan Elastic IP before AWS refused the duplicate group. In S3: versioning (restore an old copy), `use_lockfile` (a second plan got `412 PreconditionFailed` while an apply held the lock), and OpenTofu's encryption with a passphrase, after which the old, unencrypted versions still had to be deleted by hand.
+</Think>
+
+<Think id="pf-s42-recall-import" prompt="S38: the first import plan against S36's code. What did it want to do, why, and what was the rule you took from it?" revealLabel="Check">
+8 to import, 5 to add, 2 to change, 5 to destroy, with "Warning: this will destroy the imported resource": the clicked group was named `launch-wizard-1`, and a name or description change forces a replacement. The rule: an import is done when the plan shows 0 to add and 0 to destroy; change the code to match reality first. Generated configuration was a draft that didn't even validate, and `removed` with `destroy = false` let go of the bucket without deleting it.
+</Think>
+
+<Think id="pf-s42-recall-modules" prompt="S39: how did production move into the module without changes, what kept staging from touching production, and how did a module change reach staging first?" revealLabel="Check">
+Eight `moved` blocks: the plan showed eight moves and nothing else, against 8 to add and 8 to destroy without them. Each environment has its own directory and its own state key, so its plans only see its own resources. The module lives in a git repository and each environment pins a tag (`?ref=v1.1.0`), so a release reaches staging first and production by a one-line pull request.
+</Think>
+
+<Think id="pf-s42-recall-ci" prompt="S40: the workflow's jobs and when each runs, why the apply job downloads a plan, and what -detailed-exitcode returns." revealLabel="Check">
+On pull requests, `plan` per environment (fmt, init, validate, plan to a file, a summary, upload). On merge, the same plan, then `apply-staging`, then `apply-prod` behind the `prod` environment's reviewers. The apply uses the saved plan, so it does exactly what was reviewed, or fails as "Saved plan is stale" if the state moved on. Nightly, `drift` runs `plan -detailed-exitcode`: 0 no changes, 1 error, 2 changes, which fails the job.
+</Think>
+
+<Think id="pf-s42-recall-policy" prompt="S41: the three levels of checks for infrastructure code, with one example of what each caught." revealLabel="Check">
+`tofu test`: mocked unit tests caught v1.0.0's missing IMDSv2 in about 3 seconds, and an apply test against Moto built and destroyed the server. trivy's built-in checks found AWS-0028 (IMDSv2) on v1.0.0, plus egress and root-disk findings that became decisions, one recorded with an inline ignore and a reason. conftest's policy on the plan JSON failed staging's "SSH from anywhere" rule, which the module's validation never saw.
+</Think>
+
+## Part 2 · Mixed questions
+
+<Quiz
+  question="You take over a clicked AWS account and run your new code's first apply. What must come before it?"
+  options={[
+    'A tofu destroy, so the code starts from an empty account',
+    'Import blocks, and a plan with nothing to add or destroy',
+    'A refresh-only apply, so the state picks up what exists',
+  ]}
+  answer={1}
+>
+With empty state, every resource in the code is new, so the apply creates duplicates or fails on names (S37, S38). Import first, adjust the code until the plan adds and destroys nothing, then apply.
+</Quiz>
+
+<Quiz
+  question="A teammate edits terraform.tfstate by hand to fix a wrong ID. What should they have used?"
+  options={[
+    'tofu state commands, or import, moved and removed blocks',
+    'A new lineage, by deleting the state and running apply',
+    'Nothing: hand edits are fine if the JSON stays valid',
+  ]}
+  answer={0}
+>
+`tofu state mv/rm` and the `import`, `moved` and `removed` blocks change the state with OpenTofu's checks, and the blocks are reviewed in a pull request. A hand edit can break the file or point an address at the wrong object, and a new state means re-importing everything.
+</Quiz>
+
+<Quiz
+  question="The nightly drift job is red for production. The plan shows an ingress rule's CIDR going back to one address. What now?"
+  options={[
+    'Re-run the drift job until it is green again',
+    'Apply at once, since the code is always right',
+    'Find out who changed it and why, then decide',
+  ]}
+  answer={2}
+>
+Drift is someone's change. Maybe it was a mistake (apply, and the code wins), maybe it fixed a real problem (put it in the code, by pull request). Either way, the code and reality agree again by the next night, and nobody re-runs it hoping it goes away.
+</Quiz>
+
+<Quiz
+  question="Why keep the Elastic IP and the backups bucket in a separate configuration from the server?"
+  options={[
+    'Because OpenTofu limits each configuration to five resources',
+    'So destroying or rebuilding the server can never remove them',
+    'Because S3 buckets and EC2 resources need different providers',
+  ]}
+  answer={1}
+>
+They must outlive any server: DNS points at the address, and the backups are what you restore from. In their own state, with `prevent_destroy`, no plan in the server's configuration can include them, and a destroy of the persistent configuration is refused.
+</Quiz>
+
+<Quiz
+  question="A pull request bumps production's module ref, and the plan shows the instance must be replaced. What does that mean?"
+  options={[
+    'A new instance from a blank image: downtime unless planned for',
+    'An in-place change that AWS applies with no restart at all',
+    'A plan display quirk: replacements are rare for instances',
+  ]}
+  answer={0}
+>
+A replacement destroys the old instance and creates a new one from the AMI. Everything set up on the old one by hand is gone, and there's a gap in service. Stop, and plan it: a window, a rehearsal, or a second server first.
+</Quiz>
+
+<Quiz
+  question="Which check would have stopped a rule opening SSH to the world added in an environment's own .tf file?"
+  options={[
+    'The module\'s validation block on its ssh_cidr input',
+    'The nightly drift job, with -detailed-exitcode on',
+    'The conftest policy run on the pull request\'s plan',
+  ]}
+  answer={2}
+>
+The validation only checks the module's input, and the drift job compares code with reality, where the code is now what's wrong. A policy over the plan JSON sees every resource the plan will leave in place, from any file.
+</Quiz>
+
+## Part 3 · Teach-back and retro
+
+<Think id="pf-s42-teachback" prompt="Explain to a new teammate how Dristi's AWS is managed after phase 6, from a change idea to production, using: import, state, backend, lock, encryption, module, environment, pull request, plan, apply, drift, policy." revealLabel="Compare with a model answer">
+*Model answer:* Everything in Dristi's AWS was imported into OpenTofu code, so nothing is changed by clicking anymore. The code is split into a persistent configuration (backups bucket, Elastic IP, IAM) and the server, which is a module used by staging and production, each with its own state. States live in a versioned S3 bucket, locked while anyone runs a plan or apply, and encrypted with a passphrase from our secrets. A change is a pull request: CI runs the module's tests, trivy and our conftest policy, and posts each environment's plan for the reviewer. On merge, the saved plans are applied, staging first, and production only after someone approves; a stale plan is refused. Every night a plan with `-detailed-exitcode` checks for drift, and any hand change gets a decision. Because the server is code, we can rebuild it from scratch, and the persistent configuration makes sure its address and the backups survive that.
+</Think>
+
+<Think id="pf-s42-retro" prompt="Retro, honestly: which phase 6 session was hardest, which hands-on did you skip, and which of Dristi's AWS resources are still not in code?" revealLabel="Done">
+Write it down, with the list. The last answer is the start of Gate B.
+</Think>
+
+## Part 4 · The rebuild gate
+
+The plan's gate for phase 6: **destroy and recreate all of Dristi's AWS from code, restore last night's backup, and be live again in under an hour.** As in S34, twice: Gate A in the lab, against a clicked account in Moto, until the check script passes. Gate B for real.
+
+### Gate A · The lab
+
+**Setup** (`~/s42`, given). It builds S38's clicked account in a fresh Moto, adds two nights of backups and the IAM user that writes them, makes an empty, versioned state bucket, and records the instance and Elastic IP it made, so the check can tell whether you rebuilt them:
+
+```bash title="setup.sh"
+#!/bin/bash
+# setup.sh: the gate's starting point. A fresh Moto with Dristi's AWS as clicked
+# (no code, no state), an empty state bucket, and two nights of backups.
+set -euo pipefail
+# shellcheck source=/dev/null
+. ~/s35/aws.env
+bash ~/s35/moto.sh
+aws s3api create-bucket --bucket gate-tofu-state --create-bucket-configuration LocationConstraint=ap-south-1 >/dev/null
+aws s3api put-bucket-versioning --bucket gate-tofu-state --versioning-configuration Status=Enabled
+bash ~/s38/clicks.sh # S38's account: launch-wizard-1, instance, untagged EIP, dristi-backups-lab
+for night in 2026-12-06 2026-12-07; do
+  printf 'pg_dump of dristi, %s\n' "$night" | gzip -n > /tmp/backup.sql.gz
+  aws s3 cp /tmp/backup.sql.gz "s3://dristi-backups-lab/backups/$night.sql.gz" --quiet
+done
+rm /tmp/backup.sql.gz
+aws iam create-user --user-name dristi-backup >/dev/null
+aws iam put-user-policy --user-name dristi-backup --policy-name backup-write --policy-document '{
+  "Version": "2012-10-17",
+  "Statement": [{"Effect": "Allow", "Action": ["s3:PutObject"],
+                 "Resource": "arn:aws:s3:::dristi-backups-lab/backups/*"}]}'
+mkdir -p ~/s42
+aws ec2 describe-instances --filters Name=tag:Name,Values=dristi Name=instance-state-name,Values=running \
+  --query 'Reservations[0].Instances[0].InstanceId' --output text > ~/s42/.orig-instance
+aws ec2 describe-addresses --query 'Addresses[0].AllocationId' --output text > ~/s42/.orig-eip
+echo "setup: clicked account ready"
+```
+
+**The check.** Run it with your configuration directories as arguments. It passes only when the end state is right:
+
+```bash title="check.sh"
+#!/bin/bash
+# check.sh DIR...: the gate's pass conditions, for the configuration directories given
+# (e.g. check.sh persistent server). Prints PASS/FAIL per condition; exit 1 if any fail.
+# shellcheck source=/dev/null
+. ~/s35/aws.env
+fails=0
+ok()  { printf 'PASS  %s\n' "$1"; }
+bad() { printf 'FAIL  %s\n' "$1"; fails=$((fails + 1)); }
+is()  { if eval "$2" >/dev/null 2>&1; then ok "$1"; else bad "$1"; fi; }
+q() { aws "$@" --output text 2>/dev/null; }
+
+# 1. Every configuration: no changes, state in S3, encrypted.
+for d in "$@"; do
+  ( cd "$d" && tofu plan -no-color -input=false -detailed-exitcode >/dev/null 2>&1 )
+  case $? in 0) ok "$d: plan shows no changes" ;; 2) bad "$d: plan shows changes" ;; *) bad "$d: plan fails" ;; esac
+done
+# shellcheck disable=SC2016 # backticks are JMESPath, not shell
+keys=$(q s3api list-objects-v2 --bucket gate-tofu-state --query 'Contents[?ends_with(Key, `.tfstate`)].Key')
+n=0
+for k in $keys; do
+  n=$((n + 1))
+  is "state $k is encrypted" "aws s3 cp s3://gate-tofu-state/$k - | jq -e 'has(\"encrypted_data\")'"
+done
+is "at least two states in gate-tofu-state ($n)" "[ $n -ge 2 ]"
+
+# 2. The server was recreated, not just imported.
+inst=$(q ec2 describe-instances --filters Name=tag:Name,Values=dristi Name=instance-state-name,Values=running --query 'Reservations[].Instances[].InstanceId')
+is "exactly one running instance named dristi" "[ $(wc -w <<<"$inst") -eq 1 ]"
+is "it is a new instance (destroyed and recreated)" "[ -n '$inst' ] && [ '$inst' != '$(cat ~/s42/.orig-instance)' ]"
+is "t4g.small, IMDSv2 required" "[ \"\$(q ec2 describe-instances --instance-ids $inst --query 'Reservations[0].Instances[0].[InstanceType,MetadataOptions.HttpTokens]')\" = \"$(printf 't4g.small\trequired')\" ]"
+
+# 3. Its firewall: 80 and 443 from anywhere, 22 from one address, nothing else in.
+sg=$(q ec2 describe-instances --instance-ids "$inst" --query 'Reservations[0].Instances[0].SecurityGroups[0].GroupId')
+rules=$(q ec2 describe-security-group-rules --filters Name=group-id,Values="$sg" --query 'SecurityGroupRules[?!IsEgress].[FromPort,CidrIpv4]' | sort -n | tr '\t\n' ' ,')
+is "ingress is exactly 22/one address, 80 and 443/world ($rules)" "[ '$rules' = '22 203.0.113.10/32,80 0.0.0.0/0,443 0.0.0.0/0,' ]"
+
+# 4. Kept, not recreated: the same Elastic IP (DNS points at it), now on the new instance.
+eip=$(q ec2 describe-addresses --allocation-ids "$(cat ~/s42/.orig-eip)" --query 'Addresses[0].InstanceId')
+is "the original Elastic IP survived and is attached to the new instance" "[ -n '$inst' ] && [ '$eip' = '$inst' ]"
+is "exactly one Elastic IP in the account (no orphans)" "[ \$(q ec2 describe-addresses --query 'length(Addresses)') -eq 1 ]"
+
+# 5. The backups survived, and the backup user can still write them.
+is "both backups are in the bucket" "[ \$(q s3api list-objects-v2 --bucket dristi-backups-lab --prefix backups/ --query 'length(Contents)') -eq 2 ]"
+is "last night's backup restores (gunzip reads it)" "aws s3 cp s3://dristi-backups-lab/backups/2026-12-07.sql.gz - | gunzip | grep -q 2026-12-07"
+is "versioning is on" "[ \"\$(q s3api get-bucket-versioning --bucket dristi-backups-lab --query Status)\" = Enabled ]"
+is "user dristi-backup has its policy" "aws iam get-user-policy --user-name dristi-backup --policy-name backup-write"
+
+echo "$fails failed"
+[ "$fails" -eq 0 ]
+```
+
+Straight after `setup.sh`, before you've written anything:
+
+```
+$ bash setup.sh
+setup: clicked account ready
+$ bash check.sh 2>&1 | tail -1
+4 failed
+```
+
+**The task.** In `~/s42/work`:
+
+1. **Two configurations.** `persistent` for what must survive any rebuild: the backups bucket (with versioning and public access block), the Elastic IP, and the IAM user with its policy. `server` for what can be rebuilt: the security group and rules, the instance, and the IP's association. The server finds the IP without managing it (a `data` source, by a tag the persistent configuration sets).
+2. **State** in `gate-tofu-state`, one key per configuration, with `use_lockfile` and encryption from the first write. The passphrase lives in a file outside the directory, mode 600.
+3. **Import** everything (S38). Record each configuration's import plan line: 0 to add and 0 to destroy. Changes in place are allowed when they're improvements you can defend (IMDSv2 on, a `Name` tag).
+4. **Protect** what must survive: `prevent_destroy` on the bucket and the Elastic IP. Show that `tofu plan -destroy` in `persistent` is refused.
+5. **Rebuild.** First make the improvements that need a replacement anyway, since the instance is about to be replaced: trivy's AWS-0131, `root_block_device { encrypted = true }` (Moto also needs `volume_size = 8` there). Then `tofu destroy` the server configuration and `tofu apply` it. Time the whole rebuild.
+6. **Check.** `bash check.sh persistent server` must print `0 failed`. Also: `trivy config --severity HIGH,CRITICAL` is clean on the server (accepted findings ignored with a reason; delete any `plan.json` there first, since trivy scans those too and your ignore comments aren't in them), S41's conftest policy has no failures on the server's plan, and `shellcheck` is clean on any script you wrote.
+
+**Pass when** check.sh shows 0 failed after a rebuild, and your notes have both import plan lines, the refused destroy and the rebuild time. My reference solution rebuilt the server in 46 seconds of Moto time and passed all 15 checks, with trivy clean. A real instance takes minutes to boot, which is what the hour in Gate B is for.
+
+Two hints, if you're stuck. The persistent configuration has to be applied before the server's plan can find the IP by its tag. And if you import the three ingress rules with `for_each`, the import addresses are `aws_vpc_security_group_ingress_rule.web["http"]` and so on.
+
+### Gate B · Dristi
+
+The same split, on the real account, with the real data. This one has real downtime, so do it at a quiet hour, announced, with the old way written down beside you.
+
+1. **Code for everything.** Your S35 list and the S42 retro: every resource from Dristi lessons 4 to 12 (instance, Elastic IP, security group, backups bucket, IAM users, roles and policies) imported into `persistent` and `server` configurations, with plans that add and destroy nothing. State in S3, locked and encrypted, and the passphrase in your password manager.
+2. **The server from nothing.** A new instance starts blank. Everything the Dristi lessons did on the server by hand (packages, the container engine, Compose and Caddy files, the app's environment) has to happen again. Write it down as numbered steps, or as a `user_data` script the instance runs on first boot. Secrets don't go in `user_data`, which anyone who can read the instance's settings can read: copy `.env` across by hand for now (phase 11 does this properly).
+3. **Rehearse.** First build a second server from the code beside the real one (a different `Name`, no Elastic IP association), run the steps, restore last night's backup into it, and check Dristi works on its own address. Time it, then destroy it.
+4. **For real.** Take a fresh backup and keep it off the server. Then destroy the server configuration, apply it, run the steps, restore the backup, and time from the destroy until `https://<you>.duckdns.org` serves Dristi again. The Elastic IP never moved, so DNS needs no change.
+5. **Commit** the configurations, the steps, and the times, in the repository where the next person will see them.
+
+Pass when Dristi is live again within the hour, with last night's data, on the same address, and a plan in both configurations shows no changes. That's the phase 6 milestone: Dristi's AWS is code, and losing the server is an hour's work, not a disaster.
+
+*Optional certification, from the [plan](../../../road/plan/): HashiCorp Terraform Associate. OpenTofu is a fork, so phase 6 covers most of it; the exam asks about Terraform's own names and its cloud service.*
+
+**Next:** Phase 7, Kubernetes from first principles. S43 starts with the idea under all of it, desired state: a reconcile loop in Go that keeps N processes running, like OpenTofu's plan and apply, but forever.
