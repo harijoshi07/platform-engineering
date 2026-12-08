@@ -1,0 +1,312 @@
+---
+title: 'S52 · Review #7 and the node gate'
+description: "A cumulative check of sessions 43 to 51 from memory, mixed questions, a teach-back of a request's path through the cluster you built, and the phase 7 gate: two apps behind the gateway, a node drained and then killed under load, every failed request counted and every component's part explained. In the lab first, then with Dristi and the wallet."
+sidebar:
+  label: 'S52 · Review #7 + gate'
+  order: 52
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: review ≈1 h · the gate in its own sittings (expect 3–6 h)">
+**recall without notes** → **mixed questions** → **teach-back and retro** → **the node gate**. Win: a worker drained under load with 0 failed requests, then powered off, with a timeline that says to the second what each part of the cluster did about it. The [Kubernetes sheet](../sheet-kubernetes/) is the one page to keep.
+</Aside>
+
+<Aside type="note" title="How review works">
+Same as [S42](../../p06-iac/s42-review-6/): do the recall boxes **before** opening any session or the sheet, then check, and reread only what you got wrong.
+</Aside>
+
+## Part 1 · Recall, from memory
+
+<Think id="pf-s52-recall-loop" prompt="S43: what did your reconcile loop read, what did it observe and how, and why did killing the loop itself not lose anything?" revealLabel="Check">
+It read the desired count and command from a spec file, observed the running copies from `/proc` (found by a label in their environment, `KEEPER=<name>`, not by memory), and started or stopped the difference every second, with exponential backoff for a command that kept failing. It's level-triggered: it acts on what is, not on events, so a restarted loop finds the same processes and carries on. ([S43](../s43-desired-state/))
+</Think>
+
+<Think id="pf-s52-recall-arch" prompt="S44: kubectl create deployment, then a running container. Name each component in order and what it writes." revealLabel="Check">
+The API server validates the Deployment and stores it in etcd. The deployment controller writes a ReplicaSet; the ReplicaSet controller writes Pods with no node. The scheduler writes a node into each Pod (a binding). That node's kubelet has containerd start the containers and writes the Pod's status. Everyone talks only to the API server. ([S44](../s44-architecture/))
+</Think>
+
+<Think id="pf-s52-recall-pki" prompt="S45: how does the API server know who a client is, what happens with a certificate from another CA, and which one file hands over the whole cluster?" revealLabel="Check">
+A client certificate signed by the cluster CA: CN is the user, O the group. A certificate from another CA gets 401; a known user with no rule gets 403 from RBAC (or the Node authorizer for kubelets). `ca.key`: with it anyone can sign a `system:masters` certificate, and there's no revocation. ([S45](../s45-the-hard-way-1/))
+</Think>
+
+<Think id="pf-s52-recall-worker" prompt="S46: on a worker, what makes a pod's IP and how does a packet to a Service IP reach a pod on the other node?" revealLabel="Check">
+containerd runs the CNI plugin, which makes a veth pair onto the node's bridge and gives the pod an address from the node's /24. kube-proxy's nftables rules DNAT the Service IP to one pod's IP; if that pod is on the other node, a route to that node's /24 carries it there, with no NAT on the way. (S48 replaced the hand-made routes with kube-router's BGP.) ([S46](../s46-the-hard-way-2/))
+</Think>
+
+<Think id="pf-s52-recall-probes" prompt="S47: what does a failing readiness probe do, what does a failing liveness probe do, and what does a memory limit do that a request doesn't?" revealLabel="Check">
+Readiness: the pod leaves the Service's endpoints and gets no traffic, but keeps running. Liveness: the kubelet restarts the container (with a startup probe holding liveness off until the app is up). A request is what the scheduler counts to place the pod; a limit is enforced by the cgroup, so going over the memory limit is an OOM kill. ([S47](../s47-workloads/))
+</Think>
+
+<Think id="pf-s52-recall-net" prompt="S48: why did CoreDNS loop, what does ndots:5 cost for a name like api.example.com, and which egress rule do people forget?" revealLabel="Check">
+The node's resolv.conf pointed at systemd-resolved's stub, 127.0.0.53, which inside the CoreDNS pod is CoreDNS itself; the fix was giving the kubelet the real upstream file. With fewer than 5 dots, a name is tried with every search domain first, so each lookup costs several extra queries (a trailing dot skips them). A default-deny egress policy must still allow DNS to CoreDNS, or every name lookup fails. ([S48](../s48-cluster-networking/))
+</Think>
+
+<Think id="pf-s52-recall-state" prompt="S49: what does a StatefulSet give a pod that a Deployment doesn't, what doesn't it give, and where did Dristi's Postgres end up?" revealLabel="Check">
+A stable name (`pg-0`), a DNS name through a headless Service, ordered start, and its own claim that follows it. Not replication, backups or failover: those are the database's or an operator's job. And a pod that restarts gets a new IP, so clients must re-resolve. Dristi's Postgres stays off the cluster. ([S49](../s49-state-on-kubernetes/))
+</Think>
+
+<Think id="pf-s52-recall-gateway" prompt="S50: the three Gateway API objects and who owns each, why the first request gave 502, and why cert-manager's webhook couldn't be reached." revealLabel="Check">
+GatewayClass (which controller), Gateway (listeners, certificates, which namespaces may attach: the platform team), HTTPRoute (hosts, paths, weights: the app team). The 502 was S48's default-deny policy dropping Traefik's connections to the shop pods. The API server on k-cp dialed the webhook's ClusterIP, and k-cp has no kube-proxy; `--enable-aggregator-routing=true` made it dial the pod IP. ([S50](../s50-getting-traffic-in/))
+</Think>
+
+<Think id="pf-s52-recall-pack" prompt="S51: how does each of Kustomize and Helm make a config change roll the pods, and what did the Service called dristi put into Dristi's pods?" revealLabel="Check">
+Kustomize generates the ConfigMap with a content hash in its name, so the reference in the pod template changes. A Helm chart puts a checksum of the ConfigMap in a pod annotation. The Service `dristi` added service-link variables (`DRISTI_PORT`, `DRISTI_SERVICE_HOST`, …), which Spring reads as `dristi.*` settings; chart 0.1.1 turned them off. ([S51](../s51-packaging/))
+</Think>
+
+## Part 2 · Mixed questions
+
+<Quiz
+  question="The controller manager is stopped. You scale a Deployment from 2 to 4. What happens?"
+  options={[
+    'The scheduler starts two new pods on the least busy node',
+    'The spec says 4 and nothing changes until it is back',
+    'The API server refuses the change while a component is down',
+  ]}
+  answer={1}
+>
+The API server stores the new spec, but making ReplicaSets and Pods is the controllers' job. Level-triggered: when the controller manager comes back, it sees 4 wanted, 2 there, and acts.
+</Quiz>
+
+<Quiz
+  question="A pod is Running but not Ready. Which of these is true?"
+  options={[
+    'It is not in the endpoints, so its Service sends it nothing',
+    'The kubelet will restart it after the failure threshold',
+    'The scheduler will move it to a node with more capacity',
+  ]}
+  answer={0}
+>
+Readiness only controls traffic. Restarts are liveness's job, and the scheduler never moves a running pod.
+</Quiz>
+
+<Quiz
+  question="A new namespace has default-deny egress and one rule allowing the database. Every request now fails. The likely cause:"
+  options={[
+    'The database rule needs the pod CIDR and not a label',
+    'Egress policies also block the replies from the database',
+    'DNS lookups to CoreDNS are denied, so no name resolves',
+  ]}
+  answer={2}
+>
+Policies are stateful (replies are allowed), but every name lookup is itself egress, to CoreDNS on port 53. Allow it explicitly, as S48 did.
+</Quiz>
+
+<Quiz
+  question="Your app's Deployment has 2 replicas and no PodDisruptionBudget. A node drain can:"
+  options={[
+    'Evict both at once if both happen to run on that node',
+    'Evict only one, since drains always keep one replica',
+    'Never evict them, as drains only move DaemonSet pods',
+  ]}
+  answer={0}
+>
+Without a PDB, a drain evicts everything on the node that it can. Two replicas on one node means zero for a while. A PDB, and a spread over nodes, are what make "2 replicas" mean "always at least 1".
+</Quiz>
+
+<Quiz
+  question="Traefik serves a 502 for one host and a 404 for another. What do they say?"
+  options={[
+    '404: the route is broken; 502: the gateway is overloaded',
+    '404: no route claims the host; 502: no backend answered',
+    'Both: the Gateway listener is not Programmed for them',
+  ]}
+  answer={1}
+>
+A 404 from the gateway means the listener is up and nothing matched. A 502 means a route matched and the proxy couldn't get an answer from the backend (a policy, a dead pod, a wrong port).
+</Quiz>
+
+<Quiz
+  question="You run helm rollback after a bad upgrade. What else must you do so the next deploy doesn't bring the bad version back?"
+  options={[
+    'Nothing: the rollback updates the values file in git',
+    'Delete the bad revision Secret so Helm cannot reuse it',
+    'Fix the source (values, chart) in git, as with undo',
+  ]}
+  answer={2}
+>
+Like `kubectl rollout undo`, a rollback changes the cluster, not your files. The next `helm upgrade` from the repository repeats the mistake unless the repository is fixed. Phase 8 makes git the only way in.
+</Quiz>
+
+## Part 3 · Teach-back and retro
+
+<Think id="pf-s52-teachback" prompt="Explain to a new teammate what happens to a request for https://shop.lab.test, and to the cluster, when the worker running half of everything loses power. Use: kubelet, lease, node controller, taint, endpoints, kube-proxy, gateway, eviction, scheduler, PodDisruptionBudget." revealLabel="Compare with a model answer">
+*Model answer:* Before, a request goes to a node's NodePort, where kube-proxy's rules pick a Traefik pod, which terminates TLS and proxies to a shop pod from the Service's endpoints. When a worker dies, nothing notices at once: its kubelet simply stops renewing its lease. Until the node controller decides the node is gone (54 s in this lab), kube-proxy and Traefik keep sending a share of traffic to pods on it, and those requests time out. Then the node is marked NotReady and gets a NoExecute taint, its pods are marked not ready, their endpoints are removed, and every proxy stops sending them traffic. Five minutes later (the default toleration) the pods are evicted, and the scheduler places replacements where the rules allow. A PodDisruptionBudget plays no part in a crash: it only limits voluntary evictions like a drain, which is why a drain, done in order, cost zero requests and the crash didn't.
+</Think>
+
+<Think id="pf-s52-retro" prompt="Retro, honestly: which phase 7 session was hardest, which hands-on did you skip, and what about the hand-built cluster would you not trust in production?" revealLabel="Done">
+Write it down. The last list is a good start for phase 10.
+</Think>
+
+## Part 4 · The node gate
+
+The plan's gate for phase 7: **Dristi and the wallet run on a cluster you built; drain and kill a node, and explain what every component did while traffic kept flowing.** As before, twice: Gate A in the lab with `shop` and S51's Dristi stand-in, Gate B with the real apps.
+
+### Gate A · The lab
+
+**The tools** (`~/s52`, given). A load generator with one client per app, about 10 requests a second each, through the gateway on k-w1's NodePorts, each request with a 1 s timeout:
+
+```bash title="loadgen.sh"
+#!/bin/bash
+# loadgen.sh SECONDS LOG: two clients, one per app, through the gateway on k-w1's NodePorts,
+# about 10 requests a second each. Each request logs "elapsed app result" (result: http code, 000 = no answer).
+dur=$1; log=$2; : > "$log"
+R="--resolve shop.lab.test:31443:192.168.104.3 --resolve dristi.lab.test:31080:192.168.104.3"
+hit() {  # hit NAME URL [curl options]
+  local name=$1 url=$2; shift 2
+  local start=$SECONDS
+  while (( SECONDS - start < dur )); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 $R "$@" "$url")
+    echo "$((SECONDS - start)) $name $code" >> "$log"
+    sleep 0.1
+  done
+}
+hit shop https://shop.lab.test:31443/ --cacert ~/s52/lab-ca.crt &
+hit dristi http://dristi.lab.test:31080/actuator/health/readiness &
+wait
+```
+
+A summary per app, and a timeline that prints a line whenever the nodes or the ready endpoints change:
+
+```bash title="summary.sh"
+#!/bin/bash
+# summary.sh LOG: per app, requests and failures, and the seconds in which failures happened.
+awk '{n[$2]++; if ($3 != 200) {f[$2]++; s[$2] = s[$2] " " $1}}
+     END {for (a in n) {printf "%-6s %4d requests, %3d failed", a, n[a], f[a]
+                        if (f[a]) {split(s[a], t, " "); printf ", from second %d to %d", t[1], t[length(t)]}
+                        print ""}}' "$1" | sort
+```
+
+```bash title="timeline.sh"
+#!/bin/bash
+# timeline.sh SECONDS: once a second, the nodes' Ready status and the ready endpoints of
+# traefik and shop. Prints a line only when something changed.
+start=$SECONDS; last=""
+while (( SECONDS - start < $1 )); do
+  nodes=$(kubectl get nodes --no-headers 2>/dev/null | awk '{printf "%s=%s ", substr($1,6), $2}')
+  ep() { kubectl get endpointslice -n "$1" -l kubernetes.io/service-name="$2" -o jsonpath='{range .items[*].endpoints[?(@.conditions.ready==true)]}{.nodeName}{"\n"}{end}' 2>/dev/null | sed 's/lima-//' | sort | uniq -c | awk '{printf "%s:%s ", $2, $1}'; }
+  now="$nodes| traefik ready: $(ep traefik traefik)| shop ready: $(ep default shop)"
+  [[ $now != "$last" ]] && printf '%3ds  %s\n' $((SECONDS - start)) "$now"
+  last=$now; sleep 1
+done
+```
+
+**The starting point.** The cluster as S50 and S51 left it, with `shop.lab.test` on HTTPS and `dristi.lab.test` on HTTP. A drain of k-w2 under load, before any changes (S50's lab CA copied into `~/s52`):
+
+```
+$ kubectl drain lima-k-w2 --ignore-daemonsets --delete-emptydir-data 2>&1 | grep -v -E '^(evicting|Warning)'
+node/lima-k-w2 cordoned
+pod/shop-5bc6588fc9-jmc2r evicted
+pod/shop-5bc6588fc9-ggd9g evicted
+pod/cert-manager-cainjector-b7d8cdb95-f7bjg evicted
+pod/cert-manager-webhook-58fc97f776-kmxfg evicted
+pod/traefik-6c6c5f9d98-tqgg6 evicted
+pod/coredns-54f5d9b4cd-7z2hh evicted
+node/lima-k-w2 drained
+$ bash summary.sh base.log
+dristi  376 requests,  35 failed, from second 11 to 28
+shop    362 requests,  36 failed, from second 11 to 28
+$ cat base.tl
+  0s  k-w1=Ready k-w2=Ready | traefik ready: k-w2:1 | shop ready: k-w1:1 k-w2:2 
+ 11s  k-w1=Ready k-w2=Ready,SchedulingDisabled | traefik ready: | shop ready: k-w1:1 
+ 16s  k-w1=Ready k-w2=Ready,SchedulingDisabled | traefik ready: | shop ready: k-w1:2 
+ 18s  k-w1=Ready k-w2=Ready,SchedulingDisabled | traefik ready: | shop ready: k-w1:3 
+ 28s  k-w1=Ready k-w2=Ready,SchedulingDisabled | traefik ready: k-w1:1 | shop ready: k-w1:3 
+```
+
+Both apps were down for 17 seconds. k-w2 ran the only Traefik pod, and the replacement on k-w1 took that long to be ready. Shop survived, barely: the drain evicted two of its three pods at once.
+
+**The task.**
+
+1. **Drain without loss.** Change the cluster so that `kubectl drain` of **either** worker, under `loadgen.sh`, gives **0 failed** requests for both apps. Changes as files, not as typing: patches for what you didn't install with Helm, a new Dristi chart version for Dristi.
+2. **Kill.** With the load running, power off a worker: `limactl stop -f k-w2` from the Mac (so k-w1's NodePorts, which the load generator uses, stay up). Keep `timeline.sh` running for at least 7 minutes.
+3. **Timeline.** From the summary, the timeline and the events (`kubectl get events -A --field-selector reason=NodeNotReady`, then `reason=TaintManagerEviction`), write down when each of these happened, in seconds after the kill: the first and last failed request, the node going NotReady, its endpoints removed, its pods evicted, the replacements scheduled. Next to each, which component did it.
+4. **Recover.** `limactl start k-w2`. The pods must spread over both nodes again without you deleting anything, and a fresh load run gives 0 failed.
+5. **Explain** what each of these did between the kill and the recovery: the kubelet, the node lease, the node lifecycle controller, the EndpointSlice controller, kube-proxy, Traefik, the scheduler, the PodDisruptionBudgets, CoreDNS.
+
+**Pass when** a drain of either worker loses no requests, failures after the kill stop when the node goes NotReady, the cluster heals after the restart without hand edits, and your timeline and explanation agree with the events.
+
+**My reference.** Three changes. PodDisruptionBudgets for Traefik, shop, Dristi and CoreDNS. Two Traefik replicas, and for each app a **topology spread** over `kubernetes.io/hostname`. And a native `preStop: {sleep: {seconds: 5}}`, so a pod keeps serving while every proxy forgets it (the S51 502). My first spread used `whenUnsatisfiable: ScheduleAnyway`, and the scheduler put both Traefik pods on k-w2 anyway; it's a preference that other scores can outweigh. With `DoNotSchedule`:
+
+```
+$ kubectl get pods -A -l 'app in (traefik,shop)' -o wide --no-headers | awk '{print $1, $2, $8}'; kubectl get pods -n dristi-lab -o wide --no-headers | awk '{print "dristi-lab", $1, $7}'
+default shop-b54d96688-b6rq8 lima-k-w2
+default shop-b54d96688-nltbn lima-k-w1
+default shop-b54d96688-sbdsv lima-k-w1
+traefik traefik-6cc69b58f9-84ssw lima-k-w2
+traefik traefik-6cc69b58f9-jd6b7 lima-k-w1
+dristi-lab dristi-85b66bb576-fshqf lima-k-w2
+dristi-lab dristi-85b66bb576-g7kww lima-k-w1
+```
+
+The same drain of k-w2, under load:
+
+```
+$ kubectl drain lima-k-w2 --ignore-daemonsets --delete-emptydir-data 2>&1 | grep -v -E '^(evicting|Warning)'
+node/lima-k-w2 cordoned
+pod/dristi-85b66bb576-fshqf evicted
+pod/traefik-6cc69b58f9-84ssw evicted
+pod/shop-b54d96688-b6rq8 evicted
+pod/coredns-54f5d9b4cd-vqt6k evicted
+node/lima-k-w2 drained
+$ bash summary.sh drain.log
+dristi  654 requests,   0 failed
+shop    635 requests,   0 failed
+$ cat drain.tl
+  0s  k-w1=Ready k-w2=Ready | traefik ready: k-w1:1 k-w2:1 | shop ready: k-w1:2 k-w2:1 
+ 11s  k-w1=Ready k-w2=Ready,SchedulingDisabled | traefik ready: k-w1:1 | shop ready: k-w1:2 
+$ kubectl get pods -A -l 'app in (traefik,shop)' -o wide --no-headers | awk '{print $2, $4, $8}'
+shop-b54d96688-h5wj2 Pending <none>
+shop-b54d96688-nltbn Running lima-k-w1
+shop-b54d96688-sbdsv Running lima-k-w1
+traefik-6cc69b58f9-chhfj Pending <none>
+traefik-6cc69b58f9-jd6b7 Running lima-k-w1
+$ kubectl uncordon lima-k-w2; sleep 20; kubectl get pods -A -l 'app in (traefik,shop)' -o wide --no-headers | awk '{print $2, $4, $8}'; kubectl get pods -n dristi-lab -o wide --no-headers | awk '{print $1, $3, $7}'
+node/lima-k-w2 uncordoned
+shop-b54d96688-h5wj2 Running lima-k-w2
+shop-b54d96688-nltbn Running lima-k-w1
+shop-b54d96688-sbdsv Running lima-k-w1
+traefik-6cc69b58f9-chhfj Running lima-k-w2
+traefik-6cc69b58f9-jd6b7 Running lima-k-w1
+dristi-85b66bb576-dms69 Running lima-k-w2
+dristi-85b66bb576-g7kww Running lima-k-w1
+```
+
+0 failed out of 1,289. The replacements stayed `Pending` while k-w2 was cordoned, because a second pod on k-w1 would break the spread, and went to k-w2 on their own when it was uncordoned. A PDB of "at least 1" with two pods means one serves while the other moves.
+
+The kill, k-w2 powered off at about second 20:
+
+```
+$ bash summary.sh kill.log
+dristi 3351 requests,  50 failed, from second 22 to 75
+shop   3271 requests,  51 failed, from second 22 to 154
+$ cat kill.tl
+  0s  k-w1=Ready k-w2=Ready | traefik ready: k-w1:1 k-w2:1 | shop ready: k-w1:2 k-w2:1 
+ 75s  k-w1=Ready k-w2=NotReady | traefik ready: k-w1:1 | shop ready: k-w1:2 
+```
+
+And from the events, in seconds after the kill: `NodeNotReady` for the node and all its pods at **+54 s**, `TaintManagerEviction` for its four app pods at **+354 s**. The 50 failures per app all fell between the kill and NotReady, except one shop request at second 154 that I can't explain from these logs. The evicted pods stayed `Terminating` (no kubelet left to confirm they stopped), and their replacements stayed `Pending`, including CoreDNS's, which has a required anti-affinity. After `limactl start k-w2` the node was Ready within seconds, everything was scheduled back, and a 15-second run had 0 failures.
+
+<Think id="pf-s52-gate-explain" prompt="Before you write your own: why did ~54 s pass before anything reacted, why were the failures timeouts rather than errors, why did nothing replace the pods for five minutes, and why didn't the PDBs help?" revealLabel="Check against mine">
+A dead node can't say it's dead. Its kubelet stops renewing its **lease**, and the node lifecycle controller in the controller manager waits a grace period before deciding (`--node-monitor-grace-period`, 50 s by default, checked every 5 s). Until then, kube-proxy on k-w1 kept sending a share of NodePort connections to the Traefik pod on k-w2, and Traefik kept sending a share of requests to pods on k-w2: packets to a powered-off machine get no answer at all, so each one waited out the 1 s timeout. When the controller set NotReady, it marked the node's pods not ready, the EndpointSlice controller removed them, and kube-proxy and Traefik stopped using them within the second. The node also got the `node.kubernetes.io/unreachable` NoExecute taint, which pods tolerate for 300 s by default, in case the node comes back; at 300 s the taint manager evicted them, and the scheduler couldn't place the replacements without breaking the spread. PDBs only limit **voluntary** evictions through the eviction API, like a drain; a crash asks no one.
+</Think>
+
+**Stretch.** Can you shorten the 54-second window, and what does each way cost? Two places to look: the controller manager's grace period (a shorter one marks healthy nodes dead during a long pause), and retries at the gateway (a failed attempt on a dead pod tried again on another). Measure; don't assume.
+
+### Gate B · Dristi and the wallet
+
+The same drill, with the real apps.
+
+1. **Images for Arm.** Dristi's image is amd64-only ([Dristi lesson 8](../../../lessons/0008-where-the-box-comes-from/)). Build it for arm64 (or both), and the wallet from the backend course too, and push them with immutable tags.
+2. **What stays outside.** Dristi's Postgres and Redis, and the wallet's database, run outside the cluster (S49): on k-cp with podman, as in S32, reached by address. For S3, S35's Moto. Each app's settings go into a Secret made from its env file with generated values (`openssl rand`), never typed into a terminal or a chat.
+3. **Install.** Dristi with your chart (with `gateway.sectionName: https` and a certificate for its name), the wallet with a chart or Kustomize base of your own. Both get the gate's changes: two replicas, spread, PDB, `preStop`.
+4. **Drill.** Point `loadgen.sh` at a real page of each app (Dristi's readiness endpoint, and one wallet endpoint that touches its database), then drain one worker and kill it, as in Gate A.
+5. **Write it up**: the numbers, the timeline, and the explanation, in the repository next to the charts.
+
+Pass when both apps keep answering through a drain with no failed requests, a killed worker costs only the requests until NotReady, and you can explain every line of the timeline to someone who wasn't there. That's the phase 7 milestone: Kubernetes is a set of loops you can reason about, on a cluster you made yourself.
+
+*Optional certification, from the [plan](../../../road/plan/): CKA (Certified Kubernetes Administrator). The hard way, troubleshooting and the drills cover most of it; it's a hands-on exam on kubeadm clusters, so practice `kubeadm` upgrades and etcd backups too.*
+
+**Next:** Phase 8, GitOps and progressive delivery. S53 starts from scratch, as S43 did: a cron job that applies a git repository to this cluster, and why that isn't enough.

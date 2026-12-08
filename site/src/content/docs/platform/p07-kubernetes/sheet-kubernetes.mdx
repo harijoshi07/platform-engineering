@@ -1,0 +1,109 @@
+---
+title: 'Sheet · Kubernetes'
+description: "Phase 7 on one page: the loops and who writes what, identities and the hand-built cluster's parts, probes, rollouts, requests, limits and QoS, CNI, Services, DNS and network policy, volumes and StatefulSets, the Gateway API and cert-manager, Kustomize and Helm, and what happens when a node is drained or dies."
+sidebar:
+  label: 'Sheet · Kubernetes'
+  order: 53
+---
+
+From sessions [S43](../s43-desired-state/) to [S52](../s52-review-7/). Lab: Kubernetes 1.37.2 built by hand on three Lima VMs (Fedora, arm64), etcd, containerd 2.4, runc 1.5, kube-router 2.12, CoreDNS 1.15, local-path-provisioner 0.0.38, Gateway API 1.7, Traefik 3.8, cert-manager 1.21, Helm 4.3, Kustomize 5.8.
+
+## The idea (S43, S44)
+
+A controller reads **desired** state, observes **actual** state, and acts on the difference, forever. Level-triggered: it reacts to what is, not to events, so a controller that was down just catches up. Everything is in the API server; etcd is its only database.
+
+| Step | Who | Writes |
+|---|---|---|
+| `kubectl apply` | API server (authn → authz → admission → etcd) | the Deployment |
+| | deployment controller | a ReplicaSet (named by a hash of the pod template) |
+| | ReplicaSet controller | Pods with no node |
+| | scheduler | a node into each Pod (binding), from **requests**, affinity, spread, taints |
+| | kubelet on that node | containers through containerd, and the Pod's status |
+| | EndpointSlice controller | ready Pod IPs of each Service |
+| | kube-proxy on every node | nftables rules: Service IP → a Pod IP |
+
+Control plane down: running containers keep running and restarting; nothing new is scheduled or replaced.
+
+## The cluster you built (S45, S46)
+
+- **Identity**: one CA; each component a client certificate, CN = user, O = group. Unknown CA → **401**, no rule → **403**. Kubelets via the Node authorizer, everyone else RBAC. `system:masters` skips RBAC. `ca.key` is the cluster.
+- **Control plane** (k-cp, systemd units): etcd on 127.0.0.1:2379, kube-apiserver, controller-manager, scheduler. No kubelet, no kube-proxy there: so the API server reaches webhooks by pod IP (`--enable-aggregator-routing=true`) and kubelets by `InternalIP`.
+- **Workers**: containerd (`SystemdCgroup = true`, `Type=notify`), kubelet (refuses swap; API server calls it on 10250 for `logs`/`exec`), kube-proxy (nftables mode). SELinux: containers run as `container_t`.
+- **Pod network**: each node a /24; a veth per pod onto the node's bridge; routes between nodes (by hand in S46, BGP by kube-router in S48). Pod to pod: no NAT.
+
+## Workloads (S47)
+
+| Probe | Failing means | Effect |
+|---|---|---|
+| startup | not up yet | holds off liveness and readiness |
+| readiness | don't send me traffic | out of the endpoints; keeps running |
+| liveness | I'm stuck | container restarted |
+
+- A PID 1 that ignores SIGTERM costs the whole grace period (30 s), then SIGKILL. `trap` it, or use a real init.
+- Rollout: new ReplicaSet up, old down, gated on readiness (`maxSurge`, `maxUnavailable`). Stuck: `ProgressDeadlineExceeded`. `kubectl rollout undo` goes back to the old ReplicaSet, and changes the cluster, not your files.
+- **Requests**: what the scheduler counts. **Limits**: what the cgroup enforces (memory → OOM kill, exit 137; CPU → throttled, `cpu.max`).
+
+| QoS | When | oom_score_adj |
+|---|---|---|
+| Guaranteed | every container: requests = limits, CPU and memory | -997 |
+| Burstable | some request or limit | between |
+| BestEffort | nothing set | 1000 |
+
+## Networking (S48)
+
+- **CNI**: the runtime calls a plugin to give the pod its interface and address. kube-router: routes by BGP, egress masquerade, network policy.
+- **Services**: ClusterIP (a virtual IP, kube-proxy rules), NodePort (a port 30000–32767 on every node), LoadBalancer (asks a cloud; `<pending>` without one), headless (`clusterIP: None`: DNS returns the pod IPs).
+- **DNS**: CoreDNS at the Service IP the kubelet writes into each pod's `resolv.conf`. `svc.ns.svc.cluster.local`. `ndots:5`: a name with fewer dots tries the search domains first (an external name cost 10 queries, with a trailing dot 2). CoreDNS forwarding to 127.0.0.53 loops: give the kubelet the real upstream `resolvConf`.
+- **NetworkPolicy**: once a pod is selected by a policy for a direction, only what's allowed gets through. Stateful (replies pass). A default-deny egress must allow DNS to CoreDNS.
+
+## State (S49)
+
+- `emptyDir`: lives with the pod (survives container restarts, not the pod).
+- PVC (what the app asks for) → StorageClass (a kind of storage and its provisioner) → PV (an actual volume). `WaitForFirstConsumer`: made where the pod lands. A local volume pins its pod to that node.
+- **StatefulSet**: stable names (`pg-0`), DNS through a headless Service, ordered start, a claim per pod kept on scale-down and delete. Not replication, backups or failover. New IP on restart: clients re-resolve.
+- Dristi's Postgres stays outside the cluster.
+
+## Traffic in (S50)
+
+| Object | Says | Owner |
+|---|---|---|
+| GatewayClass | which controller runs gateways of this kind | whoever installs it |
+| Gateway | listeners: port, protocol, hostname, certificate, which namespaces may attach | platform team |
+| HTTPRoute | hostnames, matches, filters (redirect), backends with **weights** | app team |
+
+- Ingress is frozen; ingress-nginx is retired. Weights and redirects in Ingress were controller annotations.
+- From the gateway: **404** no route matches, **502** a route matched and the backend didn't answer (policy, dead pod).
+- cert-manager: Issuer/ClusterIssuer (self-signed → CA, or ACME) + Certificate (names, Secret, `duration`, `renewBefore`) → a `kubernetes.io/tls` Secret, renewed and reissued if deleted. The gateway reloads it by itself.
+
+## Packaging (S51)
+
+| | Kustomize | Helm |
+|---|---|---|
+| Idea | patch plain YAML: base + overlay per environment | templates + values; installed as a release |
+| Config change rolls pods | generated ConfigMap with a hash suffix | `checksum/config` annotation in the pod template |
+| Commands | `kubectl kustomize DIR`, `kubectl diff -k`, `kubectl apply -k` | `helm lint`, `helm template`, `install`, `upgrade`, `history`, `rollback` |
+| History | git | release Secrets (`sh.helm.release.v1.NAME.vN`), values included |
+
+A chart worth installing: `required` for image tag and hostname, probes on the app's own health endpoints, non-root with a read-only root filesystem, secrets made outside the chart, `enableServiceLinks: false`.
+
+## A node goes away (S52)
+
+| | Drain (voluntary) | Power off (involuntary) |
+|---|---|---|
+| Who acts | `kubectl drain`: cordon, then the eviction API | node lifecycle controller, after the lease stops being renewed |
+| PDBs | respected | not consulted |
+| Endpoints | removed as each pod terminates | removed when the node goes NotReady (+54 s here; grace period 50 s) |
+| Pods | evicted at once, rescheduled | evicted after the 300 s `unreachable` toleration; `Terminating` until the node returns |
+| Failed requests (lab) | 0 with PDBs, two replicas spread with `DoNotSchedule`, `preStop` sleep | 50 per app, all before NotReady |
+
+## When something's wrong
+
+| You see | Look at |
+|---|---|
+| Pod `Pending` | `kubectl describe pod`: Events (`FailedScheduling`: requests, taints, spread, affinity, an unbound PVC) |
+| `ImagePullBackOff` | the image name and tag, the node's access to the registry |
+| `CrashLoopBackOff` | `kubectl logs --previous`, the exit code (137 = killed: OOM or liveness) |
+| Running, no traffic | readiness, `kubectl get endpointslice -l kubernetes.io/service-name=X`, network policies |
+| Name doesn't resolve | CoreDNS pods and logs, the pod's `resolv.conf`, egress to port 53 |
+| `exec`/`logs` fail | API server → kubelet: names, RBAC for the API server's own user, port 10250 |
+| A webhook times out | can the API server reach the webhook's pod IP? |
