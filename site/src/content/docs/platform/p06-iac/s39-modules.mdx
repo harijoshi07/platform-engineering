@@ -1,0 +1,418 @@
+---
+title: 'S39 · Modules and environments'
+description: "Dristi's server as a module: production moved into it with moved blocks and zero changes, inputs with a validation rule, a smaller staging copy with its own state, and module releases by git tag so a change reaches staging before production."
+sidebar:
+  label: 'S39 · Modules'
+  order: 39
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2.5 h">
+**a module** → **inputs with rules** → **a second environment** → **releases**. Win: one module, two environments. Production moves into the module with 0 changes, staging is a smaller copy in its own state, and a security fix released as module v1.1.0 reaches staging while production stays on v1.0.0 until you promote it.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s39-recall-moved" prompt="S36: what does a moved block do, and what would the plan show if you renamed a resource without one?" revealLabel="Check">
+It tells OpenTofu that the object recorded at the old address is now at the new one, so the state is updated and nothing in AWS changes. Without it, the old address is in state but not in the code (destroy) and the new one is in the code but not in state (create): a replacement of a real resource, for a rename. ([S36](../s36-opentofu-basics/))
+</Think>
+
+<Think id="pf-s39-recall-backend" prompt="S37: in the S3 backend block, which setting decides where in the bucket the state goes, and what else lives next to the state while a plan runs?" revealLabel="Check">
+`key` (it was `dristi/terraform.tfstate`). While a command that might write the state runs, the lock object `terraform.tfstate.tflock` sits next to it. ([S37](../s37-state/))
+</Think>
+
+## The problem
+
+Dristi needs a staging server: the same shape as production, smaller, where changes go first. The quick way is to copy the directory and edit it. Then there are two copies of 70 lines. A fix made in one has to be remembered in the other, and in a year they've drifted apart in ways nobody chose.
+
+The OpenTofu docs: "_Modules_ are containers for multiple resources that are used together." A module is a directory of `.tf` files with inputs (variables) and outputs, used from other configurations. Every directory you've run `tofu` in so far was one too: "Every OpenTofu configuration has at least one module, known as its _root module_". Today S36's code becomes a module called `server`, and each environment becomes a small root module that calls it.
+
+**The lab.** A fresh Moto with the state bucket from S37 (versioning on; encryption left out to keep the output short). Two tips that save time: the module code below is S36's `main.tf` with four values turned into variables, and with `export TF_PLUGIN_CACHE_DIR=~/.tofu-cache` (an existing directory), each `tofu init` links to one downloaded copy of the 700 MB AWS provider instead of fetching its own.
+
+```
+~/s39/
+├── modules/server/      main.tf  variables.tf  outputs.tf  versions.tf
+└── envs/
+    ├── prod/            main.tf  backend.tf  provider.tf  versions.tf
+    └── staging/         main.tf  backend.tf  provider.tf  versions.tf
+```
+
+## Brick 1 · A module
+
+Production starts as S36's configuration, applied in `envs/prod` with its state in S3:
+
+```
+$ tofu init -no-color >/dev/null; tofu apply -auto-approve -no-color | grep -E '^Apply'
+Apply complete! Resources: 8 added, 0 changed, 0 destroyed.
+```
+
+Now the module. Its `main.tf` is S36's, with the hard-coded values replaced by variables:
+
+```diff title="modules/server/main.tf, compared with S36's main.tf"
+@@ -1 +1 @@
+-# Dristi's server: what lessons 4 and 5 clicked, as code.
++# One Dristi server: security group and rules, instance, Elastic IP.
+@@ -13 +13 @@
+-  name        = "dristi-web"
++  name        = "${var.name}-web"
+@@ -38 +38 @@
+-  cidr_ipv4         = "203.0.113.10/32" # your address, not the world
++  cidr_ipv4         = var.ssh_cidr
+@@ -51 +51 @@
+-  instance_type          = "t4g.small"
++  instance_type          = var.instance_type
+@@ -54 +54 @@
+-    Name = "dristi"
++    Name = var.name
+@@ -61 +61 @@
+-    Name = "dristi-ip"
++    Name = "${var.name}-ip"
+@@ -69,8 +68,0 @@
+-
+-output "instance_id" {
+-  value = aws_instance.dristi.id
+-}
+-
+-output "public_ip" {
+-  value = aws_eip.dristi.public_ip
+-}
+```
+
+```hcl title="modules/server/outputs.tf"
+output "instance_id" {
+  value = aws_instance.dristi.id
+}
+
+output "public_ip" {
+  value = aws_eip.dristi.public_ip
+}
+```
+
+(A module also declares the providers it needs, in its own `versions.tf`, but never configures them: where AWS is and which credentials to use is the caller's business.) Production's `main.tf` shrinks to a module call:
+
+```hcl title="envs/prod/main.tf"
+# Production: the module, with production's inputs.
+module "server" {
+  source = "../../modules/server"
+
+  name          = "dristi"
+  instance_type = "t4g.small"
+  ssh_cidr      = "203.0.113.10/32"
+}
+
+output "instance_id" {
+  value = module.server.instance_id
+}
+
+output "public_ip" {
+  value = module.server.public_ip
+}
+```
+
+Every resource now has a new address: `aws_instance.dristi` became `module.server.aws_instance.dristi`. You know what that means for the plan, and the fix from S36: `moved.tf`, with eight `moved` blocks of this shape:
+
+```hcl title="envs/prod/moved.tf (first of 8)"
+moved {
+  from = aws_security_group.web
+  to   = module.server.aws_security_group.web
+}
+```
+
+Below, the first plan runs without `moved.tf`, and the second with it:
+
+```
+$ find ~/s39/modules -type f | sort
+/home/lima.guest/s39/modules/server/main.tf
+/home/lima.guest/s39/modules/server/outputs.tf
+/home/lima.guest/s39/modules/server/variables.tf
+/home/lima.guest/s39/modules/server/versions.tf
+$ tofu init -no-color | grep -E '^(Initializing modules|Downloading|- server)'
+Initializing modules...
+- server in ../../modules/server
+$ tofu plan -no-color | grep -E '^Plan:'
+Plan: 8 to add, 0 to change, 8 to destroy.
+$ tofu plan -no-color | grep -E 'has moved to|^Plan:'
+  # aws_eip.dristi has moved to module.server.aws_eip.dristi
+  # aws_eip_association.dristi has moved to module.server.aws_eip_association.dristi
+  # aws_instance.dristi has moved to module.server.aws_instance.dristi
+  # aws_security_group.web has moved to module.server.aws_security_group.web
+  # aws_vpc_security_group_egress_rule.all has moved to module.server.aws_vpc_security_group_egress_rule.all
+  # aws_vpc_security_group_ingress_rule.http has moved to module.server.aws_vpc_security_group_ingress_rule.http
+  # aws_vpc_security_group_ingress_rule.https has moved to module.server.aws_vpc_security_group_ingress_rule.https
+  # aws_vpc_security_group_ingress_rule.ssh has moved to module.server.aws_vpc_security_group_ingress_rule.ssh
+Plan: 0 to add, 0 to change, 0 to destroy.
+$ tofu apply -auto-approve -no-color | grep -E '^Apply'
+Apply complete! Resources: 0 added, 0 changed, 0 destroyed.
+$ rm moved.tf; tofu plan -no-color | tail -1
+No changes. Your infrastructure matches the configuration.
+$ tofu state list | head -3
+module.server.data.aws_ami.al2023
+module.server.aws_eip.dristi
+module.server.aws_eip_association.dristi
+```
+
+Without it, 8 to destroy and 8 to add: production torn down and rebuilt, for a change that does nothing. With it, eight moves and nothing else, and the state now lists `module.server.` addresses. After the apply, the moves are recorded in state and `moved.tf` can go. (In a module other teams use, keep the `moved` blocks for a while: every caller's next plan needs them.)
+
+## Brick 2 · Inputs with rules
+
+A module's variables are its contract with every caller:
+
+```hcl title="modules/server/variables.tf"
+variable "name" {
+  description = "Prefix for every resource name and Name tag, e.g. dristi or dristi-staging."
+  type        = string
+}
+
+variable "instance_type" {
+  description = "EC2 instance type."
+  type        = string
+  default     = "t4g.small"
+}
+
+variable "ssh_cidr" {
+  description = "The one address range allowed to reach port 22."
+  type        = string
+
+  validation {
+    condition     = var.ssh_cidr != "0.0.0.0/0"
+    error_message = "SSH must not be open to the whole internet."
+  }
+}
+```
+
+`description` is for the person calling it. `type` rejects the wrong kind of value. A `default` makes an input optional, so production and staging only say what's different. The `validation` block is a rule about the value itself: "You can specify custom validation rules for a particular variable by adding a `validation` block within the corresponding `variable` block." The module now refuses to open SSH to the world, whoever calls it:
+
+```
+$ sed -i 's|203.0.113.10/32|0.0.0.0/0|' main.tf; tofu init -no-color >/dev/null; tofu plan -no-color 2>&1 | grep -A8 '^Error'
+Error: Invalid value for variable
+
+  on main.tf line 7, in module "server":
+   7:   ssh_cidr      = "0.0.0.0/0"
+    ├────────────────
+    │ var.ssh_cidr is "0.0.0.0/0"
+
+SSH must not be open to the whole internet.
+
+$ sed -i 's|"0.0.0.0/0"|"203.0.113.10/32"|' main.tf
+```
+
+The plan stopped, with the reason in the module author's words. That's the difference between a module and a copy: the rule is written once, and every environment gets it.
+
+<Think id="pf-s39-think-inputs" prompt="Why not make every attribute of every resource a variable, so the module fits any use?" revealLabel="Check">
+Then the module decides nothing, and each caller has to know everything, which is the copy-paste problem with extra steps. A good module makes the decisions that should be the same everywhere (rules, IMDSv2, tags) and exposes only what genuinely differs between callers. The docs warn about the opposite extreme too: "We _do not_ recommend writing modules that are just thin wrappers around single other resource types."
+</Think>
+
+## Brick 3 · A second environment
+
+Staging is the same module with different inputs, in its own directory:
+
+```hcl title="envs/staging/main.tf"
+# Staging: the same module, smaller.
+module "server" {
+  source = "../../modules/server"
+
+  name          = "dristi-staging"
+  instance_type = "t4g.micro"
+  ssh_cidr      = "203.0.113.10/32"
+}
+
+output "instance_id" {
+  value = module.server.instance_id
+}
+
+output "public_ip" {
+  value = module.server.public_ip
+}
+```
+
+Its `backend.tf` is production's, with one line changed: `key = "staging/terraform.tfstate"`. That line is the important one.
+
+```
+$ tofu plan -no-color | grep -E '^Plan:'
+Plan: 8 to add, 0 to change, 0 to destroy.
+$ tofu apply -auto-approve -no-color | grep -E '^Apply|^public_ip'
+Apply complete! Resources: 8 added, 0 changed, 0 destroyed.
+public_ip = "127.228.249.63"
+$ aws s3 ls s3://dristi-tofu-state --recursive | awk '{print $3, $4}'
+11732 prod/terraform.tfstate
+10983 staging/terraform.tfstate
+$ aws ec2 describe-instances --query 'Reservations[].Instances[].[Tags[?Key==`Name`]|[0].Value,InstanceType,SecurityGroups[0].GroupName]' --output text | sort
+dristi-staging	t4g.micro	dristi-staging-web
+dristi	t4g.small	dristi-web
+```
+
+Two environments, two states, two sets of resources named after their environment. The `name` input does that, and without it, staging's security group would be called `dristi-web` too, and AWS would refuse it.
+
+The separate state is the point. A plan in `envs/staging` reads only staging's state, so nothing it does can touch production: not a typo, not a `tofu destroy`. The **blast radius** of a mistake is one environment. Each also has its own lock, so a long staging apply doesn't block a production fix.
+
+OpenTofu also has **workspaces**, several states for one directory, switched with `tofu workspace select`. They look like environments but aren't a good fit: every workspace shares the same code version, backend and credentials, and nothing in the files shows which one you're in. The docs: "Workspaces are not appropriate for system decomposition or deployments requiring separate credentials and access controls." Directories make the difference visible and reviewable.
+
+<Aside type="caution" title="Against real AWS">
+Here both environments share one account, so staging's credentials could still delete production by hand. Real setups put production in its own AWS account, with its own state bucket and its own role for CI, so that the separation holds outside OpenTofu too. Each environment's `provider.tf` and `backend.tf` then point at a different account. That's what they're for.
+</Aside>
+
+## Brick 4 · Releases
+
+Both environments use `source = "../../modules/server"`, the module as it is on disk right now. Change the module, and the next plan in **both** environments picks up the change. Staging was supposed to go first.
+
+So the module gets releases. It goes in its own git repository, tagged, and each environment names the tag it uses. (In real life, `git::https://github.com/<gh-user>/dristi-modules.git//server?ref=v1.0.0`. The lab uses a local bare repository instead, since nothing in this course creates repositories on your GitHub.)
+
+```
+$ git init -q -b main && git add -A && git commit -qm 'server module' && git tag v1.0.0
+$ git clone -q --bare ~/s39/modules ~/s39/modules.git && git remote add origin ~/s39/modules.git
+$ sed -i 's|source = "../../modules/server"|source = "git::file:///home/lima.guest/s39/modules.git//server?ref=v1.0.0"|' prod/main.tf staging/main.tf
+$ grep -h 'source' prod/main.tf staging/main.tf
+  source = "git::file:///home/lima.guest/s39/modules.git//server?ref=v1.0.0"
+  source = "git::file:///home/lima.guest/s39/modules.git//server?ref=v1.0.0"
+$ cd prod && tofu init -no-color | grep -E '^(Initializing modules|Downloading|- server)'; tofu plan -no-color | tail -1; cd ..
+Initializing modules...
+Downloading git::file:///home/lima.guest/s39/modules.git?ref=v1.0.0 for server...
+- server in .terraform/modules/server/server
+No changes. Your infrastructure matches the configuration.
+$ cd staging && tofu init -no-color >/dev/null; tofu plan -no-color | tail -1; cd ..
+No changes. Your infrastructure matches the configuration.
+```
+
+`//server` is the directory inside the repository, and `?ref=` the git reference: "The value of the `ref` argument can be any reference that would be accepted by the `git checkout` command, such as branch, SHA-1 hash (short or full), or tag names." A tag, so it never moves. A branch would bring back the problem.
+
+Now a change to the module: requiring IMDSv2 tokens on the instance metadata service, which stops a web app tricked into fetching `http://169.254.169.254/` from handing out the instance's AWS credentials. Released as v1.1.0, and taken by staging only:
+
+```
+$ git diff
+diff --git a/server/main.tf b/server/main.tf
+index 9421663..70994ae 100644
+--- a/server/main.tf
++++ b/server/main.tf
+@@ -51,6 +51,11 @@ resource "aws_instance" "dristi" {
+   instance_type          = var.instance_type
+   vpc_security_group_ids = [aws_security_group.web.id]
+ 
++  # Require IMDSv2 tokens: blocks SSRF-style reads of the instance credentials.
++  metadata_options {
++    http_tokens = "required"
++  }
++
+   tags = {
+     Name = var.name
+   }
+$ git commit -qam 'require IMDSv2' && git tag v1.1.0 && git push -q origin main v1.1.0
+$ sed -i 's|?ref=v1.0.0|?ref=v1.1.0|' staging/main.tf
+$ cd staging && tofu init -no-color >/dev/null; tofu plan -no-color | grep -E '^  #|[~] |http_tokens|^Plan:'; cd ..
+  ~ update in-place (current -> planned)
+  # module.server.aws_instance.dristi will be updated in-place
+  ~ resource "aws_instance" "dristi" {
+      ~ metadata_options {
+          ~ http_tokens                 = "optional" -> "required"
+Plan: 0 to add, 1 to change, 0 to destroy.
+$ cd staging && tofu apply -auto-approve -no-color | grep -E '^Apply'; cd ..
+Apply complete! Resources: 0 added, 1 changed, 0 destroyed.
+$ cd prod && tofu plan -no-color | tail -1; cd ..
+No changes. Your infrastructure matches the configuration.
+$ aws ec2 describe-instances --query 'Reservations[].Instances[].[Tags[?Key==`Name`]|[0].Value,MetadataOptions.HttpTokens]' --output text | sort
+dristi	optional
+dristi-staging	required
+$ diff prod/main.tf staging/main.tf
+1c1
+< # Production: the module, with production's inputs.
+---
+> # Staging: the same module, smaller.
+3c3
+<   source = "git::file:///home/lima.guest/s39/modules.git//server?ref=v1.0.0"
+---
+>   source = "git::file:///home/lima.guest/s39/modules.git//server?ref=v1.1.0"
+5,6c5,6
+<   name          = "dristi"
+<   instance_type = "t4g.small"
+---
+>   name          = "dristi-staging"
+>   instance_type = "t4g.micro"
+```
+
+Staging changed in place, and production's plan, still on v1.0.0, shows nothing. Promotion is the one-line diff at the end: change production's `ref` to v1.1.0 in a pull request, once staging has run with it. The difference between the environments is now exactly that diff: three inputs and a version. Nothing else can differ by accident.
+
+## 📖 Primary source
+
+The OpenTofu docs: [*Modules*](https://opentofu.org/docs/language/modules/) (5 minutes), [*Creating Modules*](https://opentofu.org/docs/language/modules/develop/) (10 minutes, especially "When to write a module"), and the Git section of [*Module Sources*](https://opentofu.org/docs/language/modules/sources/) (5 minutes).
+
+## Hands-on
+
+<Steps>
+
+1. Apply S36's configuration in `envs/prod` with an S3 backend, then turn it into the `server` module. Plan without `moved.tf` and read what would be destroyed, then with it, and apply.
+
+2. Add the `validation` rule, and try `ssh_cidr = "0.0.0.0/0"` and `ssh_cidr = "not-an-address"`. The second passes the rule: improve it with `can(cidrhost(var.ssh_cidr, 0))`, and check both now fail with clear messages.
+
+3. Create `envs/staging` with its own `key`, apply, and list the bucket. Then run `tofu destroy` in staging and read the plan: count what it would touch in production. Answer `no`.
+
+4. Put the module in a local git repository, tag v1.0.0, and point both environments at the tag. Release v1.1.0 with IMDSv2 and take it in staging only. Then promote it to production.
+
+5. Remove `name` from staging's `main.tf` (make the variable `default = "dristi"` first). What does the plan say, and what does the apply say?
+
+6. Add an output `security_group_id` to the module, release it as v1.2.0, and use it from staging's root module. What did you have to change, and in what order?
+
+7. Draw Dristi's environments for real: which AWS accounts, which state bucket and key for each, who may apply where, and how a module change gets from a pull request to production. Keep it for S40.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="Production's resources move into a module. Why does the plan want to destroy and recreate all eight?"
+  options={[
+    'Modules always create fresh copies of the resources they hold',
+    'The provider must be configured again inside the new module',
+    'Every address changed, and state only knows the old addresses',
+  ]}
+  answer={2}
+>
+`aws_instance.dristi` is now `module.server.aws_instance.dristi`. The old addresses are in state but not in the code, and the new ones the reverse. `moved` blocks connect them, and the plan becomes eight moves and zero changes.
+</Quiz>
+
+<Quiz
+  question="What stops a mistake in staging's configuration from destroying production's server?"
+  options={[
+    'Staging has its own state, so its plans only see staging',
+    'The module refuses to destroy any resource named dristi',
+    'OpenTofu asks for confirmation before every destroy action',
+  ]}
+  answer={0}
+>
+A plan only covers the resources in its own state. With a separate key per environment, nothing staging does reaches production's resources. Separate AWS accounts make the same separation hold outside OpenTofu.
+</Quiz>
+
+<Quiz
+  question="Both environments use source = ../../modules/server. What goes wrong?"
+  options={[
+    'OpenTofu cannot download modules from a relative path',
+    'A module change reaches both environments at their next plan',
+    'Both environments end up writing to the same state file',
+  ]}
+  answer={1}
+>
+A local path is the module as it is on disk now, so there's no way for staging to go first. A git source pinned to a tag (`?ref=v1.1.0`) makes the version part of each environment's code, and promotion a reviewed one-line change.
+</Quiz>
+
+<Quiz
+  question="Why is a validation block in the module better than a comment saying never open SSH to the world?"
+  options={[
+    'Comments are removed when OpenTofu downloads a module source',
+    'Validation also scans AWS for groups with open SSH rules',
+    'It fails every caller\'s plan with that value, before any change',
+  ]}
+  answer={2}
+>
+The rule runs for every environment that uses the module, at plan time, and stops the plan with the author's message. A comment depends on each person reading it. (It only checks this module's input: a rule added by hand is drift, S36.)
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s39-teachback" prompt="Explain to a teammate, in 5–6 sentences, how Dristi's staging and production are set up and how a change moves between them, using: module, input, validation, root module, state key, blast radius, tag, promote." revealLabel="Compare with a model answer">
+*Model answer:* The server's resources live once, in a module with a few inputs: a name, an instance type and the SSH address, which a validation rule refuses to open to the world. Each environment is a small root module in its own directory that calls the module with its own inputs, and has its own state key, so a plan in staging can't touch production: the blast radius of a mistake is one environment. The module lives in its own git repository, and each environment pins a tag of it. A change to the module is released as a new tag, taken by staging first, and after it's run there, promoted by changing production's tag in a pull request. Moving existing resources into the module took `moved` blocks, so production wasn't rebuilt. And the only differences between the environments are the ones written in their `main.tf` files.
+</Think>
+
+**Next:** S40, OpenTofu in CI: a plan on every pull request for the reviewer to read, apply on merge from the saved plan, and a nightly plan that fails when it finds drift.
