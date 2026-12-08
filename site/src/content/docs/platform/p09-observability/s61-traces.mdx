@@ -1,0 +1,849 @@
+---
+title: 'S61 · Traces'
+description: "One request followed through Traefik, notes and Postgres: spans, trace IDs and the traceparent header, an OpenTelemetry Collector and Tempo 3 in the cluster, notes 0.2.0 traced with otelhttp and otelpgx, slow and failed requests found with TraceQL, from a trace to its log line, what the sampled flag does, and what keeping every trace costs."
+sidebar:
+  label: 'S61 · Traces'
+  order: 61
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈3.5 h">
+**what a trace is** → **a place for spans** → **notes, traced** → **one request, end to end** → **find, link, sample, pay**. Win: you pick a request by what happened to it (slower than 250 ms, failed) and see which step took the time, and its log line. S60 could only say that 5% of requests are slow; a trace says where.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s61-recall-s60" prompt="S60: the 95th percentile of notes was 280 ms and the 50th 15 ms. What can't those numbers tell you about the slow 5%?" revealLabel="Check">
+Which requests they were, and where the time went: in notes' own code, in something it called, or waiting in the gateway. A histogram counts requests into buckets and keeps nothing about each one. ([S60](../s60-prometheus-and-promql/))
+</Think>
+
+<Think id="pf-s61-recall-s58" prompt="S58: what made Loki cheap, and why couldn't a request ID be a Loki label?" revealLabel="Check">
+Loki indexes only the labels and stores lines compressed in chunks per stream; queries filter lines by brute force. A label value per request makes a stream per request, which defeats it. A request ID belongs in the line, where `|=` or `| json` finds it. ([S58](../s58-logs/))
+</Think>
+
+## The problem
+
+A request to notes passes through Traefik, then notes, then Postgres. Logs say what each one did, separately. Metrics say how many and how slow, in total. Neither joins one request's steps together. A **trace** does that.
+
+The plan said Caddy → Dristi → Postgres. In this cluster the gateway is Traefik, and the dristi chart runs a stand-in image (S51), so notes, which you wrote, plays Dristi's part. For Dristi itself the same three pieces apply.
+
+## Brick 1 · What a trace is
+
+The OpenTelemetry docs: "Traces give us the big picture of what happens when a request is made to an application." It's built from spans: "A span represents a unit of work or operation."
+
+A span is a name, a start and end time, its own ID, the ID of the trace it belongs to, and its **parent's** ID. Each program that handles the request records its own spans and sends them off separately; a backend joins them by trace ID and arranges them by parent. A parcel's tracking number works the same way: every depot scans it and adds its own entry, and nobody passes the whole history along.
+
+So the only thing that has to travel with the request is the trace ID and the ID of the span that made the call. Over HTTP that's one header, defined by the W3C:
+
+```
+traceparent: 00-eb312c3370caea9343e9628249e118a4-628be76c585d174e-01
+             │  │                                │                └ flags: 01 = sampled
+             │  │                                └ parent-id: the caller's span, 8 bytes
+             │  └ trace-id: 16 bytes, the same in every span of this request
+             └ version
+```
+
+- The spec on parent-id: "This is the ID of this request as known by the caller (in some tracing systems, this is known as the span-id, where a span is the execution of a client request)."
+- On the flags: "The current version of this specification (00) only supports a single flag called sampled. When set, the least significant bit (right-most), denotes that the caller may have recorded trace data."
+- Each hop reads the header, makes its spans children of that parent, and sends a **new** header downstream with its own span as the parent. Anything in the path that drops the header breaks the trace in two.
+
+## Brick 2 · A place for spans
+
+Two new pieces in `monitoring`, applied by hand like Prometheus:
+
+- **Tempo** stores traces and answers queries. Version 3 dropped the old ingesters; the release notes: "In monolithic mode, Tempo runs all components in-process without Kafka." One pod, one volume.
+- **The OpenTelemetry Collector** sits between the programs and Tempo. Why not send straight to Tempo? The docs: "we recommend using a collector alongside your service, since it allows your service to offload data quickly and the collector can take care of additional handling like retries, batching, encryption or even sensitive data filtering." Programs send to one address; what's behind it (Tempo, a vendor, both) can change without touching them.
+
+```yaml
+# Tempo 3, monolithic: receives OTLP, keeps traces on a volume for three days, answers queries on :3200.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: tempo, namespace: monitoring}
+data:
+  tempo.yaml: |
+    stream_over_http_enabled: true
+    server: {http_listen_port: 3200, log_level: warn}
+    distributor:
+      receivers:
+        otlp:
+          protocols:
+            grpc: {endpoint: "0.0.0.0:4317"}
+    storage:
+      trace:
+        backend: local                     # a directory; object storage (S3) in production
+        wal: {path: /var/tempo/wal}
+        local: {path: /var/tempo/blocks}
+    backend_scheduler:
+      provider: {compaction: {compaction: {block_retention: 72h}}}
+    backend_worker:
+      compaction: {block_retention: 72h}
+    usage_report: {reporting_enabled: false}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: tempo, namespace: monitoring}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources: {requests: {storage: 2Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: tempo, namespace: monitoring}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: tempo}}
+  template:
+    metadata:
+      labels: {app: tempo}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "3200"}
+    spec:
+      securityContext: {runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, runAsNonRoot: true}
+      containers:
+        - name: tempo
+          image: docker.io/grafana/tempo:3.1.1
+          args: [-target=all, -config.file=/etc/tempo/tempo.yaml]
+          env: [{name: GOMEMLIMIT, value: 400MiB}]
+          ports: [{name: http, containerPort: 3200}, {name: otlp-grpc, containerPort: 4317}]
+          readinessProbe:
+            httpGet: {path: /ready, port: http}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/tempo}
+            - {name: data, mountPath: /var/tempo}
+      volumes:
+        - {name: config, configMap: {name: tempo}}
+        - {name: data, persistentVolumeClaim: {claimName: tempo}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: tempo, namespace: monitoring}
+spec:
+  selector: {app: tempo}
+  ports: [{name: http, port: 3200}, {name: otlp-grpc, port: 4317}]
+```
+
+```yaml
+# The OpenTelemetry Collector: everything sends spans here; it batches them and forwards to Tempo.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: otel-collector, namespace: monitoring}
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc: {endpoint: "0.0.0.0:4317"}
+          http: {endpoint: "0.0.0.0:4318"}
+    processors:
+      memory_limiter: {check_interval: 1s, limit_percentage: 80, spike_limit_percentage: 20}
+      batch: {}
+    exporters:
+      otlp_grpc:
+        endpoint: tempo.monitoring:4317
+        tls: {insecure: true}               # plain gRPC inside the cluster
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [otlp_grpc]
+      telemetry:
+        metrics:
+          readers:
+            - pull: {exporter: {prometheus: {host: "0.0.0.0", port: 8888}}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: otel-collector, namespace: monitoring}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: otel-collector}}
+  template:
+    metadata:
+      labels: {app: otel-collector}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "8888"}
+    spec:
+      containers:
+        - name: otel-collector
+          image: docker.io/otel/opentelemetry-collector:0.166.0
+          args: [--config=/etc/otelcol/config.yaml]
+          ports: [{name: otlp-grpc, containerPort: 4317}, {name: otlp-http, containerPort: 4318}, {name: metrics, containerPort: 8888}]
+          resources:
+            requests: {cpu: 20m, memory: 48Mi}
+            limits: {memory: 192Mi}
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false}
+          volumeMounts: [{name: config, mountPath: /etc/otelcol}]
+      volumes:
+        - {name: config, configMap: {name: otel-collector}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: otel-collector, namespace: monitoring}
+spec:
+  selector: {app: otel-collector}
+  ports: [{name: otlp-grpc, port: 4317}, {name: otlp-http, port: 4318}]
+```
+
+- OTLP, the OpenTelemetry protocol, comes in two transports: gRPC on 4317 and HTTP on 4318. Programs send to the Collector over either; the Collector sends to Tempo over gRPC.
+- `memory_limiter` refuses data before the Collector runs out of memory; `batch` groups spans into fewer, larger sends.
+- Both pods carry S60's scrape annotations, so Prometheus measures the tracing pipeline itself.
+
+```
+$ kubectl apply -f m/tempo.yaml -f m/otel-collector.yaml && kubectl -n monitoring rollout status deploy/tempo --timeout=300s | tail -1 && kubectl -n monitoring rollout status deploy/otel-collector --timeout=180s | tail -1
+configmap/tempo created
+persistentvolumeclaim/tempo created
+deployment.apps/tempo created
+service/tempo created
+configmap/otel-collector created
+deployment.apps/otel-collector created
+service/otel-collector created
+deployment "tempo" successfully rolled out
+deployment "otel-collector" successfully rolled out
+$ kubectl -n monitoring logs deploy/otel-collector | grep -oE 'Everything is ready.*|Starting .*receiver' | sort -u
+Everything is ready. Begin running and processing data.	{"resource": {"service.instance.id": "938e8699-5e36-40cb-84d1-4b6dc74443fe", "service.name": "otelcol", "service.version": "0.166.0"}}
+Starting GRPC server	{"resource": {"service.instance.id": "938e8699-5e36-40cb-84d1-4b6dc74443fe", "service.name": "otelcol", "service.version": "0.166.0"}, "otelcol.component.id": "otlp", "otelcol.component.kind": "receiver
+Starting HTTP server	{"resource": {"service.instance.id": "938e8699-5e36-40cb-84d1-4b6dc74443fe", "service.name": "otelcol", "service.version": "0.166.0"}, "otelcol.component.id": "otlp", "otelcol.component.kind": "receiver
+```
+
+Traefik exports traces with one flag, pointed at the Collector's HTTP port:
+
+```
+$ kubectl -n traefik patch deploy traefik --type json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--tracing.otlp.http.endpoint=http://otel-collector.monitoring:4318/v1/traces"}]' && kubectl -n traefik rollout status deploy/traefik --timeout=180s | tail -1
+deployment.apps/traefik patched
+deployment "traefik" successfully rolled out
+```
+
+## Brick 3 · notes, traced
+
+notes 0.2.0 reads each note from Postgres, and every request becomes a trace. Three things do the work: `otelhttp` wraps the handler, `otelpgx` wraps the database driver, and one span is written by hand.
+
+```go
+// notes 0.2.0: the S59 service, now reading notes from Postgres and tracing every request.
+// GET /api/notes/{id} looks the note up, then does 5-20 ms of pretend work.
+// SLOW_PCT of lookups run a query that also sleeps 300 ms; FAIL_PCT of requests fail with 500.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/exaring/otelpgx"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
+)
+
+var (
+	requests = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "notes_http_requests_total",
+		Help: "HTTP requests handled, by route and status code.",
+	}, []string{"route", "code"})
+	duration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "notes_http_request_duration_seconds",
+		Help:    "Time to handle a request, by route.",
+		Buckets: []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1},
+	}, []string{"route"})
+	inFlight = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "notes_http_requests_in_flight",
+		Help: "Requests being handled right now.",
+	})
+)
+
+var (
+	log     = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	failPct = envInt("FAIL_PCT", 0)
+	slowPct = envInt("SLOW_PCT", 0)
+	version = envStr("VERSION", "dev")
+	tracer  = otel.Tracer("lab/notes")
+	db      *pgxpool.Pool
+)
+
+type statusWriter struct {
+	http.ResponseWriter
+	code int
+}
+
+func (w *statusWriter) WriteHeader(code int) { w.code = code; w.ResponseWriter.WriteHeader(code) }
+
+// instrument: metrics and one log line per request, as in S59, plus the trace ID in the log line.
+func instrument(route string, h http.HandlerFunc) http.HandlerFunc {
+	requests.WithLabelValues(route, "200")
+	requests.WithLabelValues(route, "500")
+	return func(w http.ResponseWriter, r *http.Request) {
+		inFlight.Inc()
+		defer inFlight.Dec()
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
+		h(sw, r)
+		took := time.Since(start)
+		requests.WithLabelValues(route, strconv.Itoa(sw.code)).Inc()
+		duration.WithLabelValues(route).Observe(took.Seconds())
+		log.Info("request", "route", route, "path", r.URL.Path, "code", sw.code, "ms", took.Milliseconds(),
+			"version", version, "trace_id", trace.SpanContextFromContext(r.Context()).TraceID().String())
+	}
+}
+
+func getNote(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	w.Header().Set("Content-Type", "application/json")
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	q := "SELECT text FROM notes WHERE id = $1"
+	if rand.IntN(100) < slowPct {
+		q = "SELECT text FROM notes, pg_sleep(0.3) WHERE id = $1" // stands in for a query gone slow
+	}
+	var text string
+	err = db.QueryRow(ctx, q, id).Scan(&text)
+	if errors.Is(err, pgx.ErrNoRows) {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if err == nil && rand.IntN(100) < failPct {
+		err = errors.New("injected failure")
+	}
+	if err != nil {
+		span := trace.SpanFromContext(ctx)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]string{"error": "store unavailable"})
+		return
+	}
+	work(ctx)
+	json.NewEncoder(w).Encode(map[string]string{"id": strconv.Itoa(id), "text": text, "version": version})
+}
+
+// work is a span of our own: 5-20 ms of pretend work, timed as a child of the request.
+func work(ctx context.Context) {
+	_, span := tracer.Start(ctx, "render")
+	defer span.End()
+	ms := 5 + rand.IntN(16)
+	span.SetAttributes(attribute.Int("notes.work_ms", ms))
+	time.Sleep(time.Duration(ms) * time.Millisecond)
+}
+
+// setup creates and fills the table; both replicas may run it at once, so it retries.
+func setup(ctx context.Context) {
+	for {
+		_, err := db.Exec(ctx, `CREATE TABLE IF NOT EXISTS notes (id int PRIMARY KEY, text text NOT NULL);
+			INSERT INTO notes SELECT i, 'note ' || i FROM generate_series(0, 32767) i ON CONFLICT DO NOTHING`)
+		if err == nil {
+			return
+		}
+		log.Warn("database not ready", "err", err)
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
+	// Traces: OTLP over HTTP to OTEL_EXPORTER_OTLP_ENDPOINT; service.name from OTEL_SERVICE_NAME.
+	exp, err := otlptracehttp.New(ctx)
+	if err != nil {
+		log.Error("exporter", "err", err)
+		os.Exit(1)
+	}
+	res, _ := resource.New(ctx, resource.WithFromEnv(), resource.WithTelemetrySDK(),
+		resource.WithAttributes(attribute.String("service.version", version)))
+	tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exp), sdktrace.WithResource(res))
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.TraceContext{}) // read and write the traceparent header
+
+	// Postgres: connection settings from PGHOST, PGUSER, PGPASSWORD, PGDATABASE; every query a span.
+	cfg, err := pgxpool.ParseConfig("")
+	if err != nil {
+		log.Error("database config", "err", err)
+		os.Exit(1)
+	}
+	cfg.ConnConfig.Tracer = otelpgx.NewTracer()
+	if db, err = pgxpool.NewWithConfig(ctx, cfg); err != nil {
+		log.Error("database", "err", err)
+		os.Exit(1)
+	}
+	setup(ctx)
+
+	mux := http.NewServeMux()
+	route := "/api/notes/{id}"
+	mux.Handle("GET "+route, otelhttp.NewHandler(instrument(route, getNote), "GET "+route))
+	mux.Handle("GET /metrics", promhttp.Handler())
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
+	srv := &http.Server{Addr: envStr("ADDR", ":8080"), Handler: mux}
+	go func() {
+		log.Info("listening", "addr", srv.Addr, "version", version, "fail_pct", failPct, "slow_pct", slowPct)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("server stopped", "err", err)
+			os.Exit(1)
+		}
+	}()
+	<-ctx.Done()
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srv.Shutdown(sctx)
+	tp.Shutdown(sctx) // send the spans still in the batch
+	db.Close()
+}
+
+func envStr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(k string, def int) int {
+	n, err := strconv.Atoi(envStr(k, strconv.Itoa(def)))
+	if err != nil {
+		return def
+	}
+	return n
+}
+```
+
+- **`otelhttp.NewHandler`** reads `traceparent` (with the propagator set in `main`), starts a server span named after the route, records the method, path, route and status, and marks a 5xx as an error.
+- **`otelpgx`** makes every query a client span with the statement in `db.query.text`. The statement has `$1`, not the value: parameters stay out of the trace.
+- **`tracer.Start(ctx, "render")`**: a span of your own, a child of whatever span is in `ctx`. Every function that should appear in a trace takes a `context.Context` and passes it on; that's how parent links work inside one program.
+- **`WithBatcher`** sends spans in the background in batches; `tp.Shutdown` sends what's left when the pod stops.
+- No sampler is set, so the SDK's default applies: follow the caller's sampled flag, and sample everything when there's no caller.
+- The log line gets `trace_id`: a log line leads to its trace, a trace to its log lines.
+- The slow 5% now run a query that sleeps 300 ms, a stand-in for a query gone slow, so the slowness has somewhere to be found.
+
+New dependencies, a build in the lab VM, and an image. It's 29.5 MB now: the tracing and database libraries added 11.6 MB.
+
+```
+$ go get go.opentelemetry.io/otel@v1.48.0 go.opentelemetry.io/otel/sdk@v1.48.0 go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@v1.48.0 go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp@latest github.com/jackc/pgx/v5@v5.11.0 github.com/exaring/otelpgx@v0.14.0 >/dev/null 2>&1; go mod tidy >/dev/null 2>&1; grep -E '^\s*(go.opentelemetry.io/(otel|contrib)[^ ]* |github.com/(jackc/pgx|exaring))' go.mod
+	github.com/exaring/otelpgx v0.14.0
+	github.com/jackc/pgx/v5 v5.11.0
+	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.73.0
+	go.opentelemetry.io/otel v1.48.0
+	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0
+	go.opentelemetry.io/otel/sdk v1.48.0
+	go.opentelemetry.io/otel/trace v1.48.0
+	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.48.0 // indirect
+	go.opentelemetry.io/otel/log v1.48.0 // indirect
+	go.opentelemetry.io/otel/metric v1.48.0 // indirect
+```
+
+```
+$ CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o bin/notes ./cmd/notes && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o bin/gitea-exporter ./cmd/gitea-exporter && stat -c '%s %n' bin/notes bin/gitea-exporter
+20381856 bin/notes
+9109664 bin/gitea-exporter
+$ go vet ./cmd/notes && echo vet ok
+vet ok
+```
+
+```
+$ podman build -q -t localhost/lab/notes:0.2.0 . >/dev/null && podman image ls localhost/lab/notes --format "{{.Repository}}:{{.Tag}} {{.Size}}"
+localhost/lab/notes:0.2.0 29.5 MB
+localhost/lab/notes:0.1.0 17.9 MB
+```
+
+Import it into both workers' containerd exactly as in S59 (`limactl shell lab cat /tmp/notes-0.2.0.tar | limactl shell k-wN sudo ctr -n k8s.io images import -`).
+
+Postgres goes in git, next to notes. A StatefulSet: one pod with a stable name (`postgres-0`) and a volume that stays its own.
+
+```yaml
+# notes' database: one Postgres, its data on a volume. The password comes from a Secret made by hand (not in git).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: postgres}
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector: {matchLabels: {app: postgres}}
+  template:
+    metadata: {labels: {app: postgres}}
+    spec:
+      securityContext: {runAsUser: 70, runAsGroup: 70, fsGroup: 70, runAsNonRoot: true}   # the image's postgres user
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:18.7-alpine
+          env:
+            - {name: POSTGRES_USER, value: notes}
+            - {name: POSTGRES_DB, value: notes}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: notes-db, key: password}}
+          ports: [{name: pg, containerPort: 5432}]
+          readinessProbe:
+            exec: {command: [pg_isready, -U, notes, -d, notes]}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts: [{name: data, mountPath: /var/lib/postgresql}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: postgres}
+spec:
+  selector: {app: postgres}
+  ports: [{name: pg, port: 5432, targetPort: pg}]
+```
+
+The password is made where it's used and never printed. It's not in git, so S57's lesson applies: a rebuild from git won't bring it back. S75 fixes that properly.
+
+```
+$ kubectl -n notes create secret generic notes-db --from-literal=password="$(openssl rand -hex 24)"
+secret/notes-db created
+```
+
+The change, by pull request (plus `postgres.yaml` and its line in `kustomization.yaml`):
+
+```
+$ git diff HEAD~1 HEAD -- apps/notes/deployment.yaml apps/notes/kustomization.yaml | grep -E '^[-+] '
+-          image: localhost/lab/notes:0.1.0       # side-loaded into each worker's containerd; no registry
++          image: localhost/lab/notes:0.2.0       # side-loaded into each worker's containerd; no registry
+-            - {name: VERSION, value: 0.1.0}
++            - {name: VERSION, value: 0.2.0}
++            - {name: PGHOST, value: postgres}
++            - {name: PGUSER, value: notes}
++            - {name: PGDATABASE, value: notes}
++            - name: PGPASSWORD
++              valueFrom: {secretKeyRef: {name: notes-db, key: password}}
++            - {name: OTEL_SERVICE_NAME, value: notes}
++            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://otel-collector.monitoring:4318"}
+-            requests: {cpu: 20m, memory: 16Mi}
+-            limits: {memory: 64Mi}
++            requests: {cpu: 20m, memory: 32Mi}
++            limits: {memory: 128Mi}
+```
+
+```
+$ git add -A && git diff --cached --stat | tail -1 && ship notes-traces 'notes 0.2.0: Postgres, and a trace for every request'
+ 3 files changed, 52 insertions(+), 5 deletions(-)
+#19 merged: notes 0.2.0: Postgres, and a trace for every request
+```
+
+```
+$ kubectl -n argocd get application notes -o jsonpath='{.status.sync.status} {.status.health.status}{"\n"}'
+Synced Healthy
+$ kubectl -n notes get pods -o custom-columns=NAME:.metadata.name,READY:.status.containerStatuses[0].ready,NODE:.spec.nodeName,IMAGE:.spec.containers[0].image
+NAME                    READY   NODE        IMAGE
+notes-75f4c87c6-8mzdv   true    lima-k-w1   localhost/lab/notes:0.2.0
+notes-75f4c87c6-l2vpr   true    lima-k-w2   localhost/lab/notes:0.2.0
+postgres-0              true    lima-k-w2   docker.io/library/postgres:18.7-alpine
+$ kubectl -n notes logs deploy/notes | grep -m1 -E 'listening'
+Found 2 pods, using pod/notes-75f4c87c6-l2vpr
+{"time":"2026-12-08T07:28:10.833022447Z","level":"INFO","msg":"listening","addr":":8080","version":"0.2.0","fail_pct":2,"slow_pct":5}
+```
+
+The first new pod logged `database not ready` 15 times, about 30 s, while Postgres started; then it filled the table and began listening. That's the retry loop in `setup`. Its readiness probe only answers once the server listens, so the old pods kept serving until then.
+
+## Brick 4 · One request, end to end
+
+Send one request with a trace ID and parent ID made up on the spot, as if from a caller outside. Then ask Tempo for that trace. Tempo answers in OTLP's JSON, with IDs in base64; `tree.py` prints it as a tree:
+
+```python
+# tree.py FILE [attrs SPAN-NAME...]: print a Tempo trace (OTLP JSON) as a tree, times in ms from the first span.
+import json, sys, base64
+t = json.load(open(sys.argv[1]))["trace"]
+def hx(b): return base64.b64decode(b).hex() if b else ""
+def val(v):
+    k, x = next(iter(v.items()))
+    return [val(i) for i in x.get("values", [])] if k == "arrayValue" else x
+spans = []
+for rs in t["resourceSpans"]:
+    svc = next(a["value"]["stringValue"] for a in rs["resource"]["attributes"] if a["key"] == "service.name")
+    for ss in rs["scopeSpans"]:
+        for s in ss["spans"]:
+            s["svc"] = svc; s["id"] = hx(s["spanId"]); s["pid"] = hx(s.get("parentSpanId", "")); spans.append(s)
+t0 = min(int(s["startTimeUnixNano"]) for s in spans)
+ids = {s["id"] for s in spans}
+kids = {}
+for s in spans: kids.setdefault(s["pid"] if s["pid"] in ids else None, []).append(s)
+if sys.argv[2:3] != ["attrs"]:
+    print(f"{'start':>7} {'took':>8}  span")
+    def walk(p, d):
+        for s in sorted(kids.get(p, []), key=lambda s: int(s["startTimeUnixNano"])):
+            st = (int(s["startTimeUnixNano"]) - t0) / 1e6; took = (int(s["endTimeUnixNano"]) - int(s["startTimeUnixNano"])) / 1e6
+            err = "  ERROR" if s.get("status", {}).get("code") == "STATUS_CODE_ERROR" else ""
+            top = f"  (parent {s['pid']}, from outside)" if d == 0 and s["pid"] else ""
+            print(f"{st:7.1f} {took:8.1f}  {'  ' * d}{s['svc']}: {s['name']}  [{s['id']}]{err}{top}")
+            walk(s["id"], d + 1)
+    walk(None, 0)
+else:
+    for s in spans:
+        if s["name"] in sys.argv[3:]:
+            print(f"# {s['svc']}: {s['name']}  kind={s['kind'].replace('SPAN_KIND_', '').lower()}")
+            for a in s.get("attributes", []): print(f"  {a['key']} = {val(a['value'])}")
+            if s.get("status"): print(f"  (status) {s['status'].get('code', '').replace('STATUS_CODE_', '')} {s['status'].get('message', '')}".rstrip())
+            for e in s.get("events", []):
+                print(f"  (event) {e['name']}: " + ", ".join(f"{a['key']}={val(a['value'])}" for a in e.get("attributes", [])))
+```
+
+The helpers: `get` runs `wget` with the header from the load generator's pod, `trace` fetches `/api/v2/traces/ID` through a port-forward to Tempo, and `search` sends TraceQL to `/api/search` for the last 10 minutes.
+
+```
+$ echo $TID $PID
+eb312c3370caea9343e9628249e118a4 628be76c585d174e
+$ get 00-$TID-$PID-01 /api/notes/7
+{"id":"7","text":"note 7","version":"0.2.0"}
+
+$ trace $TID && python3 tree.py /tmp/trace.json
+  start     took  span
+    0.0     16.2  traefik: GET  [95ac743970ddcfd2]  (parent 628be76c585d174e, from outside)
+    0.5     15.6    traefik: ReverseProxy  [ff5d1f212a4f4dfd]
+    0.9     14.9      notes: GET /api/notes/{id}  [58fa0063537cb774]
+    1.0      0.1        notes: pool.acquire  [12311b38f3742d99]
+    1.0      0.3        notes: SELECT  [86c6a3475e90454a]
+    1.4     14.3        notes: render  [679f6af6c5fdebd9]
+```
+
+Read it top to bottom:
+
+- **traefik: GET** is the first span in the cluster. Its parent, `628be76c585d174e`, is the parent-id we sent. That span exists nowhere: Tempo shows a trace whose root came from outside.
+- **traefik: ReverseProxy** is Traefik's call to notes. **notes: GET /api/notes/\{id\}** is a child of *that* span (`ff5d1f212a4f4dfd`), so Traefik sent notes a new header: `00-eb312c33…-ff5d1f212a4f4dfd-01`.
+- Inside notes: getting a connection (0.1 ms), the query (0.3 ms), and the pretend work (14.3 ms). Of 16.2 ms at the gateway, 14.3 were notes' own code.
+
+Each span carries attributes:
+
+```
+$ python3 tree.py /tmp/trace.json attrs 'GET /api/notes/{id}' SELECT render
+# notes: SELECT  kind=client
+  db.system.name = postgresql
+  server.address = postgres
+  server.port = 5432
+  user.name = notes
+  db.namespace = notes
+  db.query.text = SELECT text FROM notes WHERE id = $1
+  db.operation.name = SELECT
+  pgx.rows_affected = 1
+# notes: render  kind=internal
+  notes.work_ms = 14
+# notes: GET /api/notes/{id}  kind=server
+  server.address = notes.lab.test
+  http.request.method = GET
+  url.scheme = http
+  network.peer.address = 10.200.1.150
+  network.peer.port = 49854
+  user_agent.original = Wget
+  client.address = 10.200.1.141
+  url.path = /api/notes/7
+  network.protocol.version = 1.1
+  http.route = /api/notes/{id}
+  http.response.body.size = 45
+  http.response.status_code = 200
+```
+
+<Think id="pf-s61-think-path" prompt="url.path = /api/notes/7 is an attribute on the span. In S60 a path label was the textbook cardinality mistake. Why is it fine here?" revealLabel="Check">
+A Prometheus label makes a new time series per value, kept in memory and on disk for as long as it's scraped; a million paths are a million series. A span attribute is just data stored with that one span. Traces are stored per request anyway, so a unique value costs a few bytes, not a series. That's why the detail goes in traces and logs, and the counting in metrics.
+</Think>
+
+## Brick 5 · Find, link, sample, pay
+
+**Find by what happened.** TraceQL, Tempo's query language, selects spans by their fields. The notes server spans that took over 250 ms in the last 10 minutes:
+
+```
+$ search '{ resource.service.name = "notes" && kind = server && duration > 250ms }' > /tmp/found.json; jq -c '.traces[] | {traceID, rootServiceName, durationMs}' /tmp/found.json
+{"traceID":"99061c2dc83e31e5e2a23d3b22c91362","rootServiceName":"traefik","durationMs":318}
+{"traceID":"177319d833a98f7db2f4ecd2884cda44","rootServiceName":"traefik","durationMs":318}
+{"traceID":"7e6da2c80b9d84015b44c44cfef964d5","rootServiceName":"traefik","durationMs":316}
+$ trace $SLOW && python3 tree.py /tmp/trace.json
+  start     took  span
+    0.0    318.5  traefik: GET  [9848079777ede684]
+    0.1    318.2    traefik: ReverseProxy  [65321f82d43dc530]
+    0.4    317.6      notes: GET /api/notes/{id}  [bdc2aed4dfe33327]
+    0.4      0.0        notes: pool.acquire  [2ab3ed733c8dde04]
+    0.4    302.2        notes: SELECT  [cee61c40ceba0372]
+  302.7     15.2        notes: render  [bb386f06eeb6db8e]
+$ python3 tree.py /tmp/trace.json attrs SELECT | grep -E '^#|query.text'
+# notes: SELECT  kind=client
+  db.query.text = SELECT text FROM notes, pg_sleep(0.3) WHERE id = $1
+$ search '{ span.url.path = "/api/notes/7" }' | jq -c '.traces[] | {traceID, durationMs}'
+{"traceID":"d5fd90eaf648cd31d877c5b0a41c3f4b","durationMs":8}
+{"traceID":"177f927980eb21b703c7f009db27a55e","durationMs":16}
+{"traceID":"8eeac56ddf26e60895cec0231e0c5d44","durationMs":23}
+```
+
+- The 300 ms is the `SELECT`, and the span says which statement. S60's histogram said 5% are slow; this names the query.
+- `span.url.path` finds every trace for one note. Three came back, all from testing earlier; the request from Brick 4 isn't there yet. Tempo 3 leaves the newest 30 s out of searches (`query_end_cutoff`, "excluding the most recent 30 seconds from queries to avoid incomplete results"). A lookup by trace ID has no such wait.
+
+Failed requests:
+
+```
+$ search '{ resource.service.name = "notes" && status = error }' > /tmp/found.json; jq -c '.traces[] | {traceID, rootServiceName, durationMs}' /tmp/found.json
+{"traceID":"f332c2ae7ecc659d1599f9df0d205b39","rootServiceName":"traefik","durationMs":1}
+{"traceID":"750bac6cfcb1a51ee3924c204eaa770","rootServiceName":"traefik","durationMs":1}
+{"traceID":"dff102afa0a8a6cfb5e2d1929cdc2fa1","rootServiceName":"traefik","durationMs":2}
+$ trace $ERR && python3 tree.py /tmp/trace.json
+  start     took  span
+    0.0      1.8  traefik: GET  [7aeae263d2998442]  ERROR
+    0.2      1.4    traefik: ReverseProxy  [092e5791d568a3e5]  ERROR
+    0.5      0.7      notes: GET /api/notes/{id}  [cac5414968727ae1]  ERROR
+    0.6      0.0        notes: pool.acquire  [892cfe09fdeb7ed6]
+    0.6      0.5        notes: SELECT  [016f18f7ec454b1b]
+$ python3 tree.py /tmp/trace.json attrs 'GET /api/notes/{id}' | grep -E 'status|event|http.response'
+  http.response.body.size = 30
+  http.response.status_code = 500
+  (status) ERROR
+  (event) exception: exception.type=*errors.errorString, exception.message=injected failure
+```
+
+The error is marked on notes' span and on both of Traefik's, and the span holds an `exception` event with the message. Tempo drops leading zeros from trace IDs in search results: `750bac6c…770` above is the 32-digit `0750bac6c…770`.
+
+**From a trace to its log line**, with S58's Loki:
+
+```
+$ logcli query --quiet --since=15m --output=raw '{namespace="notes"} |= "'$ERR'"' | cut -c1-240
+{"time":"2026-12-08T07:29:29.749612809Z","level":"INFO","msg":"request","route":"/api/notes/{id}","path":"/api/notes/26819","code":500,"ms":0,"version":"0.2.0","trace_id":"f332c2ae7ecc659d1599f9df0d205b39"}
+```
+
+**Sampled or not.** The same request with flags `00`, "the caller did not record":
+
+```
+$ echo $TID2
+ae26505be9c75a52c177ae1e353108bb
+$ get 00-$TID2-$(openssl rand -hex 8)-00 /api/notes/8
+{"id":"8","text":"note 8","version":"0.2.0"}
+
+$ curl -s localhost:3200/api/v2/traces/$TID2; echo
+{"trace":{},"metrics":{}}
+$ logcli query --quiet --since=5m --output=raw '{namespace="notes"} |= "'$TID2'"' | cut -c1-240
+{"time":"2026-12-08T07:31:41.369833648Z","level":"INFO","msg":"request","route":"/api/notes/{id}","path":"/api/notes/8","code":200,"ms":8,"version":"0.2.0","trace_id":"ae26505be9c75a52c177ae1e353108bb"}
+```
+
+Traefik followed the caller's decision, notes followed Traefik's, and nothing was stored: Tempo answers with an empty trace. The log line still has the trace ID. Traefik's docs on its own rate: "root spans (i.e., spans initiated by Traefik) are sampled according to this rate, while child spans inherit the sampling decision of their parent". The rate is `--tracing.sampleRate`, default 1.0: everything.
+
+Keeping a fraction is **head sampling**, decided at the start; the docs: "The primary downside to head sampling is that it is not possible to make a sampling decision based on data in the entire trace. For example, you cannot ensure that all traces with an error within them are sampled". **Tail sampling** decides after the trace is complete ("by considering all or most of the spans within the trace"), so it can keep every error and every slow one. It's done in a Collector, which then has to hold every trace's spans until it decides.
+
+**Pay.** What keeping everything costs here:
+
+```
+$ pq 'sum(rate(otelcol_receiver_accepted_spans[5m]))'
+{} => 34.41824704499608 @[1796715111.728]
+$ pq 'sum(rate(traefik_service_requests_total[5m]))'
+{} => 12.833818846243517 @[1796715111.854]
+$ pq 'sum(rate(tempo_distributor_bytes_received_total[5m]))'
+{} => 13844.78492864052 @[1796715111.989]
+$ kubectl -n monitoring get pod -l app=tempo -o jsonpath='{.items[0].spec.nodeName}{"\n"}'
+lima-k-w2
+```
+
+About 34 spans a second for 13 requests a second at the gateway, 13.8 KB a second into Tempo. On disk, the block directory grew from 5,532 KB to 7,704 KB in four minutes (measured with `du` on lima-k-w2): about 0.8 GB a day. Three days won't fit in 2 GiB, so the retention I copied from Prometheus goes down to one day:
+
+```
+$ sed -i 's/block_retention: 72h/block_retention: 24h/' m/tempo.yaml && grep -c 'block_retention: 24h' m/tempo.yaml
+2
+$ kubectl apply -f m/tempo.yaml | grep configured && kubectl -n monitoring rollout restart deploy/tempo >/dev/null && kubectl -n monitoring rollout status deploy/tempo --timeout=300s | tail -1
+configmap/tempo configured
+deployment "tempo" successfully rolled out
+$ curl -s localhost:3200/api/v2/traces/eb312c3370caea9343e9628249e118a4 > /tmp/trace.json && python3 tree.py /tmp/trace.json
+  start     took  span
+    0.0     16.2  traefik: GET  [95ac743970ddcfd2]  (parent 628be76c585d174e, from outside)
+    0.5     15.6    traefik: ReverseProxy  [ff5d1f212a4f4dfd]
+    0.9     14.9      notes: GET /api/notes/{id}  [58fa0063537cb774]
+    1.0      0.1        notes: pool.acquire  [12311b38f3742d99]
+    1.0      0.3        notes: SELECT  [86c6a3475e90454a]
+    1.4     14.3        notes: render  [679f6af6c5fdebd9]
+```
+
+The trace from Brick 4 survived the restart: it's on the volume. A busier system samples instead (keep 10% plus every error and slow one, by tail sampling) or keeps traces for hours, not days. Metrics stay cheap and long; traces stay detailed and short.
+
+## Do it yourself
+
+<Steps>
+
+1. Deploy Tempo and the Collector, and point Traefik at the Collector. Send a request with your own `traceparent` and find your parent-id in Tempo's answer.
+2. Build notes 0.2.0 and run it locally against a Postgres container (`podman run … postgres:18.7-alpine`) with `SLOW_PCT=50`. Check the log lines carry the `trace_id` you sent.
+3. Ship it and Postgres by pull request. Fetch a slow trace and a failed one with TraceQL, and print them as trees.
+4. Remove `otel.SetTextMapPropagator(...)` from notes, rebuild, and send a traced request. What does Tempo show now, and why?
+5. Set `--tracing.sampleRate=0.1` on Traefik for five minutes. How many of 20 traced-by-you requests (flag `01`) are stored? How many of the load generator's?
+6. Measure Tempo's block directory over ten minutes and work out how many days fit in 2 GiB.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="notes' server span has Traefik's ReverseProxy span as its parent. How did notes learn that span's ID?"
+  options={[
+    'Tempo matched the two spans by their start times later on',
+    'Traefik sent it in the traceparent header of the request',
+    'The Collector rewrote notes\' span with the right parent ID',
+  ]}
+  answer={1}
+>
+Each hop sends a new `traceparent` with its own span as the parent-id. The backend only joins what the programs already linked.
+</Quiz>
+
+<Quiz
+  question="A request arrives with traceparent flags 00. With the SDK's default sampler, what does notes do?"
+  options={[
+    'Records spans anyway, since it has no sampler configured',
+    'Starts a new trace with a fresh ID and records that one',
+    'Follows the caller and records nothing for this request',
+  ]}
+  answer={2}
+>
+The default follows the parent's sampled flag. The trace ID still exists, so the log line carries it, but Tempo has nothing.
+</Quiz>
+
+<Quiz
+  question="Why is tail sampling able to keep every failed request when head sampling can't?"
+  options={[
+    'It decides after seeing the whole trace, errors included',
+    'It runs in every service, so each can keep its own errors',
+    'It samples logs as well, which always record the errors',
+  ]}
+  answer={0}
+>
+Head sampling decides at the first span, before anything has failed. Tail sampling waits for the trace to finish, at the cost of holding spans in a Collector.
+</Quiz>
+
+<Quiz
+  question="Where does a per-request value like the note ID belong?"
+  options={[
+    'A Prometheus label, so it can be summed by note',
+    'A span attribute and a field in the log line',
+    'A Loki label, so each note gets its own stream',
+  ]}
+  answer={1}
+>
+Unbounded values go where data is stored per request: spans and log lines. Labels make series and streams, one per value.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s61-teachback" prompt="Explain to a teammate, in 5–6 sentences, how one request becomes one trace across Traefik, notes and Postgres, how you'd find the slow ones and their logs, and what sampling and retention trade away." revealLabel="Compare with a model answer">
+*Model answer:* Each program records spans (a name, start and end, its own ID, the trace ID and its parent's ID) and sends them through a Collector to Tempo, which joins them by trace ID. The IDs travel in the W3C `traceparent` header: Traefik starts a trace or continues the caller's, and sends notes a header naming its own span as the parent; notes' HTTP middleware reads it, and every span made from the request's context, including each database query, becomes a child. TraceQL finds traces by what happened (`{ resource.service.name = "notes" && duration > 250ms }`, `{ status = error }`), the tree shows which span took the time, and the `trace_id` in each log line joins the two. Keeping every trace costs disk in proportion to traffic: here 0.8 GB a day, so retention is one day. Head sampling keeps a fixed share decided up front and can miss the rare error; tail sampling decides after the trace is complete and can keep all errors and slow ones, at the cost of buffering in the Collector.
+</Think>
+
+**Next:** S62, dashboards that answer questions: RED for notes and USE for the nodes, built from the metrics of S60, with links to these traces and logs.
