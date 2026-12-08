@@ -1,0 +1,274 @@
+---
+title: 'S64 · Review #9 and the observability gate'
+description: "A cumulative check of sessions 58 to 63 from memory, mixed questions, a teach-back of one request's path through logs, metrics and traces, and the gate for phase 9 and the mid-course milestone: someone breaks notes' database in a way you don't know, a burn-rate alert pages, and you find the cause from a trace in under 10 minutes."
+sidebar:
+  label: 'S64 · Review #9 + gate'
+  order: 64
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: review + gate · ≈3 h">
+Recall without notes, mixed questions, a teach-back, then the gate. 🏁 **Milestone: mid.** After this, the course moves from building the platform to running it: reliability, security, and the platform as a product. The [observability sheet](../sheet-observability/) has the phase on one page; use it after the recall, not during.
+</Aside>
+
+## Part 1 · Recall, from memory
+
+<Think id="pf-s64-recall-logs" prompt="S58: where do a pod's logs live on the node, what carries them to Loki, what does Loki index, and what's the difference between |= and | json?" revealLabel="Check">
+Under `/var/log/pods/<namespace>_<pod>_<uid>/<container>/`, written by the container runtime. Alloy, a DaemonSet with that directory mounted read-only (and SELinux `spc_t`), tails the files, adds `namespace`, `pod` and `container` labels, and pushes to Loki. Loki indexes only the labels; lines are stored compressed per stream. `|=` is a substring match on the raw line (cheap); `| json` parses each line into fields you can filter on (costlier), so put `|=` first.
+</Think>
+
+<Think id="pf-s64-recall-types" prompt="S59: the three metric types, an example of each from notes or the exporter, and why notes labels requests by route and not by path." revealLabel="Check">
+A counter only goes up (`notes_http_requests_total{route, code}`); a gauge goes up and down (`notes_http_requests_in_flight`, `gitea_pull_requests`); a histogram counts observations into cumulative buckets plus `_sum` and `_count` (`notes_http_request_duration_seconds`). A label value is a new series: by path, every note ID ever requested would be one. By route pattern, there's one.
+</Think>
+
+<Think id="pf-s64-recall-rate" prompt="S60: rate(x[1m]) over samples 517, 547, 578, 604 taken 15 s apart. Work it out, say why increase() gave 116 and 117.33 for two pods, and why rate(x[10s]) returned nothing." revealLabel="Check">
+(604 − 517) / 45 s = 1.933 per second. `increase` extrapolates the 45 s between first and last sample to the whole 60 s window: 87 × 60/45 = 116, and 88 × 60/45 = 117.33, hence the fraction. A 10 s window holds at most one sample with a 15 s scrape, and a rate needs two.
+</Think>
+
+<Think id="pf-s64-recall-trace" prompt="S61: write a traceparent header and label its parts. When Traefik forwards a request to notes, what changes in it and what stays?" revealLabel="Check">
+`00-eb312c3370caea9343e9628249e118a4-628be76c585d174e-01`: version, trace ID (16 bytes), parent ID (the caller's span, 8 bytes), flags (`01` = sampled). Traefik keeps the trace ID and the flags and replaces the parent ID with its own ReverseProxy span's ID, so notes' server span becomes that span's child.
+</Think>
+
+<Think id="pf-s64-recall-dash" prompt="S62: the two questions the dashboards answer, the method for each, and three ways a panel misled on the first read." revealLabel="Check">
+Are users OK (RED: rate, errors, duration per service, from Traefik and from notes) and is any machine short of something (USE: utilization, saturation from PSI, errors per resource, from node_exporter). It misled when web disappeared from the error ratio because it had no errors (fixed with `or … * 0`), when Traefik's service names were unreadable, and when the 95th percentile flipped between 25 and 300 ms because notes' slow 5% put it on the edge between two groups. And a CPU at 100% that users didn't feel.
+</Think>
+
+<Think id="pf-s64-recall-slo" prompt="S63: notes' two objectives and their budgets, the page rule's two windows and burn rate, and what fired on the first evaluation and why." revealLabel="Check">
+Availability 99.5% (0.5% may fail) and latency 98% within 250 ms (2% may be slow), over 30 days. Page when the 1-hour **and** 5-minute ratios are both over 14.4 × the budget (2% of the month's budget in an hour), or the 6-hour and 30-minute over 6 ×. Two tickets fired at once: notes' history (2% failing, 5% slow since S59) had burned both budgets at 2.5–4 × for hours.
+</Think>
+
+## Part 2 · Mixed questions
+
+<Quiz
+  question="A Loki query is slow. Which change helps most?"
+  options={[
+    'Parse every line with | json before any filtering',
+    'Narrow the labels and time range, then |= before | json',
+    'Add the request ID as a label so it can be indexed',
+  ]}
+  answer={1}
+>
+Labels and time pick which chunks are read at all; a substring filter before the parser means only matching lines get parsed. A per-request label would make a stream per request.
+</Quiz>
+
+<Quiz
+  question="A pod restarted and its counter went 631, 0, 28. What does rate() over that window treat the drop as?"
+  options={[
+    'A reset: it counts 631 → 0 → 28 as continued growth',
+    'A negative rate for the window that holds the drop',
+    'Missing data, so the series is left out of the result',
+  ]}
+  answer={0}
+>
+"Breaks in monotonicity (such as counter resets due to target restarts) are automatically adjusted for." `resets()` counts them.
+</Quiz>
+
+<Quiz
+  question="A trace shows Traefik's spans but notes' spans are a separate trace. What is the most likely cause?"
+  options={[
+    'Tempo has not finished joining the spans of the trace',
+    'notes is sampling only a fraction of all its requests',
+    'notes is not reading the traceparent header it receives',
+  ]}
+  answer={2}
+>
+Without a propagator (or with middleware that drops the header), notes starts a new trace. Each piece is complete, but nothing links them.
+</Quiz>
+
+<Quiz
+  question="Why are histograms, not summaries, the right choice for a service with several replicas?"
+  options={[
+    'They take less memory per series in the client library',
+    'Bucket counts from pods add up; percentiles from pods do not',
+    'They are the only type Grafana can draw as a heatmap panel',
+  ]}
+  answer={1}
+>
+`sum by (le)` across pods gives the service's distribution. Averaging each pod's 95th percentile gives a number that isn't the service's 95th.
+</Quiz>
+
+<Quiz
+  question="A node is at 100% CPU and the services dashboard shows no change. What do you do?"
+  options={[
+    'Page whoever is on call, since a saturated node is an outage',
+    'Restart the busiest pods on that node to free the processors',
+    'Nothing urgent; find what uses it in working hours',
+  ]}
+  answer={2}
+>
+Page on symptoms. In S62 the busy loops were BestEffort and lost every contest for CPU to the real pods (weight 1 against 23).
+</Quiz>
+
+<Quiz
+  question="notes fails 1% of requests for a week. With S63's rules, what happens?"
+  options={[
+    'A ticket: twice the budget rate over 3 days and 6 hours',
+    'A page: 1% is above the 0.5% budget every 5 minutes',
+    'Nothing: no page or ticket rule fires below 14.4× the budget',
+  ]}
+  answer={0}
+>
+1% ÷ 0.5% = a burn rate of 2. That's under 6 and 14.4 (no page) and under 3 (no 1-day ticket), but over 1 on both 3 days and 6 hours: a ticket.
+</Quiz>
+
+## Part 3 · Teach-back and retro
+
+<Think id="pf-s64-teachback" prompt="Explain to a new teammate what this platform records about one request to notes, from the moment it reaches Traefik to the moment someone is paged about it. Use: access log, Alloy, Loki, counter, histogram, scrape, traceparent, span, Collector, Tempo, recording rule, burn rate, Alertmanager." revealLabel="Compare with a model answer">
+*Model answer:* Traefik writes a JSON access log line, which Alloy on that node tails and sends to Loki with the namespace, pod and container as labels; it also counts the request and times it in histograms that Prometheus scrapes every 5 s. Traefik continues or starts a trace and passes `traceparent` to notes, which records a server span, a span per database query and one of its own, and sends them through the Collector to Tempo; notes also counts and times the request (scraped every 15 s) and logs one JSON line with the trace ID. Every 30 s Prometheus turns the counters into recording rules, the share of failed and slow requests over windows from 5 minutes to 3 days, and alerting rules compare them with 14.4, 6, 3 and 1 × the error budget. When one fires, Alertmanager groups it, mutes the ticket if the page is firing, and sends it to the right receiver. The person paged opens the services dashboard to see how wide it is, a failed or slow trace to see which step, the log lines by trace ID for detail, and git for what changed.
+</Think>
+
+<Think id="pf-s64-retro" prompt="Retro, honestly: which phase 9 session was hardest, which hands-on did you skip, and what in this setup would you not trust with a real team yet?" revealLabel="Done">
+Write your own. Mine: S61, because three new components had to work together before anything showed up. And I wouldn't trust: a monitoring stack applied by hand and not in git; every observability component on one 2-CPU node; Grafana and Alertmanager with state in `emptyDir`; one Prometheus with no copy, so if it's down nothing alerts, and nothing says so; and SLOs nobody outside this course agreed to.
+</Think>
+
+## Part 4 · The gate
+
+The plan's gate for phase 9: **an injected fault fires a burn-rate alert, and you find the cause from the trace in under 10 minutes.** The clock starts at the page and stops when you can say what broke, in which component, and why the trace shows it.
+
+`fault.sh` breaks notes' database in one of two ways, picked at random. It prints only `done`:
+
+```bash
+#!/bin/bash
+# fault.sh: breaks notes' database in one of two ways, chosen at random, and says only "done".
+# Someone other than the on-call runs it. "fault.sh undo" puts things back, whichever it was.
+psql() { kubectl -n notes exec postgres-0 -- psql -U notes -d notes -qtAc "$1"; }
+case "${1:-}" in
+  undo)
+    psql "DO \$\$ BEGIN
+      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'notes' AND column_name = 'body') THEN
+        ALTER TABLE notes RENAME COLUMN body TO text; END IF;
+      IF EXISTS (SELECT 1 FROM information_schema.views WHERE table_name = 'notes') THEN
+        DROP VIEW notes; ALTER TABLE notes_data RENAME TO notes; END IF;
+    END \$\$;" && echo undone ;;
+  *)
+    if (( RANDOM % 2 )); then
+      psql "ALTER TABLE notes RENAME COLUMN text TO body"            # a migration run by hand, too early
+    else
+      psql "ALTER TABLE notes RENAME TO notes_data; CREATE VIEW notes AS SELECT d.* FROM notes_data d, pg_sleep(0.3)"
+    fi && echo done ;;
+esac
+```
+
+Ask someone to run it without telling you when, or run it yourself and look away from the terminal. Then wait for the page. Do Gate A before reading my run below.
+
+### Gate A · The lab
+
+My run. A script played the someone else: it waited for an hour with no availability failures, then a random 1 to 4 minutes, ran `fault.sh` and recorded only when. I wrote `fault.sh`, so I knew the two possibilities, but not which one ran or when. Another script recorded when the page reached the sink. The fault went in, and the page came **30 minutes 49 seconds later**. From there, every command I ran, with its time after the page:
+
+```
+# T+0m22s
+$ cut -c1-60 --complement page.json | cut -c1-200; jq -r ".slo, .summary" page.json
+":"notification","channel":"page","status":"firing","alert":"NotesErrorBudgetBurn","slo":"latency","severity":"page","summary":"notes latency: error budget burning too fast (page); objective 98%"}
+latency
+notes latency: error budget burning too fast (page); objective 98%
+# T+0m25s
+$ python3 ~/s62/dash/check.py ~/s62/dash/out/services-red.json "Share slower than 250 ms, by pod" "Share failing"
+[Every service, at the gateway] Share failing
+    notes-notes: 0.0%
+    web-web: 0.0%
+[notes] Share failing
+    failing: 0.0%
+[notes: which pod?] Share slower than 250 ms, by pod
+    notes-77b7dbb754-xbfc2: 100.0%
+    notes-77b7dbb754-ttqf9: 100.0%
+# T+0m28s
+$ search "{ resource.service.name = \"notes\" && duration > 250ms }" 1 > /tmp/slow.json; jq -c ".traces[] | {traceID, rootTraceName, durationMs}" /tmp/slow.json
+{"traceID":"42f4c73ae8a3ca794c110045ec72798","rootTraceName":"GET","durationMs":400}
+# T+0m28s
+$ curl -s localhost:3200/api/v2/traces/42f4c73ae8a3ca794c110045ec72798 > /tmp/trace.json && tree /tmp/trace.json
+  start     took  span
+    0.0    322.5  traefik: GET  [a02ade5720a8a0af]
+    0.2    322.1    traefik: ReverseProxy  [8666acc5c62639c6]
+   79.6    321.2      notes: GET /api/notes/{id}  [372a099dbc68aa6a]
+   79.7      0.0        notes: pool.acquire  [75e8836edc817e07]
+   79.7    301.6        notes: SELECT  [fe96c1f9550e5b89]
+  381.4     19.2        notes: render  [58a99808fde46c5a]
+# T+0m32s
+$ tree /tmp/trace.json attrs SELECT | grep -vE "^  (net|server|network)"
+# notes: SELECT  kind=client
+  db.system.name = postgresql
+  user.name = notes
+  db.namespace = notes
+  db.query.text = SELECT text FROM notes WHERE id = $1
+  db.operation.name = SELECT
+  pgx.rows_affected = 1
+# T+0m36s
+$ git -C ~/s56/ana log --since=2.hours --format="%h %an %ar  %s" main
+822929c ana 2 hours ago  Merge pull request 'notes: a bad release (FAIL_PCT 50)' (#25) from notes-bad into main
+75c74d2 ana 2 hours ago  notes: a bad release (FAIL_PCT 50)
+# T+0m36s
+$ kubectl -n notes exec postgres-0 -- psql -U notes -d notes -c "EXPLAIN ANALYZE SELECT text FROM notes WHERE id = 1"
+                                                            QUERY PLAN                                                             
+-----------------------------------------------------------------------------------------------------------------------------------
+ Nested Loop  (cost=0.29..8.33 rows=1 width=10) (actual time=300.942..300.949 rows=1.00 loops=1)
+   Buffers: shared hit=3
+   ->  Index Scan using notes_pkey on notes_data d  (cost=0.29..8.30 rows=1 width=10) (actual time=0.042..0.047 rows=1.00 loops=1)
+         Index Cond: (id = 1)
+         Index Searches: 1
+         Buffers: shared hit=3
+   ->  Function Scan on pg_sleep  (cost=0.00..0.01 rows=1 width=0) (actual time=300.892..300.893 rows=1.00 loops=1)
+ Planning:
+   Buffers: shared hit=82
+ Planning Time: 1.230 ms
+ Execution Time: 300.998 ms
+(11 rows)
+
+# T+0m55s
+$ cd ~/s56/ana && gitas ana fetch -q origin && git log --since=3.hours --format="%h %an %ar  %s" origin/main; cd ~/s64
+8a61beb ana 2 hours ago  Merge pull request 'Revert: notes, a bad release (FAIL_PCT 50)' (#26) from notes-revert into main
+7773d0c ana 2 hours ago  Revert: notes, a bad release (FAIL_PCT 50)
+822929c ana 2 hours ago  Merge pull request 'notes: a bad release (FAIL_PCT 50)' (#25) from notes-bad into main
+75c74d2 ana 2 hours ago  notes: a bad release (FAIL_PCT 50)
+# T+0m55s
+$ kubectl -n notes exec postgres-0 -- psql -U notes -d notes -c "\\dv notes" -c "\\dt notes*"
+         List of views
+ Schema | Name  | Type | Owner 
+--------+-------+------+-------
+ public | notes | view | notes
+(1 row)
+
+           List of tables
+ Schema |    Name    | Type  | Owner 
+--------+------------+-------+-------
+ public | notes_data | table | notes
+(1 row)
+
+# T+1m02s
+$ bash fault.sh undo
+undone
+# T+1m02s
+$ kubectl -n notes exec postgres-0 -- psql -U notes -d notes -c "EXPLAIN ANALYZE SELECT text FROM notes WHERE id = 1" | grep -E "Scan|Execution"
+ Index Scan using notes_pkey on notes  (cost=0.29..8.30 rows=1 width=10) (actual time=0.013..0.013 rows=1.00 loops=1)
+ Execution Time: 0.035 ms
+T+1m08s  latency alerts: page firing ticket firing  (5m=1.000 1h=0.321)
+T+4m55s  notification: page resolved latency
+```
+
+How it read, step by step:
+
+1. **The page** said *latency*, not availability: requests are slow, not failing.
+2. **The dashboard**: nothing failing, and *both* pods 100% slow. Not one bad pod, not the 1% slow on purpose: every request.
+3. **A slow trace**: of 322 ms at the gateway, 301.6 ms is one `SELECT`. notes itself is fine; the database answers slowly.
+4. **The span's attributes**: the query is `SELECT text FROM notes WHERE id = $1`, a primary-key lookup that takes well under a millisecond. Not notes' deliberately slow query either, which has its own text.
+5. **What changed?** My first `git log` read a clone that hadn't fetched, and showed S63's bad release as the newest change, which could have sent me the wrong way. Fetched, it showed the revert, 2 hours old. Nothing new had gone through git.
+6. **The database, asked directly**: `EXPLAIN ANALYZE` shows a nested loop over a table called `notes_data` and a `pg_sleep` call. `notes` is now a **view** that sleeps 300 ms on every query. A change made by hand, inside the database, which no deploy, no dashboard and no git log could show. The plan named it at **T+36 s**, the catalogue confirmed it at T+55 s.
+
+Undone at T+1m02s, the lookup took 0.035 ms again. The page resolved at T+4m55s, when the 5-minute ratio had fallen under 28.8% (and Alertmanager's 5-minute group tick happened to come at the same moment). **Gate passed**: the page came from a burn-rate rule, and the trace pointed at the cause within a minute.
+
+**Why the page took 31 minutes.** By the Workbook's arithmetic, every request slow is a burn rate of 50, so the 1-hour ratio should reach 14.4 × 2% = 28.8% after about 17 minutes. At 17 minutes it was 15%. The reason is in the request rate: 4.4 a second before the fault, 1.9 during it. The lab's load generator is a closed loop (S68): each client waits for its answer before sending the next, so when notes slowed down, so did the traffic. Fewer slow requests per minute, against a full hour of fast ones, and the ratio climbed at half the speed. Real users behave partly like that too: when a service gets slow, fewer requests arrive, and a ratio-based alert arrives later than the arithmetic suggests. The 6-hour and 30-minute pair, or a ticket, catches the slow burn the fast pair is late for.
+
+### Gate B · Dristi
+
+The same drill on the cluster from S52's and S57's Gate B, with Dristi as the service.
+
+1. **Signals.** Dristi's logs are JSON with a trace ID per line. Its requests are counted and timed by route, and it's traced with the OpenTelemetry Java agent (or your stack's SDK), sending to the Collector, with its database calls as spans.
+2. **Dashboards.** Add Dristi's rows to the services dashboard spec (gateway, then its own metrics, then which pod), and its database to the nodes view if it runs elsewhere.
+3. **Objectives.** Two SLOs for Dristi that someone else agrees are right for its users, with budgets in requests per 30 days. Generate the rules with your `slo.py` and route pages and tickets.
+4. **Drill.** Someone else breaks Dristi in a way you don't know: a renamed column, a slow query, a wrong environment variable, a revoked grant. Time it from page to cause, and write it up: the timeline, what you looked at, what was missing.
+
+Pass when the page comes from a burn-rate rule, not a person watching, and the cause is named from a trace within 10 minutes of it.
+
+**Next:** Phase 10, reliability engineering. S65 starts with incident response: roles, communication and severity, and a mock incident run like a real one.

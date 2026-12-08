@@ -1,0 +1,134 @@
+---
+title: 'Sheet · Observability'
+description: "Phase 9 on one page: logs, metrics and traces (what each answers, where it lives, how to query it, and what makes it expensive), RED and USE dashboards as code, panels that mislead, SLOs, error budgets and multiwindow burn-rate alerts, Alertmanager's routing, and where to look when something's wrong."
+sidebar:
+  label: 'Sheet · Observability'
+  order: 65
+---
+
+From sessions [S58](../s58-logs/) to [S64](../s64-review-9/). Lab: the hand-built cluster (workers at 2.5 GiB), Loki 3.7 with Alloy 1.22, Prometheus 3.16 with node_exporter 1.13 and Alertmanager 0.35, Tempo 3.1 with the OpenTelemetry Collector 0.166, Grafana 13.3, notes 0.2.0 (Go, client_golang, OpenTelemetry Go 1.48) on Postgres 18.
+
+## Three signals
+
+| | Logs (S58) | Metrics (S59, S60) | Traces (S61) |
+|---|---|---|---|
+| answers | what happened to this request, in words | how many, how fast, how full, over time | where one request spent its time, across services |
+| unit | a line, with a few labels | a number per series, every scrape | a span per step, joined by trace ID |
+| here | Alloy on each node → Loki | Prometheus pulls `/metrics` | SDK → Collector → Tempo |
+| query | LogQL | PromQL | TraceQL, or by trace ID |
+| what costs | labels (streams), volume | **labels** (series) | volume (spans per request) |
+| per-request values (IDs, paths) | in the line | **never** a label | span attributes |
+| kept here | 72 h | 3 days | 24 h |
+
+Joined by one field: notes writes `trace_id` in every log line, Grafana links it to Tempo, and Tempo links a span back to the logs.
+
+## Logs (S58)
+
+- One JSON object per line, written to stdout. The node keeps them under `/var/log/pods`; Alloy (a DaemonSet) tails them, adds `namespace`, `pod` and `container`, and pushes them to Loki.
+- Loki indexes **only labels**. Few values, used to select. Everything else stays in the line.
+
+```
+{namespace="notes"}                                  # select streams by label
+{namespace="notes"} |= "trace_id"                    # substring filter (cheap; put it first)
+{namespace="traefik"} | json | DownstreamStatus >= 500   # parse, then filter on a field
+sum by (code) (count_over_time({namespace="notes"} | json [5m]))   # lines → numbers
+```
+
+## Metrics (S59, S60)
+
+| Type | Goes | Read it with |
+|---|---|---|
+| counter | only up (reset to 0 on restart) | `rate()`, `increase()` |
+| gauge | up and down | the value, `avg_over_time()` |
+| histogram | counts in cumulative buckets, plus `_sum` and `_count` | `histogram_quantile()`, or a bucket ÷ `_count` |
+
+- Label by **route pattern**, never path or user. Export zeros up front for known label values.
+- Scrape by annotation (`prometheus.io/scrape`, `/port`, `/path`); relabel to `namespace`, `pod`, `app`, `node`.
+
+```
+rate(x_total[5m])                                    # per second; window ≥ 4 scrape intervals; handles resets
+sum by (code) (rate(x_total[5m]))                    # aggregate before you divide
+sum(rate(x_total{code=~"5.."}[5m])) / sum(rate(x_total[5m]))        # error ratio
+histogram_quantile(0.99, sum by (le) (rate(x_bucket[5m])))          # an estimate, interpolated in a bucket
+1 - sum(rate(x_bucket{le="0.25"}[5m])) / sum(rate(x_count[5m]))     # share slower than a boundary: exact
+topk(5, count by (__name__) ({__name__=~".+"}))      # where the series are
+```
+
+## Traces (S61)
+
+```
+traceparent: 00-<trace-id, 32 hex>-<parent span id, 16 hex>-<flags: 01 sampled>
+```
+
+- Each hop reads the header, makes its spans children of that parent, and sends a new header with its own span as the parent.
+- In Go: `otelhttp.NewHandler` (server spans), `otelpgx` (a span per query, statement with `$1` not values), `tracer.Start(ctx, …)` for your own; pass `ctx` everywhere.
+- The Collector batches, limits memory, and forwards; programs only know its address. OTLP: gRPC 4317, HTTP 4318.
+- Default sampler: follow the caller's flag, sample everything with no caller. **Head** sampling decides up front and can miss rare errors. **Tail** sampling decides on the whole trace, in a Collector.
+- Cost: here 34 spans/s for 13 requests/s, about 0.8 GB a day, so 24 h retention.
+
+```
+{ resource.service.name = "notes" && kind = server && duration > 250ms }
+{ resource.service.name = "notes" && status = error }
+{ span.url.path = "/api/notes/7" }
+```
+
+Tempo leaves the newest 30 s out of searches; a lookup by ID (`/api/v2/traces/ID`) doesn't wait.
+
+## Dashboards (S62)
+
+| Method | For | Panels |
+|---|---|---|
+| RED | services: are users OK? | requests/s · share failing · how slow (50/90/99%, share slower than X) |
+| USE | resources: is a machine short of something? | utilization (busy %) · saturation (PSI: time something waited) · errors |
+
+- One question per dashboard, as its first panel; read top to bottom (every service, one service, which pod).
+- Grafana from files: data sources, dashboard provider, dashboards; `allowUiUpdates: false`; its disk can be empty.
+- Dashboards as code: a short spec generates the JSON; a check runs every panel's query.
+
+| A panel misleads when | Fix |
+|---|---|
+| a service with no errors is missing from a ratio | `(bad or total * 0) / total` |
+| a percentile sits on the edge between two groups | pick percentiles away from it, or show share slower than X |
+| the estimate falls inside a wide bucket | buckets near the thresholds you care about |
+| a machine is busy but users are fine | page on RED; USE explains |
+
+## SLOs and alerts (S63)
+
+- **SLI** = good events ÷ all events. **SLO** = a target for it over a period. **Error budget** = 100% − SLO.
+- notes: availability 99.5% (non-5xx), latency 98% (within 250 ms), over 30 days.
+- **Burn rate** = how fast the budget goes; 1 = exactly used up at the end of the period.
+
+| Severity | Long window | Short window | Burn rate | Budget spent |
+|---|---|---|---|---|
+| page | 1 h | 5 min | 14.4 | 2% |
+| page | 6 h | 30 min | 6 | 5% |
+| ticket | 1 d | 2 h | 3 | 10% |
+| ticket | 3 d | 6 h | 1 | 10% |
+
+```yaml
+- record: notes:slo_errors_per_request:ratio_rate1h       # level:metric:operations
+  labels: {slo: availability}
+  expr: sum(rate(notes_http_requests_total{code=~"5.."}[1h])) / sum(rate(notes_http_requests_total[1h]))
+- alert: NotesErrorBudgetBurn
+  expr: (ratio_rate1h > (14.4 * 0.005) and ratio_rate5m > (14.4 * 0.005)) or (ratio_rate6h > (6 * 0.005) and ratio_rate30m > (6 * 0.005))
+  labels: {slo: availability, severity: page}
+```
+
+Alertmanager: **route** by labels to receivers; **group** (`group_wait`, `group_interval`, `repeat_interval`); **inhibit** tickets while the page fires; **silence** for planned work. Watch the watchers: `prometheus_notifications_errors_total`, `alertmanager_notifications_failed_total`.
+
+## When something's wrong
+
+| You see | Look at |
+|---|---|
+| a page for availability | services dashboard: every pod or one? then a failed trace's spans and their exception events; then what changed (`git log`, Argo CD history) |
+| a page for latency | a slow trace (`duration >`): which span holds the time |
+| a latency page much later than the arithmetic says | fewer requests: a closed-loop client slows down with the service, so slow requests weigh less in the ratio (S64) |
+| `git log` shows nothing new | `git fetch` first; then changes that never went through git (a hand-run migration, `kubectl edit`) |
+| a ticket on the first evaluation | the history: the long windows judged the past days |
+| no logs from a pod | Alloy on that node (its logs, SELinux denials), the pod's labels |
+| a target `up == 0` | the pod's annotations, port, NetworkPolicy, the relabel rules |
+| `rate()` returns nothing | window shorter than two scrapes |
+| a trace in two pieces | something in the path dropped `traceparent` |
+| Tempo answers `{"trace":{}}` | not sampled (flags `00`), or not flushed yet |
+| a panel with no data | `check.py`; label names; a ratio missing its zero |
+| alerts firing, nobody notified | Alertmanager routes and inhibitions, `amtool alert query`, the two notification counters |
