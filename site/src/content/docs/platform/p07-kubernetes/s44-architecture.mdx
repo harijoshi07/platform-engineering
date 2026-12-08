@@ -1,0 +1,374 @@
+---
+title: 'S44 · The architecture'
+description: "A one-node Kubernetes 1.37 cluster in the lab VM, taken apart: which processes run, which are started by systemd and which by the kubelet, what's in etcd, one Deployment followed through four loops by their events, and what stops working when the scheduler, the controller manager or a container is taken away."
+sidebar:
+  label: 'S44 · The architecture'
+  order: 44
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2.5 h">
+**a cluster to look at** → **one machine, from the inside** → **one change, four loops** → **take parts away**. Win: you can name every process on a Kubernetes node and say what it does. You can also predict which step of a deployment stalls when any one of them stops, and then watch it stall.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s44-recall-keeper" prompt="S43: keeper's three steps, every pass. And why did a restarted keeper start nothing when 3 processes were already running?" revealLabel="Check">
+Read the desired state, observe the actual state, act on the difference. It found its processes by the `KEEPER=web` label in `/proc`, not from memory, so a new keeper saw exactly what the old one would have seen: 3 wanted, 3 there, nothing to do. ([S43](../s43-desired-state/))
+</Think>
+
+<Think id="pf-s44-recall-containers" prompt="S26: what does a container runtime actually do to start a container, in kernel terms?" revealLabel="Check">
+In S26's `box`: re-exec itself into new namespaces, put the child in a cgroup with limits, mount the image's layers as an overlay and `pivot_root` into it, then mount `/proc`, `/dev` and `/sys` and start the program. A container is a process with a restricted view and a budget, which is why `ps` on the host shows it. `runc`, under containerd, does the same with more care. ([S26](../../p04-containers/s26-a-runtime-in-go/))
+</Think>
+
+## The problem
+
+keeper had one desired state (a file), one observer, one actor, on one machine. Kubernetes runs hundreds of kinds of objects across thousands of machines, edited by many people and programs at once. The question for today: which parts keep the desired state, which parts watch it, which ones act, and what happens when one of them is missing? The docs: "A Kubernetes cluster consists of a control plane plus a set of worker machines, called nodes, that run containerized applications."
+
+**The lab.** **kind** ("Kubernetes in Docker", here in podman) runs each node as a container with the real Kubernetes components inside. It's the quickest way to get a real cluster to take apart. S45 and S46 then build one from the pieces, by hand. Install the two binaries like trivy and act, checking their published checksums:
+
+```
+$ sha256sum -c kind-linux-arm64.sha256sum
+kind-linux-arm64: OK
+$ echo "$(cat kubectl.sha256)  kubectl" | sha256sum -c
+kubectl: OK
+$ kind version; kubectl version --client
+kind v0.33.0 go1.26.7 linux/arm64
+Client Version: v1.37.0
+Kustomize Version: v5.8.1
+$ cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers
+cpuset cpu io memory pids
+```
+
+The last line matters for rootless podman: kind needs the `cpu` and `memory` cgroup controllers delegated to your user, and Fedora does that by default. Stop Moto and anything else large first: the cluster takes about 700 MB of the VM's 2 GB.
+
+## Brick 1 · A cluster to look at
+
+```
+$ export KIND_EXPERIMENTAL_PROVIDER=podman
+$ time kind create cluster --name s44 --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5 2>&1 | tail -15
+ ✓ Preparing nodes 📦 
+ • Writing configuration 📜  ...
+ ✓ Writing configuration 📜
+ • Starting control-plane 🕹️  ...
+ ✓ Starting control-plane 🕹️
+ • Installing CNI 🔌  ...
+ ✓ Installing CNI 🔌
+ • Installing StorageClass 💾  ...
+ ✓ Installing StorageClass 💾
+Set kubectl context to "kind-s44"
+You can now use your cluster with:
+
+kubectl cluster-info --context kind-s44
+
+Thanks for using kind! 😊
+
+real	0m53.069s
+user	0m11.999s
+sys	0m3.872s
+```
+
+The image is pinned by digest, as kind's release notes ask ("You *must* use the `@sha256` digest"). Then the parts:
+
+```
+$ kubectl get nodes
+NAME                STATUS   ROLES           AGE   VERSION
+s44-control-plane   Ready    control-plane   26s   v1.37.0
+$ kubectl get pods -n kube-system -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName,OWNER:.metadata.ownerReferences[0].kind
+NAME                                        NODE                OWNER
+coredns-559f6c778d-6r45g                    s44-control-plane   ReplicaSet
+coredns-559f6c778d-l9jxp                    s44-control-plane   ReplicaSet
+etcd-s44-control-plane                      s44-control-plane   Node
+kindnet-x564g                               s44-control-plane   DaemonSet
+kube-apiserver-s44-control-plane            s44-control-plane   Node
+kube-controller-manager-s44-control-plane   s44-control-plane   Node
+kube-proxy-zstkf                            s44-control-plane   DaemonSet
+kube-scheduler-s44-control-plane            s44-control-plane   Node
+```
+
+Eight pods in `kube-system`, and the last column says who owns each one:
+
+- **etcd, kube-apiserver, kube-controller-manager, kube-scheduler**: the **control plane**, owned by the `Node`. Nothing in the cluster created them; the node's kubelet did, from files (brick 2).
+- **coredns**: the cluster's DNS server (S48), two replicas owned by a ReplicaSet, like any app.
+- **kube-proxy and kindnet**: one per node, owned by a DaemonSet. They program each node's network (S48).
+
+## Brick 2 · One machine, from the inside
+
+The node is a container, so `podman exec` gets a shell on it:
+
+```
+$ podman exec s44-control-plane ps -eo pid,ppid,rss,comm --sort=-rss | head -12
+    PID    PPID   RSS COMMAND
+    537     289 270120 kube-apiserver
+    563     273 99444 kube-controller
+    708       1 74936 kubelet
+    144       1 62856 containerd
+   1452    1259 55728 coredns
+   1425    1231 55076 coredns
+    648     326 48744 etcd
+    556     330 48212 kube-scheduler
+   1517    1214 37520 local-path-prov
+    877     776 36116 kube-proxy
+    967     777 33492 kindnetd
+$ podman exec s44-control-plane systemctl is-active kubelet containerd
+active
+active
+$ podman exec s44-control-plane ls /etc/kubernetes/manifests
+etcd.yaml
+kube-apiserver.yaml
+kube-controller-manager.yaml
+kube-scheduler.yaml
+$ podman exec s44-control-plane grep -E '^ *- --(etcd-servers|secure-port|authorization-mode)' /etc/kubernetes/manifests/kube-apiserver.yaml
+    - --authorization-mode=Node,RBAC
+    - --etcd-servers=https://127.0.0.1:2379
+    - --secure-port=6443
+```
+
+Ordered by memory (`RSS` in KiB): the API server is the largest by far. Then each part, in the docs' words:
+
+| Process | Started by | Job |
+|---|---|---|
+| `kubelet` | systemd | "An agent that runs on each node in the cluster. It makes sure that containers are running in a Pod." |
+| `containerd` | systemd | the container runtime: S26's work (namespaces, cgroups, a root filesystem), for every container on the node |
+| `etcd` | kubelet (static pod) | "Consistent and highly-available key value store used as Kubernetes' backing store for all cluster data." |
+| `kube-apiserver` | kubelet (static pod) | "The API server is the front end for the Kubernetes control plane." Everything else talks only to it. |
+| `kube-scheduler` | kubelet (static pod) | "watches for newly created Pods with no assigned node, and selects a node for them to run on." |
+| `kube-controller-manager` | kubelet (static pod) | dozens of loops like keeper's in one process: deployments, replica sets, nodes, jobs… |
+
+Only two things are services in the S01 sense: the kubelet and containerd. The kubelet reads `/etc/kubernetes/manifests` and runs every pod described there, by itself, without asking anyone. These are **static pods**: "Control plane components are deployed as static Pods, managed by the kubelet on specific nodes." That's how the API server can run as a pod before there's an API server to create pods: the kubelet bootstraps the control plane from files, and S43's lesson applies: delete a file, and the kubelet stops that pod.
+
+The API server's flags show its one connection to storage (`--etcd-servers`), its port, and that it authorizes requests (`Node,RBAC`: who may do what, which S74 uses). Only the API server talks to etcd; everything else, including the scheduler and the controllers, goes through the API server. So the next step is to look straight into etcd with its own client, using the certificates the API server uses:
+
+```
+# e='kubectl exec -n kube-system etcd-s44-control-plane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key'
+$ $e get /registry --prefix --keys-only | grep -c .
+359
+$ $e get /registry --prefix --keys-only | grep . | cut -d/ -f3 | sort | uniq -c | sort -rn | head -12
+     77 clusterroles
+     64 clusterrolebindings
+     49 serviceaccounts
+     45 events
+     22 apiregistration.k8s.io
+     13 configmaps
+     12 roles
+     12 rolebindings
+     11 flowschemas
+      9 pods
+      8 prioritylevelconfigurations
+      5 namespaces
+$ $e get /registry/namespaces/default | head -c 120 | od -c | head -4
+0000000   /   r   e   g   i   s   t   r   y   /   n   a   m   e   s   p
+0000020   a   c   e   s   /   d   e   f   a   u   l   t  \n   k   8   s
+0000040  \0  \n 017  \n 002   v   1 022  \t   N   a   m   e   s   p   a
+0000060   c   e 022 206 002  \n 353 001  \n  \a   d   e   f   a   u   l
+```
+
+359 keys for an empty cluster, under `/registry/<kind>/<namespace>/<name>`: mostly access rules (`clusterroles`, `clusterrolebindings`), service accounts, and events. Values are Kubernetes' own binary encoding (the `k8s\0` prefix, then protobuf), not JSON: etcd is the API server's private storage, not something you read or write. The whole cluster's desired state is in this one database, which is why the docs say "make sure you have a back up plan for the data."
+
+<Think id="pf-s44-think-etcd" prompt="Why should only the API server talk to etcd, when the scheduler and controllers could read and write it directly and save a hop?" revealLabel="Check">
+The API server is where every request is authenticated, authorized (RBAC), validated, defaulted, and versioned. If the scheduler wrote etcd directly, a bug in it could write anything, bypassing all of that. One door also means one place to watch from: clients `watch` the API server for changes instead of polling etcd. And the storage can change (encryption, a different etcd version, even a different database) without changing every component.
+</Think>
+
+## Brick 3 · One change, four loops
+
+A Deployment of two Caddy containers. Then the events, in order, with who reported each one:
+
+```
+$ kubectl create deployment web --image=docker.io/library/caddy:2.11 --replicas=2
+deployment.apps/web created
+$ kubectl rollout status deployment/web --timeout=120s
+Waiting for deployment "web" rollout to finish: 0 of 2 updated replicas are available...
+Waiting for deployment "web" rollout to finish: 1 of 2 updated replicas are available...
+deployment "web" successfully rolled out
+$ kubectl get deployment,replicaset,pods -l app=web
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/web   2/2     2            2           33s
+
+NAME                            DESIRED   CURRENT   READY   AGE
+replicaset.apps/web-89d87cbff   2         2         2       33s
+
+NAME                      READY   STATUS    RESTARTS   AGE
+pod/web-89d87cbff-lvb8t   1/1     Running   0          33s
+pod/web-89d87cbff-wsvqf   1/1     Running   0          33s
+$ kubectl get events --sort-by=.metadata.creationTimestamp -o custom-columns=WHO:.source.component,REASON:.reason,OBJECT:.involvedObject.kind,MESSAGE:.message | cut -c1-120
+WHO                     REASON              OBJECT       MESSAGE
+replicaset-controller   SuccessfulCreate    ReplicaSet   Created pod: web-89d87cbff-wsvqf
+kubelet                 Pulling             Pod          Pulling image "docker.io/library/caddy:2.11"
+deployment-controller   ScalingReplicaSet   Deployment   Scaled up replica set web-89d87cbff from 0 to 2
+default-scheduler       Scheduled           Pod          Successfully assigned default/web-89d87cbff-lvb8t to s44-contro
+replicaset-controller   SuccessfulCreate    ReplicaSet   Created pod: web-89d87cbff-lvb8t
+default-scheduler       Scheduled           Pod          Successfully assigned default/web-89d87cbff-wsvqf to s44-contro
+kubelet                 Pulling             Pod          Pulling image "docker.io/library/caddy:2.11"
+kubelet                 Created             Pod          Container created
+kubelet                 Started             Pod          Container started
+kubelet                 Pulled              Pod          Successfully pulled image "docker.io/library/caddy:2.11" in 23.
+kubelet                 Created             Pod          Container created
+kubelet                 Started             Pod          Container started
+kubelet                 Pulled              Pod          Successfully pulled image "docker.io/library/caddy:2.11" in 8.8
+$ kubectl get pod/web-89d87cbff-lvb8t -o jsonpath='{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\n"}'
+ReplicaSet/web-89d87cbff
+$ kubectl get pod/web-89d87cbff-lvb8t -o jsonpath='{range .metadata.managedFields[*]}{.manager}{" "}{.operation}{" "}{.subresource}{"\n"}{end}'
+kube-controller-manager Update 
+kubelet Update status
+```
+
+(The events command cuts lines at 120 characters.) One `kubectl create` wrote one object, a Deployment. Everything else was loops, each watching the API server for one kind of object and writing another:
+
+1. **deployment-controller** saw a Deployment with no ReplicaSet for its template, and created one: "Scaled up replica set web-89d87cbff from 0 to 2."
+2. **replicaset-controller** saw a ReplicaSet wanting 2 with 0 pods matching, and created two Pods, with no node.
+3. **default-scheduler** saw Pods with no node, chose one for each, and wrote the choice: "Successfully assigned … to s44-control-plane."
+4. **kubelet** on that node saw Pods assigned to it and not running, pulled the image, and had containerd start the containers. It writes the result back as the Pod's `status`.
+
+That's keeper, cut into four loops that each own one step. Events show up in the order they were stored, which is not quite the order things happened, because the loops run at the same time. The pod records who owns it (its ReplicaSet), and the API server records who wrote which fields: the controller manager wrote the pod's spec, and the kubelet wrote its status. The scheduler doesn't appear there: it writes through a separate `binding` request, and its event is the record.
+
+## Brick 4 · Take parts away
+
+The kubelet runs the control plane from files, so moving a file out of `/etc/kubernetes/manifests` stops that component. First the scheduler, then a scale-up:
+
+```
+$ podman exec s44-control-plane mv /etc/kubernetes/manifests/kube-scheduler.yaml /root/; sleep 20; kubectl get pods -n kube-system -l component=kube-scheduler
+No resources found in kube-system namespace.
+$ kubectl scale deployment web --replicas=3; sleep 5; kubectl get pods -l app=web -o wide | cut -c1-90
+deployment.apps/web scaled
+NAME                  READY   STATUS    RESTARTS   AGE   IP           NODE                
+web-89d87cbff-ls8xv   0/1     Pending   0          5s    <none>       <none>              
+web-89d87cbff-lvb8t   1/1     Running   0          58s   10.244.0.6   s44-control-plane   
+web-89d87cbff-wsvqf   1/1     Running   0          58s   10.244.0.5   s44-control-plane   
+$ podman exec s44-control-plane mv /root/kube-scheduler.yaml /etc/kubernetes/manifests/; sleep 25; kubectl get pods -l app=web -o wide | cut -c1-90
+NAME                  READY   STATUS    RESTARTS   AGE   IP           NODE                
+web-89d87cbff-ls8xv   1/1     Running   0          30s   10.244.0.7   s44-control-plane   
+web-89d87cbff-lvb8t   1/1     Running   0          83s   10.244.0.6   s44-control-plane   
+web-89d87cbff-wsvqf   1/1     Running   0          83s   10.244.0.5   s44-control-plane   
+```
+
+The ReplicaSet controller did its job: a third Pod exists. But it's `Pending`, with no node: the one loop that assigns nodes isn't running. Put the file back, the kubelet starts the scheduler, and the pod is placed and running within seconds. Nothing else had to be told anything.
+
+Now the controller manager, then a deleted pod:
+
+```
+$ podman exec s44-control-plane mv /etc/kubernetes/manifests/kube-controller-manager.yaml /root/; sleep 20
+$ kubectl delete $(kubectl get pods -l app=web -o name | head -1) --wait=false; sleep 8; kubectl get pods -l app=web
+pod "web-89d87cbff-ls8xv" deleted from default namespace
+NAME                  READY   STATUS    RESTARTS   AGE
+web-89d87cbff-lvb8t   1/1     Running   0          112s
+web-89d87cbff-wsvqf   1/1     Running   0          112s
+$ kubectl get replicaset -l app=web
+NAME            DESIRED   CURRENT   READY   AGE
+web-89d87cbff   3         3         3       112s
+$ podman exec s44-control-plane mv /root/kube-controller-manager.yaml /etc/kubernetes/manifests/; sleep 30; kubectl get pods -l app=web
+NAME                  READY   STATUS    RESTARTS   AGE
+web-89d87cbff-lrkrs   1/1     Running   0          12s
+web-89d87cbff-lvb8t   1/1     Running   0          2m22s
+web-89d87cbff-wsvqf   1/1     Running   0          2m22s
+```
+
+The pod was deleted, and nothing replaced it: there are 2. And the ReplicaSet still says `CURRENT 3`. Its status is a report written by the ReplicaSet controller, and with the controller gone, nobody updated the report. Status is only as fresh as the loop that writes it. Put the file back, and within seconds there are 3 again, by the same level-triggered logic as S43: the controller didn't need to know a pod had been deleted, it counted 2 where there should be 3.
+
+Last, the bottom loop. Stop a container behind the kubelet's back, with the runtime's own CLI:
+
+```
+$ podman exec s44-control-plane crictl stop 975f18429005f >/dev/null; sleep 5; kubectl get pod web-89d87cbff-lrkrs
+NAME                  READY   STATUS    RESTARTS     AGE
+web-89d87cbff-lrkrs   1/1     Running   1 (5s ago)   17s
+```
+
+`RESTARTS 1`. The kubelet saw the container gone and started it again, without involving the API server, the scheduler or any controller. If the API server were down, nodes would keep running what they already run: each layer keeps going on the last desired state it saw.
+
+<Aside type="note" title="Who does what, in one table">
+
+| keeper (S43) | Kubernetes |
+|---|---|
+| `desired.json` | objects' `spec`, stored in etcd, read and written only through the API server |
+| `observe()`: scan `/proc` | `watch` the API server; find what you own by labels and owner references |
+| one loop for everything | many loops, each owning one step: controllers, scheduler, kubelet |
+| `start()` | the kubelet asking the container runtime (containerd) |
+| the log | events, and each object's `status` |
+
+</Aside>
+
+## 📖 Primary source
+
+Kubernetes docs, [*Cluster Architecture*](https://kubernetes.io/docs/concepts/architecture/) (15 minutes): the components, one paragraph each, and the "Architecture variations" section on where the control plane can run.
+
+## Hands-on
+
+<Steps>
+
+1. Install kind and kubectl with their checksums, create the cluster, and repeat bricks 1 and 2. Which process uses the most memory on yours?
+
+2. Find three more kinds of objects in etcd by key (`/registry/…`), and get one of them both ways: with `etcdctl` and with `kubectl get -o yaml`. Why is one readable and the other not?
+
+3. Repeat brick 3 with `--replicas=3`, and watch it happen: `kubectl get events -w` in a second terminal while you create the Deployment.
+
+4. Take the scheduler away and run `kubectl create deployment x --image=docker.io/library/caddy:2.11`. Which objects exist, and which don't? Then the controller manager instead: which objects exist now?
+
+5. Stop the API server (move its manifest). What does `kubectl get pods` say? Are the Caddy containers still running (`podman exec s44-control-plane crictl ps`)? Stop one with `crictl stop` while the API server is down: does the kubelet restart it? Put the manifest back.
+
+6. Change the kubelet's view: `podman exec s44-control-plane crictl ps` lists containers the kubelet runs. Remove one with `crictl rm -f`. What does the kubelet do, and how long does it take?
+
+7. Delete the cluster when you're done (`kind delete cluster --name s44`) and write down, from memory, each component, who starts it, and the one sentence that says what it does.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="With the scheduler stopped, you scale a Deployment from 2 to 3. What do you see?"
+  options={[
+    'A third Pod that stays Pending, with no node assigned',
+    'No third Pod at all until the scheduler comes back up',
+    'A third Pod running on the node the others already use',
+  ]}
+  answer={0}
+>
+The ReplicaSet controller still creates the Pod; it doesn't need the scheduler. Only assigning a node is the scheduler's job, so the Pod waits, Pending, until a scheduler runs again and places it.
+</Quiz>
+
+<Quiz
+  question="Which component reads and writes etcd directly?"
+  options={[
+    'The scheduler, which stores node assignments in etcd',
+    'Only the API server; everything else goes through it',
+    'Every control plane component, each with its own keys',
+  ]}
+  answer={1}
+>
+The API server is the only client of etcd. Controllers, the scheduler, kubelets and kubectl all read and write through the API server, where requests are authenticated, authorized and validated.
+</Quiz>
+
+<Quiz
+  question="How does the API server itself get started on a kubeadm-style node?"
+  options={[
+    'The scheduler places it like any other Pod in the cluster',
+    'A Deployment in kube-system creates and manages it',
+    'The kubelet runs it as a static Pod from a file on disk',
+  ]}
+  answer={2}
+>
+The kubelet runs every Pod described in `/etc/kubernetes/manifests`, without needing an API server. That's how the control plane can start before there's a control plane.
+</Quiz>
+
+<Quiz
+  question="The controller manager is down. A ReplicaSet's status says CURRENT 3, and there are 2 pods. Why?"
+  options={[
+    'Pod counts in status include pods being deleted for a while',
+    'Status is written by the controller, which isn\'t running to update it',
+    'The API server caches status for a minute before refreshing',
+  ]}
+  answer={1}
+>
+`status` is a report from the loop that owns the object. With the ReplicaSet controller stopped, nobody re-counts, so the report is stale. When it's back, it counts 2, creates one, and reports 3 again.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s44-teachback" prompt="Explain to a teammate, in 5–6 sentences, what happens between kubectl create deployment and a running container, naming each component and what it writes, and what keeps running if the control plane goes down." revealLabel="Compare with a model answer">
+*Model answer:* `kubectl` sends a Deployment to the API server, which checks it and stores it in etcd, the only database. The deployment controller, one of many loops in the controller manager, watches Deployments and creates a ReplicaSet; the ReplicaSet controller creates the Pods, without nodes. The scheduler watches for Pods with no node and binds each to one. The kubelet on that node watches for Pods bound to it, has containerd start the containers, and writes their status back. Every component only talks to the API server, and each is level-triggered, so a stopped one just leaves its step undone until it's back. If the whole control plane goes down, the kubelets keep the existing containers running and restart crashed ones, but nothing new is scheduled or replaced.
+</Think>
+
+**Next:** S45, the hard way, part I: three Arm VMs, the certificates every component uses to prove who it is, etcd, and the control plane, started by hand.
