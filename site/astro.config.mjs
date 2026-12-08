@@ -87,7 +87,7 @@ export default defineConfig({
         { label: 'Phase 7 · Kubernetes', collapsed: true, items: [{ autogenerate: { directory: 'platform/p07-kubernetes' } }] },
         { label: 'Phase 8 · GitOps', collapsed: true, items: [{ autogenerate: { directory: 'platform/p08-gitops' } }] },
         { label: 'Phase 9 · Observability', collapsed: true, items: [{ autogenerate: { directory: 'platform/p09-observability' } }] },
-        // { label: 'Phase 10 · Reliability', collapsed: true, items: [{ autogenerate: { directory: 'platform/p10-reliability' } }] },  // uncomment when its first session lands
+        { label: 'Phase 10 · Reliability', collapsed: true, items: [{ autogenerate: { directory: 'platform/p10-reliability' } }] },
         // { label: 'Phase 11 · Security', collapsed: true, items: [{ autogenerate: { directory: 'platform/p11-security' } }] },  // uncomment when its first session lands
         // { label: 'Phase 12 · Platform as a product', collapsed: true, items: [{ autogenerate: { directory: 'platform/p12-product' } }] },  // uncomment when its first session lands
         // { label: 'Phase 13 · Cost and scale', collapsed: true, items: [{ autogenerate: { directory: 'platform/p13-cost' } }] },  // uncomment when its first session lands

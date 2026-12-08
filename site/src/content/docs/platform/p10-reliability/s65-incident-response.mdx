@@ -1,0 +1,522 @@
+---
+title: 'S65 · Incident response'
+description: "What makes something an incident, how bad it is (severity), who does what (commander, operations, communications, scribe), what to do first (stop the bleeding), and how to keep everyone informed. Then a real incident this lab had while the course was being written, and a mock one you run with roles, a live document and timed updates."
+sidebar:
+  label: 'S65 · Incident response'
+  order: 65
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: incident response · ≈3 h">
+Phase 9 made the platform tell you something is wrong. This phase is about what people do next. **Win:** you run a mock incident on the lab with named roles, a severity, a live document and an update every 10 minutes, and close it with notes good enough to write a postmortem from (that's S67).
+</Aside>
+
+## Recall
+
+<Think id="pf-s65-recall-burn" prompt="S63: a page arrives for notes' availability SLO. What does it tell you about how bad things are and how fast, and what does it not tell you?" revealLabel="Check">
+That over the last hour **and** the last 5 minutes, failures ran at 14.4 × or more of the budget rate (or 6 × over 6 hours and 30 minutes): users are hurting now, and fast enough that waiting costs a visible share of the month's budget. It doesn't tell you the cause, which users, whether it's getting worse, or whether anyone else is already working on it.
+</Think>
+
+<Think id="pf-s65-recall-where" prompt="S62 and S64: after the page, which three places do you look, and in what order?" revealLabel="Check">
+The services dashboard (how wide: every route and pod, or one?), a failed or slow trace (which step), then the logs by trace ID for detail. And what changed: `git log`, Argo CD's history.
+</Think>
+
+## 1 · Is this an incident?
+
+An **incident** is an unplanned event that hurts (or is about to hurt) users enough that you drop your normal work and coordinate a response. Most pages are small: one person looks, fixes, done. The question is when to switch from "I'll look" to "we're running an incident", because the switch has a cost (roles, a document, updates) and so does switching too late.
+
+Google's SRE book gives three tests. From [Managing Incidents](https://sre.google/sre-book/managing-incidents/):
+
+> "if any of the following is true, the event is an incident: Do you need to involve a second team in fixing the problem? Is the outage visible to customers? Is the issue unsolved even after an hour’s concentrated analysis?"
+
+And on timing:
+
+> "It is better to declare an incident early and then find a simple fix and close out the incident than to have to spin up the incident management framework hours into a burgeoning problem."
+
+The [SRE workbook](https://sre.google/workbook/incident-response/) puts it in five words: "Declare incidents early and often."
+
+<Quiz
+  question="notes' availability page fires. The services dashboard shows 30% of requests failing on every pod. What now?"
+  options={[
+    'Declare an incident: users can see it and it is wide',
+    'Look into it alone for an hour before telling anyone',
+    'Wait for the ticket rule too, to be sure it is real',
+  ]}
+  answer={0}
+>
+Users can see it, so it passes the second test on its own. Declaring costs a few minutes; if it turns out to be one bad pod you restart, you close it.
+</Quiz>
+
+## 2 · Severity
+
+**Severity** says how bad it is, so everyone answers the same questions the same way: who gets woken, who gets told, how much risk you may take to fix it. PagerDuty publishes its scale. From its [severity levels](https://docs.pagerduty.com/ops-guides/incident-response-guide/severity-levels):
+
+> "SEV-1 Critical issue that warrants public notification and liaison with executive teams."
+
+> "SEV-2 Critical system issue actively impacting many customers' ability to use the product."
+
+> "SEV-3 Stability or minor customer-impacting issues that require immediate attention from service owners."
+
+> "SEV-4 Minor issues requiring action, but not affecting customer ability to use the product."
+
+Two rules from the same page carry most of the weight:
+
+> "If you are unsure which level an incident is (e.g. not sure if SEV-2 or SEV-1), treat it as the higher one."
+
+> "in general you are able to take more risky moves to resolve a higher severity issue."
+
+A scale only works if it's written down before you need it. Here's one for this lab, tied to the SLOs from S63:
+
+| Severity | For notes, this means | Response |
+|---|---|---|
+| SEV-1 | most requests failing or far too slow (availability or latency page, and over half of requests bad) | incident now; commander, ops, comms; updates every 10 min |
+| SEV-2 | a page, but most requests still fine | incident now; updates every 15 min |
+| SEV-3 | a ticket only (budget burning slowly), or a component with no spare (one more failure and it's a SEV-2) | owner looks today; no incident unless it grows |
+| SEV-4 | nothing users feel (a busy node, a noisy alert) | in the backlog |
+
+Severity can change during the incident, in both directions. Say so when it does.
+
+<Quiz
+  question="A page fires; 20% of notes requests fail, and the dashboard that would tell you more is timing out. Which severity?"
+  options={[
+    'SEV-3: most requests still succeed, so wait for a ticket',
+    'SEV-2 for now; raise it to SEV-1 if it gets any worse',
+    'SEV-1: you cannot see enough, so treat it as the higher',
+  ]}
+  answer={2}
+>
+Measured, it's a SEV-2. But you can't see how wide it is, and "unsure" means the higher one. Lower it when you know more.
+</Quiz>
+
+## 3 · Roles
+
+Under stress, people do what's in front of them: everyone debugs, nobody tells anyone, two people change the same thing. The fix, borrowed from firefighting (the Incident Command System), is **roles**. From the SRE book, the four:
+
+> "The incident commander holds the high-level state about the incident. They structure the incident response task force, assigning responsibilities according to need and priority. De facto, the commander holds all positions that they have not delegated."
+
+> "The Ops lead works with the incident commander to respond to the incident by applying operational tools to the task at hand. The operations team should be the only group modifying the system during an incident."
+
+On communication: "This person is the public face of the incident response task force. Their duties most definitely include issuing periodic updates to the incident response team and stakeholders"
+
+> "The planning role supports Ops by dealing with longer-term issues, such as filing bugs, ordering dinner, arranging handoffs, and tracking how the system has diverged from the norm so it can be reverted once the incident is resolved."
+
+PagerDuty adds a **scribe**, who keeps the timeline, and one line about the commander worth remembering. From its [roles](https://docs.pagerduty.com/ops-guides/incident-response-guide/different-roles):
+
+> "Delegate all repair actions, the Incident Commander is NOT a resolver."
+
+| Role | Holds | Does not |
+|---|---|---|
+| Incident commander (IC) | the whole picture; decisions; who does what | debug or type commands |
+| Ops lead | the system: investigates, mitigates | talk to stakeholders |
+| Communications (comms) | the updates, the document's summary | change anything |
+| Scribe | the timeline: what was seen, decided, done, when | decide |
+| Planning (long incidents) | handoffs, follow-ups, what's been changed from normal | change anything now |
+
+In a team of two, the commander also does comms and scribe, and the other person is ops. Alone, you hold every role, and the roles still help: you stop every 10 minutes, step out of the terminal, update the document and decide the next step as commander, not as the person who's deep in a log.
+
+The SRE book's story of how incidents go wrong names **freelancing**: someone "making changes to the system with the best of intentions" without telling the person in charge. "His changes made a bad situation far worse."
+
+<Think id="pf-s65-roles" prompt="Why should only the ops lead change the system during an incident, even if someone else sees an obvious fix?" revealLabel="Check">
+Because two people changing things at once can't tell which change did what. A fix that looks obvious may undo someone else's mitigation, or hide the evidence. The person with the fix tells the ops lead (or the commander), who decides and applies it, and the scribe writes it down. Then if things get worse, you know what to undo.
+</Think>
+
+## 4 · First, stop the bleeding
+
+The SRE book's first best practice:
+
+> "Prioritize. Stop the bleeding, restore service, and preserve the evidence for root-causing."
+
+That order matters. During the incident the goal is users back to normal, not understanding. The workbook calls the tools for that **generic mitigations**:
+
+> "Generic mitigations are actions that first responders take to alleviate pain, even before the root cause is fully understood. For example, responders could roll back a recent release when an outage is correlated with the release cycle, or reconfigure load balancers to avoid a region when errors are localized."
+
+On this platform, the generic mitigations you already have:
+
+| Mitigation | From | Undo |
+|---|---|---|
+| revert the last change in git (Argo CD syncs it) | S54 | revert the revert |
+| abort a rollout, back to the stable version | S56 | promote again |
+| shift traffic weight away from a bad version | S56 | set the weight back |
+| scale up, or move a pod off a sick node | S47 | scale down |
+| **freeze**: pause automated sync so nothing else ships | below | resume |
+
+**Freeze** deserves its own line. During an incident, every change you didn't make is noise and possibly a second cause. Argo CD's automated sync will happily deploy whatever reaches `main`, incident or not. Pausing it for one app:
+
+```bash
+# S65 incident helpers, on top of S56's. Run from ~/s56/ana.
+. ~/s56/lib56.sh
+freeze() {    # an incident freeze for notes: no automated syncs; a manual sync (the fix) still allowed
+  fresh && python3 - <<'PY'
+p='argocd/projects.yaml'; s=open(p).read()
+assert 'syncWindows' not in s
+s=s.rstrip('\n')+'''
+  syncWindows:          # INCIDENT FREEZE: remove when the incident is closed
+    - {kind: deny, schedule: "* * * * *", duration: 1h, applications: [notes], manualSync: true}
+'''
+open(p,'w').write(s)
+PY
+  ship freeze-notes "freeze: no automated syncs of notes during the incident"
+}
+unfreeze() {
+  fresh && python3 - <<'PY'
+import re
+p='argocd/projects.yaml'; s=open(p).read()
+s=re.sub(r'\n  syncWindows:.*\n    - \{kind: deny[^\n]*\n', '\n', s)
+assert 'syncWindows' not in s
+open(p,'w').write(s)
+PY
+  ship unfreeze-notes "unfreeze: the incident is closed"
+}
+sync_now() {  # a manual sync of notes to main, recorded under the on-call's name
+  kubectl -n argocd patch application notes --type merge \
+    -p '{"operation":{"initiatedBy":{"username":"oncall"},"sync":{"revision":"main"}}}' >/dev/null
+  local s=$SECONDS; sleep 3
+  until [ "$(kubectl -n argocd get application notes -o jsonpath='{.status.operationState.phase}')" != Running ]; do (( SECONDS - s > 120 )) && break; sleep 2; done
+  kubectl -n argocd get application notes -o json | jq -r '.status.operationState | "\(.phase) by \(.operation.initiatedBy.username) at \(.syncResult.revision[0:7]): \(.message)"'
+}
+```
+
+A deny window that covers every minute, for one application. From the [Argo CD docs](https://argo-cd.readthedocs.io/en/stable/user-guide/sync_windows/): "These windows affect the running of both manual and automated syncs but allow an override for manual syncs which is useful if you are only interested in preventing automated syncs or if you need to temporarily override a window to perform a sync." That's `manualSync: true`: nothing ships by itself, but the ops lead can still sync the fix. The freeze is itself a reviewed change in git, so the timeline has it, and so does `git log`. In the mock below, it was merged 19 seconds after the page:
+
+```
+# T+0m17s
+$ freeze
+#28 merged: freeze: no automated syncs of notes during the incident
+...
+# T+0m48s
+$ sync_now
+Succeeded by oncall at d6c4790: successfully synced (all tasks run)
+```
+
+And "preserve the evidence": before you restart or delete anything, save what you'll want later (events expire after an hour, a restarted pod's logs are gone, a dashboard's range moves on). `kubectl get events -A -o json`, `kubectl logs --previous`, and the query you're looking at, with its time range.
+
+## 5 · Keep everyone informed
+
+Two artifacts carry the communication.
+
+**The live incident document.** From the SRE book: "The incident commander’s most important responsibility is to keep a living incident document." One per incident, in one known place, started at declaration:
+
+```markdown
+# Incident: <short title>          SEV-<n>   Status: investigating | mitigated | resolved
+Commander: <name>   Ops: <name>   Comms: <name>   Scribe: <name>
+Started: <time>   Declared: <time>   Mitigated: <time>   Resolved: <time>
+
+## Summary (comms keeps this current; 3 lines)
+What users see. What we think is going on. What we're doing.
+
+## Timeline (scribe; times, facts, who)
+- T+0  page: NotesErrorBudgetBurn availability/page
+- T+2  declared SEV-2, roles as above
+- ...
+
+## Changes made to the system (planning/ops; so they can be undone)
+- ...
+
+## Follow-ups (for the postmortem)
+- ...
+```
+
+**The status update.** Same shape every time, on a fixed clock, even when nothing has changed ("no change" is information):
+
+```
+[notes SEV-2] Status: investigating. Impact: about 30% of note lookups fail since T+0.
+Known: failures on every pod; no deploy in the last hour. Doing: checking the database.
+Next update: T+30 or sooner if it changes.
+```
+
+The workbook's three goals for all of this, the "3Cs":
+
+> "Coordinate response effort. Communicate between incident responders, within the organization, and to the outside world. Maintain control over the incident response."
+
+<Quiz
+  question="You're commander. Ops says the fix will take another 20 minutes; nothing else is new. Your 10-minute update is due. What do you send?"
+  options={[
+    'An update with the same status and the 20-minute estimate',
+    'Nothing until the fix lands, as there is no news to share',
+    'A note that the incident is mitigated, to calm everyone',
+  ]}
+  answer={0}
+>
+Silence makes people ask, and askers interrupt the ops lead. An update with no change says the response is alive and when to expect more. "Mitigated" would be false.
+</Quiz>
+
+## 6 · A real incident, in this lab
+
+While this course was being written, the lab had a real incident, and I (Claude, preparing S63) was the only responder. I'll walk through it because it broke almost every rule above, and each break cost something.
+
+**Setup.** S63's lesson needed a drill: a script that, at a set time, merges a bad release (`FAIL_PCT 50`) and measures how fast the page arrives. The script was scheduled; nobody was watching it. The two worker nodes had 2.5 GiB each, the laptop running the four VMs was itself short of memory, and lima-k-w2 had been running short for hours: under 600 MB available, against 1.1 GB on lima-k-w1, with constant disk reads.
+
+**What Prometheus recorded** (range queries at 30 s, shown every 5 minutes from the first symptom, T0; "no data" means Prometheus didn't get a sample):
+
+```
+    T notes req/s  failing k-w2 mem free k-w2 disk read k-w2 faults/s  k-w1 mem free
+ T-15         4.0       0%        571 MB        45 MB/s           120        1086 MB
+ T-10         3.9       0%        598 MB        28 MB/s           109        1075 MB
+  T-5         4.4       0%        589 MB        27 MB/s           119        1095 MB
+  T+0         2.2       1%       no data        no data            36        1057 MB
+  T+5         0.4      18%       no data        no data       no data        no data
+ T+10         0.1      32%       no data        no data       no data        1085 MB
+ T+15         0.8      31%       no data        no data           176        1078 MB
+ T+20         0.7      17%       no data       183 MB/s       no data        1075 MB
+ T+25         0.3      13%       no data        no data       no data        1089 MB
+ T+30     no data      67%       no data        no data       no data        no data
+ T+35         0.3     100%       no data        no data       no data        1072 MB
+ T+40         0.0      55%       no data        no data       no data        no data
+ T+45         0.0     nan%       no data        no data       no data        no data
+ T+50     no data  no data       no data        no data       no data        no data
+ T+55         0.5      75%        671 MB        24 MB/s            42         972 MB
+ T+60         2.5       5%        663 MB        26 MB/s           150         709 MB
+ T+65     no data  no data       no data        no data       no data        no data
+```
+
+One caution before reading it: notes' traffic here comes from a single load-generator loop that waits for each answer (up to 2 s) before sending the next request. When notes slowed, the loop slowed with it, so "req/s" falling from 4.4 to 0.1 is the generator waiting, not users leaving. Real users don't wait politely; S68 comes back to this.
+
+Read it top to bottom. Before T0, lima-k-w2 is short of memory and reading from disk constantly: with no swap, the kernel drops program code from memory and reads it back from disk when it's needed again (the "faults" column). At T0 it tips over. And then lima-k-w2 goes **blind**: Prometheus runs on lima-k-w2, so the node it most needed to measure is the one it couldn't.
+
+**The timeline**, from Prometheus, Kubernetes events, git and the receiver's log:
+
+| T | What happened |
+|---|---|
+| T+0 | lima-k-w2 stops reporting; notes traffic falls from 4.4 to 0.4 req/s, 18–32% failing; Gitea unready |
+| T+18 | the scheduled drill starts, during the overload; nobody stops it |
+| T+27 | the drill pushes the bad release (`FAIL_PCT 50`) |
+| T+33 | Argo CD's repo server fails its health checks; every app shows sync status `Unknown` |
+| **T+35:39** | **availability page fires** in Prometheus (from the overload; the bad release isn't merged yet) |
+| T+36:20 | the drill merges the bad release; Argo CD can't sync it yet |
+| T+37:40 | I move Grafana, the Collector, Alertmanager and the receiver to lima-k-w1 |
+| T+40, T+52 | lima-k-w2 `NotReady`; Kubernetes starts evicting Gitea, notes and Postgres, then cancels |
+| T+47 to T+55 | Prometheus stops evaluating rules |
+| T+53 | I stop a 2 GiB VM on the laptop |
+| **T+55:51** | **the page reaches the receiver: 20 minutes after it fired** |
+| T+61:42 | Argo CD recovers and **auto-syncs the bad release**, mid-incident |
+| T+60 | lima-k-w1 now short too (709 MB free): the pods I moved took the problem with them |
+| T+65 to T+70 | both workers resized to 3.5 GiB, one at a time; every pod healthy 2 minutes later; pressure gone 4 minutes after that |
+| T+72 | notes still failing 47%: 500s in 0–17 ms, on both pods. That's not a sick database |
+| T+73 | Argo CD's revision isn't the one my clone shows. My clone was stale: its fetch had failed silently. The bad release had shipped |
+| T+73:28 | revert merged; synced 5 s later; failures stop |
+
+**What went wrong, against the rules above:**
+
+| Rule | What happened | Cost |
+|---|---|---|
+| Declare early | No one declared. I worked it as "a slow cluster" for half an hour | no commander's view: nobody asked "what else is changing?" |
+| Roles; no freelancing | One person was ops, commander and comms; the scheduled drill was a second actor nobody coordinated with | a bad release merged in the middle of the incident |
+| Freeze | Automated sync stayed on | Argo CD shipped the bad release at T+61, when everything else was recovering |
+| Watch the watchers (S63) | Alertmanager and Prometheus ran on the sick node | the page arrived 20 minutes late; the sick node had no data |
+| Stop the bleeding | Moving pods was a reasonable generic mitigation, but it moved the shortage, not removed it | lima-k-w1 started thrashing; the real fix (memory) came 30 minutes later |
+| Preserve the evidence | Saved at T+63, while it was still there (events last an hour) | none; this lesson exists because of it |
+| Trust the system of record | I believed "the bad commit was never pushed" from a clone that hadn't fetched | ten minutes of a wrong picture |
+
+And one thing that went right: when the cause was unclear at T+72, I didn't guess. The 500s were too fast for a database problem, so I compared what was running with what git said, and the difference was the answer.
+
+<Think id="pf-s65-case" prompt="Two causes overlapped here: a capacity shortage, and a bad release that shipped during it. If you'd been commander at T+36, what three things would you have done in the first five minutes?" revealLabel="Compare">
+Declare (SEV-1: failures high, visibility poor) and name roles. **Freeze**: pause automated sync and stop any scheduled jobs that change the system, including the drill. Ask "what changed?", which would have found the drill's PR at T+36 and stopped it before it shipped. Then let ops work the capacity problem with that noise gone. And post the first update, saying monitoring itself is degraded, so nobody trusts a green panel.
+</Think>
+
+## 7 · A mock incident
+
+Now you run one. `mock.sh` makes a change to notes or its database the way another team might, through git, at a random moment in the next 10 minutes, and prints nothing. Something will page.
+
+```bash
+#!/bin/bash
+# mock.sh: at a random moment in the next 10 minutes, another team's change
+# reaches notes through git. Prints "armed" and nothing else.
+. ~/s56/lib56.sh >/dev/null 2>&1
+(
+  sleep $(( RANDOM % 600 ))
+  cd ~/s56/ana && pf && fresh
+  git checkout -q -b pg-reporting
+  sed -i 's|^\( *\)image: docker.io/library/postgres:18.7-alpine|&\n\1args: [-c, search_path=reporting]|' apps/notes/postgres.yaml
+  git -c user.name=ana -c user.email=ana@lab.test commit -qam "postgres: prepare for the reporting schema"
+  N=$(pr ana pg-reporting "postgres: prepare for the reporting schema")
+  approve chihiro "$N" && merge ana "$N"
+  git checkout -q main
+) >/dev/null 2>&1 < /dev/null &
+disown
+echo armed
+```
+
+**Before you start:**
+
+1. Pick roles. With a partner: one commander (also comms and scribe), one ops. Alone: you're all of them, and you set a 10-minute timer; each time it rings, take your hands off the keyboard and do the commander's job (update the document, post an update, decide the next step).
+2. Create the incident document from the template in section 5, in a file you'll keep: `incidents/` in the lab repo is a good place.
+3. Decide where updates "go" (a channel, a text file, a note to yourself). Send them there, on time.
+4. Run `mock.sh` and go back to other work.
+
+**During:** when the page arrives, declare, set severity, freeze, investigate, mitigate. Write every step in the timeline as you go, not afterwards.
+
+**Done when:** the failure ratio is back to baseline, automated sync is back on, and the document has a timeline, the changes made, and at least three follow-ups.
+
+### My run
+
+I ran it alone, so I was commander, ops, comms and scribe. A script recorded when the page reached the sink. Every command, with its time after the page (one mistyped command at T+0m12s cut):
+
+```
+# T+0m12s
+$ python3 ~/s62/dash/check.py ~/s62/dash/out/services-red.json "Share failing" "Share failing, by pod"
+[Every service, at the gateway] Share failing
+    notes-notes: 100.0%
+    web-web: 0.0%
+[notes] Share failing
+    failing: 100.0%
+[notes: which pod?] Share failing, by pod
+    notes-77b7dbb754-ttqf9: 100.0%
+    notes-77b7dbb754-xbfc2: 100.0%
+# T+0m17s
+$ jq -r .slo,.summary ~/s65/mock/page.json
+availability
+notes availability: error budget burning too fast (page); objective 99.5%
+# T+0m17s
+$ freeze
+#28 merged: freeze: no automated syncs of notes during the incident
+# T+0m22s
+$ search "{ resource.service.name = \"notes\" && status = error }" 1 > /tmp/err.json; ID=$(jq -r ".traces[0].traceID" /tmp/err.json); curl -s localhost:3200/api/v2/traces/$ID > /tmp/trace.json && tree /tmp/trace.json && tree /tmp/trace.json attrs SELECT | grep -E "query.text|event"
+  start     took  span
+   59.8      1.2  traefik: GET  [832e99fac215a860]  ERROR
+   59.9      1.0    traefik: ReverseProxy  [68ff1126c3d8f851]  ERROR
+    0.0      0.6      notes: GET /api/notes/{id}  [daeeb33ffb90782b]  ERROR
+    0.0      0.0        notes: pool.acquire  [e9839c7defb6b7ce]
+    0.0      0.5        notes: SELECT  [f68e2437b9db9924]  ERROR
+    0.0      0.4          notes: SELECT  [fd58548a3440efdc]  ERROR
+  db.query.text = SELECT text FROM notes WHERE id = $1
+  (event) exception: exception.type=*pgconn.PrepareError, exception.message=ERROR: relation "notes" does not exist (SQLSTATE 42P01)
+  db.query.text = SELECT text FROM notes WHERE id = $1
+  (event) exception: exception.type=*pgconn.PrepareError, exception.message=ERROR: relation "notes" does not exist (SQLSTATE 42P01)
+# T+0m25s
+$ gitas ana fetch -q origin && git log --since=1.hour --format="%h %an %ar  %s" origin/main
+618ec41 ana 7 seconds ago  Merge pull request 'freeze: no automated syncs of notes during the incident' (#28) from freeze-notes into main
+8dda51e ana 8 seconds ago  freeze: no automated syncs of notes during the incident
+6d58b73 ana 5 minutes ago  Merge pull request 'postgres: prepare for the reporting schema' (#27) from pg-reporting into main
+9e6074c ana 5 minutes ago  postgres: prepare for the reporting schema
+# T+0m28s
+$ git show 9e6074c --stat --format=%s && git show 9e6074c | grep -E "^[-+] "
+postgres: prepare for the reporting schema
+
+ apps/notes/postgres.yaml | 1 +
+ 1 file changed, 1 insertion(+)
++          args: [-c, search_path=reporting]
+# T+0m28s
+$ kubectl -n notes exec postgres-0 -- psql -U notes -d notes -c "SHOW search_path"
+ search_path 
+-------------
+ reporting
+(1 row)
+
+# T+0m32s
+$ git revert --no-edit 9e6074c >/dev/null && git show --format=%s HEAD | grep -E "^[-+] |^Revert" && ship revert-pg-reporting "Revert: postgres: prepare for the reporting schema (incident)"
+Revert "postgres: prepare for the reporting schema"
+-          args: [-c, search_path=reporting]
+On branch revert-pg-reporting
+nothing to commit, working tree clean
+# T+0m32s
+$ sync_now
+Succeeded by oncall at 618ec41: successfully synced (all tasks run)
+# T+0m47s
+$ N=$(pr ana revert-pg-reporting "Revert: postgres: prepare for the reporting schema (incident)") && approve chihiro $N >/dev/null && merge ana $N && echo "#$N merged"
+#29 merged
+# T+0m48s
+$ sync_now
+Succeeded by oncall at d6c4790: successfully synced (all tasks run)
+# T+0m54s
+$ kubectl -n notes rollout status statefulset/postgres --timeout=180s && kubectl -n notes exec postgres-0 -- psql -U notes -d notes -tAc "SHOW search_path"
+partitioned roll out complete: 1 new pods have been updated...
+"$user", public
+# T+0m54s
+$ python3 ~/s62/dash/check.py ~/s62/dash/out/services-red.json "Share failing, by pod"
+[notes: which pod?] Share failing, by pod
+    notes-77b7dbb754-ttqf9: 100.0%
+    notes-77b7dbb754-xbfc2: 100.0%
+# T+1m02s
+$ for i in $(seq 20); do curl -s -o /dev/null -w "%{http_code}\n" --resolve notes.lab.test:31080:192.168.104.3 http://notes.lab.test:31080/api/notes/$RANDOM; done | sort | uniq -c
+     20 200
+# T+10m01s
+$ unfreeze
+#30 merged: unfreeze: the incident is closed
+# T+10m19s
+$ ship incident-notes-search-path "incidents: notes fails every request (search_path)"
+#31 merged: incidents: notes fails every request (search_path)
+```
+
+And the incident document, as committed to `incidents/` in the platform repository at the end:
+
+```markdown
+# Incident: notes fails every request          SEV-2   Status: resolved
+Commander: Claude   Ops: Claude   Comms: Claude   Scribe: Claude   (one responder)
+Times are after the page (T+0). Change merged T-4m49s; Argo CD synced it T-4m47s.
+Declared: T+0m17s   Mitigated: T+1m02s   Resolved: T+10m01s
+
+## Summary
+notes answered every request with a 500 for about 6 minutes. A change to Postgres
+(search_path=reporting, PR #27) hid notes tables from the app. Reverted (PR #29) and
+synced by hand under a freeze; no data lost. web and the rest of the platform were not affected.
+
+## Timeline
+- T-4m49s  PR #27 "postgres: prepare for the reporting schema" merged (another team)
+- T-4m47s  Argo CD auto-syncs it; postgres-0 restarts with search_path=reporting
+- T+0m00s  page: NotesErrorBudgetBurn availability/page
+- T+0m17s  notes failing 100% on both pods, web fine. Declared SEV-2
+- T+0m19s  freeze merged (PR #28): no automated syncs of notes; manual sync allowed
+- T+0m25s  trace: SELECT fails: relation "notes" does not exist (42P01)
+- T+0m28s  git: PR #27 is the only change in the last hour; SHOW search_path = reporting
+- T+0m35s  ~~revert #29 merged~~ wrong, corrected at T+0m51s: the revert was committed but not pushed; the manual sync ran on unchanged main
+- T+0m51s  revert PR #29 opened, approved, merged; manual sync by oncall at d6c4790
+- T+1m02s  postgres-0 restarted; 20/20 test requests 200. Mitigated
+- T+9m58s  page resolved notification
+- T+10m01s unfreeze merged (PR #30). Resolved
+
+## Changes made to the system
+- PR #28 freeze (undone by PR #30)
+- PR #29 revert of PR #27 (stays)
+- two manual syncs of notes, initiated by oncall
+
+## Follow-ups (for the postmortem)
+- A change to the database server reached prod with no check that notes still worked: add a smoke test after sync (S56 analysis, or a post-sync hook).
+- "Prepare for" changes to shared infrastructure need the owning team on the review, not only an approver.
+- No status update was sent: declare means a first update, even when the fix looks one minute away.
+- My shipping helper silently did nothing for an already-committed change: make ship fail loudly when there is nothing to commit.
+```
+
+**What went well.** The freeze went in before the investigation, at T+0m19s, so nothing else could ship while I looked. The page, the dashboard and a trace told the story in three reads: availability; every pod failing and web fine; and Postgres answering, but with `relation "notes" does not exist`. Only then git, fetched first (S63's lesson), and one change in the last hour. The revert is a generic mitigation: I didn't need to know what a "reporting schema" was for to undo it.
+
+**What didn't.** My first revert went nowhere. `git revert` commits by itself, and my `ship` helper commits too; finding nothing to commit, it stopped without saying so. The manual sync then ran on an unchanged `main`, and I wrote "revert merged" in the timeline before checking. The scribe's fix is in the document: the wrong line struck out and corrected, not deleted, because the timeline is evidence. 15 seconds lost, and in a bigger incident it would be the kind of wrong belief that costs ten minutes (as in section 6).
+
+**Two more things worth noticing.** Users were failing for almost 5 minutes before the page, and the change took 2 seconds to reach production: no human saw it between merge and sync. And the page resolved at T+9m58s, 9 minutes after the fix: the 5-minute window needed 5 minutes to clear, then Alertmanager sends a resolved notification on the group's next 5-minute tick. "Resolved" in the pager is not "resolved" for users; the test requests at T+1m02s were.
+
+No status update went out. With one responder and a fix in a minute it felt unnecessary, and it's the first follow-up I'd hold someone else to: declaring means telling people, even if the next update says "fixed".
+
+## Teach-back
+
+<Think id="pf-s65-teachback" prompt="A teammate on their first on-call week asks: 'If I get paged at 3 a.m., what do I actually do in the first 15 minutes?' Answer in a few sentences using: declare, severity, commander, ops, freeze, generic mitigation, update, document." revealLabel="Compare with a model answer">
+*Model answer:* Acknowledge the page, then look for two minutes: the dashboard says how wide, a trace says where. If users can see it, or you'll need another team, **declare** an incident and pick a **severity**; if you're unsure, take the higher one. You're **commander** until someone takes over: start the **document**, call in an **ops** person if there's anyone, and **freeze** deploys so nothing else changes. Go for a **generic mitigation** first: if something shipped recently, roll it back; if one node is sick, move off it; understanding can wait. Send an **update** every 10 or 15 minutes even if nothing changed, and write every action in the timeline as you do it.
+</Think>
+
+<Quiz
+  question="During an incident, a senior engineer messages: 'I restarted Postgres, should be fine now.' What was wrong with that?"
+  options={[
+    'Nothing, as restarting is a generic mitigation that helps',
+    'Only that they should have restarted notes rather than it',
+    'They changed the system without going through the ops lead',
+  ]}
+  answer={2}
+>
+Freelancing, however well meant. Now nobody knows whether the restart helped, hid the cause, or lost evidence (the old pod's logs). They should have told the ops lead.
+</Quiz>
+
+<Quiz
+  question="Two hours in, the commander has been awake for 20 hours. What does the SRE book say to do?"
+  options={[
+    'Keep the same commander so the picture stays consistent',
+    'Hand off command explicitly, live, to a rested responder',
+    'Let the ops lead also be the commander for the remainder',
+  ]}
+  answer={1}
+>
+"It’s essential that the post of incident commander be clearly handed off". A live handoff, with the document, and an explicit "you're commander now".
+</Quiz>
+
+Anything look different from what you got (a page that didn't arrive, a freeze that didn't hold, an update you couldn't write in under a minute)? **ask**. Your teacher (Claude) can look at the same signals with you.
+
+**Next:** S66, on-call and runbooks: rotations people can sustain, alerts worth waking for, and a runbook for each page.
