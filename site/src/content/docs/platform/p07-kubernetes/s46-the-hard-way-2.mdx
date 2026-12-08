@@ -1,0 +1,673 @@
+---
+title: 'S46 · The hard way, part II'
+description: "Two workers joined by hand to S45's control plane: containerd, runc and the kubelet with their configs, why the kubelet refuses swap, a node's pod subnet and the bridge and routes that make pods reach each other without NAT, the API server calling kubelets (and the three things that stopped it), kube-proxy turning a Service into nftables rules, SELinux labels for containers, and a cold restart of the whole cluster."
+sidebar:
+  label: 'S46 · The hard way, II'
+  order: 46
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈3.5 h">
+**a worker's parts** → **joining, and a pod network** → **the API server calls back** → **Services, and a cold start**. Win: the two Pending pods from S45 running on nodes you built, reachable from each other and through a Service. You'll have a cluster that comes back by itself after you power off all three machines, and you'll know which piece did what at each step.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s46-recall-certs" prompt="S45: what's the CN and O on k-w1's certificate, and why those exact values?" revealLabel="Check">
+`CN=system:node:lima-k-w1`, `O=system:nodes`. The API server turns them into user and group, and the **Node** authorizer recognises that pattern: a user named `system:node:<name>` in `system:nodes` is the kubelet of node `<name>`, and may only touch that node and its pods. The name has to match the node's name exactly. ([S45](../s45-the-hard-way-1/))
+</Think>
+
+<Think id="pf-s46-recall-veth" prompt="S23: how does a process in its own network namespace reach anything outside it?" revealLabel="Check">
+Through a **veth pair**: two virtual interfaces joined like a cable, one end inside the namespace, one outside, often on a bridge. The outside end is given a route, and the host forwards packets between them, which needs `ip_forward` on. ([S23](../../p04-containers/s23-namespaces/))
+</Think>
+
+## The problem
+
+S45 ended with a working control plane and two pods stuck at `Pending`: "no nodes available to schedule pods". A node is a machine running three things, in the docs' words "the kubelet, a container runtime, and the kube-proxy". Today, install those on `k-w1` and `k-w2` by hand, plus the one thing Kubernetes leaves to you entirely: a network where every pod can reach every other pod. The docs set the rule:
+
+> "All pods can communicate with all other pods, whether they are on the same node or on different nodes. Pods can communicate with each other directly, without the use of proxies or address translation (NAT)."
+
+Kubernetes doesn't implement that; it calls a **CNI plugin** to do it. Today you'll do it with the simplest one there is, and two routes.
+
+## Brick 1 · A worker's parts
+
+On each worker (`limactl shell k-w1`, then `k-w2`): download and check, as in S45. The extras are containerd, runc (the low-level runtime containerd calls, S26's job), the CNI plugins, and crictl, the runtime's debugging CLI:
+
+```bash
+K=v1.37.2 C=2.4.3 R=v1.5.3 N=v1.10.0 T=v1.37.0
+G=https://github.com
+for b in kubelet kube-proxy kubectl; do
+  curl -fsSLO https://dl.k8s.io/release/$K/bin/linux/arm64/$b
+  curl -fsSLo $b.sha256 https://dl.k8s.io/release/$K/bin/linux/arm64/$b.sha256
+done
+curl -fsSL --remote-name-all $G/containerd/containerd/releases/download/v$C/containerd-$C-linux-arm64.tar.gz{,.sha256sum}
+curl -fsSL --remote-name-all $G/opencontainers/runc/releases/download/$R/runc.arm64
+curl -fsSL --remote-name-all $G/opencontainers/runc/releases/download/$R/runc.sha256sum
+curl -fsSL --remote-name-all $G/containernetworking/plugins/releases/download/$N/cni-plugins-linux-arm64-$N.tgz{,.sha256}
+curl -fsSL --remote-name-all $G/kubernetes-sigs/cri-tools/releases/download/$T/crictl-$T-linux-arm64.tar.gz{,.sha256}
+```
+
+`--remote-name-all` matters: plain `-O` applies only to the first URL, so `curl -O file{,.sha256}` saves the file and prints the checksum to the terminal instead of saving it. (I did exactly that first time; the check said "No such file".) And runc is v1.5.3, not the newest 1.6.0: containerd 2.4.3's release notes list "update runc binary to v1.5.3". Use the version your runtime was tested with.
+
+```
+$ for b in kubelet kube-proxy kubectl; do echo "$(cat $b.sha256)  $b" | sha256sum -c; done
+kubelet: OK
+kube-proxy: OK
+kubectl: OK
+$ sha256sum -c containerd-2.4.3-linux-arm64.tar.gz.sha256sum; grep 'runc.arm64$' runc.sha256sum | sha256sum -c
+containerd-2.4.3-linux-arm64.tar.gz: OK
+runc.arm64: OK
+$ sha256sum -c cni-plugins-linux-arm64-v1.10.0.tgz.sha256; echo "$(cat crictl-v1.37.0-linux-arm64.tar.gz.sha256)  crictl-v1.37.0-linux-arm64.tar.gz" | sha256sum -c
+cni-plugins-linux-arm64-v1.10.0.tgz: OK
+crictl-v1.37.0-linux-arm64.tar.gz: OK
+$ ls /opt/cni/bin | tr '\n' ' '; echo
+bandwidth bridge dhcp dummy firewall host-device host-local ipvlan LICENSE loopback macvlan portmap ptp README.md sbr static tap tuning vlan vrf 
+$ containerd --version | cut -d' ' -f1-3; runc --version | head -1; kubelet --version; crictl --version
+containerd github.com/containerd/containerd/v2 v2.4.3
+runc version 1.5.3
+Kubernetes v1.37.2
+crictl version v1.37.0
+```
+
+Then, as root: containerd's archive into `/usr/local`, `runc.arm64` to `/usr/local/sbin/runc`, the CNI plugins into `/opt/cni/bin`, crictl, kubelet, kube-proxy and kubectl into `/usr/local/bin`. Those plugins are small programs the runtime runs to set up a pod's network: `bridge`, `host-local` (hands out addresses), `loopback` and others.
+
+From k-cp, each worker needs its certificate, key and kubeconfig, the CA, and kube-proxy's kubeconfig. Copy them through the Mac without printing them:
+
+```bash
+for w in k-w1 k-w2; do
+  limactl shell k-cp bash -c "cd ~/hw/pki && tar cf - ca.crt $w.crt $w.key $w.kubeconfig kube-proxy.kubeconfig" |
+    limactl shell $w bash -c 'mkdir -p ~/hw/pki && tar xf - -C ~/hw/pki && chmod 600 ~/hw/pki/*.key ~/hw/pki/*.kubeconfig'
+done
+```
+
+**containerd** gets a unit and a short config:
+
+```ini
+[Unit]
+Description=containerd: runs containers for the kubelet
+After=network.target
+
+[Service]
+Type=notify
+ExecStartPre=-/sbin/modprobe overlay
+ExecStart=/usr/local/bin/containerd
+Delegate=yes
+KillMode=process
+Restart=always
+LimitNOFILE=infinity
+OOMScoreAdjust=-999
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```toml
+version = 3
+
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+  SystemdCgroup = true
+
+[plugins.'io.containerd.cri.v1.runtime'.cni]
+  bin_dirs = ['/opt/cni/bin']
+  conf_dir = '/etc/cni/net.d'
+```
+
+- `Type=notify`: containerd tells systemd when its socket is ready, so the kubelet (which starts `After=` it) doesn't start too early. Brick 4 shows what happens without it.
+- `Delegate=yes`, `KillMode=process`: containerd manages its containers' cgroups, and restarting containerd doesn't kill running containers.
+- `SystemdCgroup = true`: containers' cgroups are made through systemd, the same way the kubelet will do it (`cgroupDriver: systemd` below). Two managers of one cgroup tree is a known source of instability.
+
+```
+$ sudo cp conf/containerd-config.toml /etc/containerd/config.toml && sudo cp conf/containerd.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now containerd 2>&1 | grep -v Created
+$ echo 'runtime-endpoint: unix:///run/containerd/containerd.sock' | sudo tee /etc/crictl.yaml
+runtime-endpoint: unix:///run/containerd/containerd.sock
+$ sudo crictl info | grep -E '"(SystemdCgroup|binDirs|confDir|lastCNILoadStatus)"' | head -5
+      "binDirs": [
+      "confDir": "/etc/cni/net.d",
+            "SystemdCgroup": true
+  "lastCNILoadStatus": "cni config load failed: no network config found in /etc/cni/net.d: cni plugin not initialized: failed to load cni config",
+```
+
+`lastCNILoadStatus`: containerd is up, and already says it has no pod network. That's brick 2.
+
+**The kubelet** has a config file, its kubeconfig (the API server, as `system:node:lima-k-w1`), and its certificates in `/var/lib/kubelet`:
+
+```yaml
+kind: KubeletConfiguration
+apiVersion: kubelet.config.k8s.io/v1beta1
+# Who may call the kubelet's own API (logs, exec): clients with a certificate from the
+# cluster CA, and only what the API server says they may do.
+authentication:
+  anonymous:
+    enabled: false
+  webhook:
+    enabled: true
+  x509:
+    clientCAFile: /var/lib/kubelet/ca.crt
+authorization:
+  mode: Webhook
+# Its own server certificate, so the API server can check it is talking to this node.
+tlsCertFile: /var/lib/kubelet/kubelet.crt
+tlsPrivateKeyFile: /var/lib/kubelet/kubelet.key
+containerRuntimeEndpoint: unix:///run/containerd/containerd.sock
+cgroupDriver: systemd
+clusterDomain: cluster.local
+clusterDNS:
+  - 10.32.0.10
+```
+
+```ini
+[Unit]
+Description=kubelet: runs this node's pods
+After=containerd.service
+Requires=containerd.service
+
+[Service]
+ExecStart=/usr/local/bin/kubelet \
+  --config=/var/lib/kubelet/kubelet-config.yaml \
+  --kubeconfig=/var/lib/kubelet/kubeconfig
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The kubelet is a server too: the API server calls it on port 10250 for `logs` and `exec`. `authentication` and `authorization` say who may: only clients with a certificate from the cluster's CA, and only if the API server says yes (`Webhook`). `tlsCertFile` is the node's certificate from S45, which has the node's IP in its SAN. `clusterDNS` points at an address nothing answers on yet (S48). Start it:
+
+```
+$ ls /var/lib/kubelet | tr '\n' ' '; echo
+ca.crt kubeconfig kubelet-config.yaml kubelet.crt kubelet.key 
+$ sudo cp conf/kubelet.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now kubelet 2>&1 | grep -v Created
+$ systemctl is-active kubelet; swapon --show
+activating
+NAME       TYPE      SIZE USED PRIO
+/dev/zram0 partition 1.4G   0B  100
+$ sudo journalctl -u kubelet -o cat --no-pager | grep -iE 'swap|error|fail' | head -6 | cut -c1-220
+	failCgroupV1: true
+	failSwapOn: true
+	memorySwap: {}
+I1208 01:45:57.128243    2793 swap_util.go:119] "Swap is on" /proc/swaps contents=<
+E1208 01:45:57.128335    2793 run.go:72] "command failed" err="failed to run Kubelet: running with swap on is not supported, please disable swap or set --fail-swap-on flag to false"
+kubelet.service: Main process exited, code=exited, status=1/FAILURE
+```
+
+It won't start. The first three lines are the kubelet's printout of its own defaults; then the reason. Fedora gives every machine compressed swap in RAM (zram), and the kubelet by default refuses to run with swap on: memory limits and eviction (S47) work on the assumption that a pod's memory is in RAM. Kubernetes can use swap when configured for it, but not by default. Turn it off, the way zram-generator's docs recommend: "To disable a configuration file supplied by the vendor, the recommended way is to place a symlink to /dev/null in the configuration directory in /etc/, with the same filename as the vendor configuration file." While at it, the two kernel settings every node needs:
+
+```
+$ sudo ln -sf /dev/null /etc/systemd/zram-generator.conf && sudo swapoff -a && swapon --show | wc -l
+0
+$ sudo cp conf/k8s.conf.modules /etc/modules-load.d/k8s.conf && sudo modprobe br_netfilter && lsmod | grep -c ^br_netfilter
+1
+$ sudo cp conf/k8s.conf.sysctl /etc/sysctl.d/90-k8s.conf && sudo sysctl --system >/dev/null && sysctl net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables
+net.ipv4.ip_forward = 1
+net.bridge.bridge-nf-call-iptables = 1
+$ sudo systemctl restart kubelet; sleep 15; systemctl is-active kubelet
+active
+```
+
+`br_netfilter` and `bridge-nf-call-iptables` let firewall rules (kube-proxy's, brick 4) see packets that cross a Linux bridge. `ip_forward` lets the node route packets between its pods and the network, as S23's veth needed.
+
+## Brick 2 · Joining, and a pod network
+
+From k-cp:
+
+```
+$ kubectl get nodes -o wide | cut -c1-120
+NAME        STATUS     ROLES    AGE   VERSION   INTERNAL-IP     EXTERNAL-IP   OS-IMAGE                          KERNEL-V
+lima-k-w1   NotReady   <none>   15s   v1.37.2   192.168.104.3   <none>        Fedora Linux 45 (Cloud Edition)   7.2.11-3
+lima-k-w2   NotReady   <none>   15s   v1.37.2   192.168.104.4   <none>        Fedora Linux 45 (Cloud Edition)   7.2.11-3
+$ kubectl get nodes -o custom-columns=NODE:.metadata.name,PODCIDR:.spec.podCIDR,READY:'.status.conditions[?(@.type=="Ready")].message'
+NODE        PODCIDR         READY
+lima-k-w1   10.200.0.0/24   container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized
+lima-k-w2   10.200.1.0/24   container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized
+$ kubectl get pods -o wide
+NAME                  READY   STATUS    RESTARTS   AGE   IP       NODE     NOMINATED NODE   READINESS GATES
+web-89d87cbff-g6qf9   0/1     Pending   0          15m   <none>   <none>   <none>           <none>
+web-89d87cbff-ng4mp   0/1     Pending   0          15m   <none>   <none>   <none>           <none>
+$ kubectl get node lima-k-w1 -o jsonpath='{.spec.taints}'; echo
+[{"effect":"NoSchedule","key":"node.kubernetes.io/not-ready"}]
+```
+
+Both kubelets registered their nodes. Nobody created Node objects: each kubelet did, with its own certificate. The controller manager gave each one a /24 from `--cluster-cidr` (S45's flag): `10.200.0.0/24` for k-w1, `.1.0/24` for k-w2. Both are `NotReady` with a clear reason: no network plugin, and the nodes carry a taint, `node.kubernetes.io/not-ready:NoSchedule`, so the scheduler still won't use them.
+
+The pod network, in two parts:
+
+1. **On each node,** the `bridge` CNI plugin: a bridge `cni0` with the node's first pod address, a veth pair per pod with one end on the bridge, and an address from the node's /24 (`host-local`).
+2. **Between nodes,** a route: "10.200.1.0/24 is behind 192.168.104.4". Kelsey's lab says it plainly: "Pods scheduled to a node receive an IP address from the node's Pod CIDR range. At this point pods can not communicate with other pods running on different nodes due to missing network routes."
+
+```json
+{
+  "cniVersion": "1.0.0",
+  "name": "pods",
+  "type": "bridge",
+  "bridge": "cni0",
+  "isGateway": true,
+  "ipMasq": false,
+  "ipam": {
+    "type": "host-local",
+    "ranges": [[{ "subnet": "SUBNET" }]],
+    "routes": [{ "dst": "0.0.0.0/0" }]
+  }
+}
+```
+
+`SUBNET` is the node's own pod CIDR, read with the node's own identity, which the Node authorizer allows. `ipMasq: false`: packets leave a pod with the pod's real address, which is the no-NAT rule. (So pods can't reach the internet here: nothing translates their private addresses. Image pulls aren't affected, since containerd pulls as the node. Real CNI plugins add that masquerade for traffic leaving the cluster.)
+
+```
+$ SUBNET=$(sudo kubectl --kubeconfig /var/lib/kubelet/kubeconfig get node lima-k-w1 -o jsonpath='{.spec.podCIDR}'); echo $SUBNET
+10.200.0.0/24
+$ sed "s|SUBNET|$SUBNET|" conf/10-bridge.conf.tmpl | sudo tee /etc/cni/net.d/10-bridge.conf >/dev/null && sudo cp conf/99-loopback.conf /etc/cni/net.d/ && ls /etc/cni/net.d
+10-bridge.conf
+99-loopback.conf
+$ sudo nmcli connection modify 'cloud-init eth0' +ipv4.routes '10.200.1.0/24 192.168.104.4' && sudo nmcli device reapply eth0 >/dev/null && ip route show 10.200.1.0/24
+10.200.1.0/24 via 192.168.104.4 dev eth0 proto static metric 200 
+```
+
+The same on k-w2 with `10.200.1.0/24` and a route to k-w1's subnet, and on k-cp a route to both (so you can reach pods from the control plane). Then:
+
+```
+$ sudo nmcli connection modify 'cloud-init eth0' +ipv4.routes '10.200.0.0/24 192.168.104.3, 10.200.1.0/24 192.168.104.4' && sudo nmcli device reapply eth0 >/dev/null && ip route | grep 10.200
+10.200.0.0/24 via 192.168.104.3 dev eth0 proto static metric 200 
+10.200.1.0/24 via 192.168.104.4 dev eth0 proto static metric 200 
+$ kubectl get nodes; kubectl get nodes -o custom-columns=NODE:.metadata.name,TAINTS:.spec.taints
+NAME        STATUS   ROLES    AGE   VERSION
+lima-k-w1   Ready    <none>   43s   v1.37.2
+lima-k-w2   Ready    <none>   43s   v1.37.2
+NODE        TAINTS
+lima-k-w1   <none>
+lima-k-w2   <none>
+# pods Running after 4 s
+$ kubectl get pods -o wide
+NAME                  READY   STATUS    RESTARTS   AGE   IP           NODE        NOMINATED NODE   READINESS GATES
+web-89d87cbff-g6qf9   1/1     Running   0          15m   10.200.1.2   lima-k-w2   <none>           <none>
+web-89d87cbff-ng4mp   1/1     Running   0          15m   10.200.1.3   lima-k-w2   <none>           <none>
+$ kubectl get events --sort-by=.lastTimestamp -o custom-columns=WHO:.reportingComponent,REASON:.reason,MESSAGE:.message | grep -v FailedScheduling | tail -12 | cut -c1-120
+kubelet                 Starting                  Starting kubelet.
+node-controller         RegisteredNode            Node lima-k-w1 event: Registered Node lima-k-w1 in Controller
+kubelet                 NodeReady                 Node lima-k-w1 status is now: NodeReady
+kubelet                 NodeReady                 Node lima-k-w2 status is now: NodeReady
+kubelet                 Pulling                   Pulling image "docker.io/library/caddy:2.11"
+kubelet                 Pulling                   Pulling image "docker.io/library/caddy:2.11"
+kubelet                 Started                   Container started
+kubelet                 Created                   Container created
+kubelet                 Pulled                    Successfully pulled image "docker.io/library/caddy:2.11" in 6.494s (6.
+kubelet                 Pulled                    Successfully pulled image "docker.io/library/caddy:2.11" in 1.747s (8.
+kubelet                 Created                   Container created
+kubelet                 Started                   Container started
+```
+
+Ready, the taints are gone, and S45's two pods, waiting 15 minutes, started 4 seconds later. Nothing told the scheduler to retry: it was watching, and a node becoming schedulable was enough. Both landed on k-w2, the first node it saw ready. And from k-cp, straight to a pod's address, through the route and k-w2's bridge:
+
+```
+$ curl -s http://10.200.1.2 | grep -o '<title>.*</title>'
+<title>Caddy works!</title>
+```
+
+## Brick 3 · The API server calls back
+
+To test pod-to-pod across nodes, a second pod on k-w1. `nodeName` in the spec places it directly, without the scheduler (S44's lesson: the scheduler only writes that field). It runs Caddy's `respond` command, which answers every request with a fixed text and logs each one:
+
+```
+$ kubectl run who --image=docker.io/library/caddy:2.11 --overrides='{"spec":{"nodeName":"lima-k-w1"}}' -- caddy respond --listen :8080 --access-log 'hello from who'
+pod/who created
+$ kubectl get pods -o wide | cut -c1-100
+NAME                  READY   STATUS    RESTARTS   AGE   IP           NODE        NOMINATED NODE   R
+web-89d87cbff-g6qf9   1/1     Running   0          16m   10.200.1.2   lima-k-w2   <none>           <
+web-89d87cbff-ng4mp   1/1     Running   0          16m   10.200.1.3   lima-k-w2   <none>           <
+who                   1/1     Running   0          10s   10.200.0.2   lima-k-w1   <none>           <
+```
+
+Now `kubectl exec` into a web pod on k-w2 and fetch from `who` on k-w1. `exec` and `logs` are the API server calling the kubelet. Three things failed, one after another, and each error said what was wrong.
+
+**1. Which address?**
+
+```
+$ kubectl exec web-89d87cbff-g6qf9 -- wget -qO- http://10.200.0.2:8080
+error: unable to upgrade connection: error dialing backend: dial tcp: lookup lima-k-w2 on 127.0.0.53:53: no such host
+```
+
+The API server dials a kubelet using the node's addresses, in the order of `--kubelet-preferred-address-types`, and the default starts with `Hostname`: `lima-k-w2`, which k-cp can't resolve. Its `InternalIP` is right there in the Node object, so use that, in S45's unit, then `sudo systemctl daemon-reload && sudo systemctl restart kube-apiserver`:
+
+```
+$ grep -A1 allow-privileged /etc/systemd/system/kube-apiserver.service
+  --allow-privileged=true \
+  --kubelet-preferred-address-types=InternalIP
+```
+
+**2. Who's asking?**
+
+```
+$ kubectl logs who | tail -1
+Error from server (Forbidden): Forbidden (user=kube-apiserver, verb=get, resource=nodes, subresource(s)=[proxy])
+ ( pods/log who)
+```
+
+The kubelet's `Webhook` authorization at work: the kubelet asked the API server whether user `kube-apiserver` (its certificate's CN, S45) may `get nodes/proxy`, and RBAC said no. Grant exactly that:
+
+```yaml
+# The API server calls each kubelet (logs, exec, port-forward) as user kube-apiserver,
+# the CN of its certificate. The kubelet asks the API server if that's allowed.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kube-apiserver-to-kubelet
+rules:
+  - apiGroups: [""]
+    resources: [nodes/proxy, nodes/log, nodes/stats, nodes/metrics]
+    verbs: ["*"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kube-apiserver-to-kubelet
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kube-apiserver-to-kubelet
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: kube-apiserver
+```
+
+```
+$ kubectl apply -f conf/apiserver-to-kubelet.yaml
+clusterrole.rbac.authorization.k8s.io/kube-apiserver-to-kubelet created
+clusterrolebinding.rbac.authorization.k8s.io/kube-apiserver-to-kubelet created
+$ kubectl exec web-89d87cbff-g6qf9 -- wget -qO- http://10.200.0.2:8080; echo
+hello from who
+$ kubectl logs who | tail -1 | tr ',' '\n' | grep -E 'remote_ip|"host"|"status"'
+Error from server (Forbidden): Forbidden (user=kube-apiserver, verb=get, resource=nodes, subresource(s)=[proxy])
+ ( pods/log who)
+$ kubectl get pod web-89d87cbff-g6qf9 -o jsonpath='{.status.podIP} {.spec.nodeName}'; echo
+10.200.1.2 lima-k-w2
+```
+
+**3. Ask again later.** `exec` on k-w2 works: `hello from who`, across nodes. But `logs` on k-w1 is still Forbidden, after the rule exists. k-w1's kubelet asked a moment before and got "no", and it **caches** answers. The kubelet config reference: "cacheUnauthorizedTTL is the duration to cache 'unauthorized' responses from the webhook authorizer." Its value, read from the running kubelet, and the same `logs` 30 seconds later:
+
+```
+$ kubectl get --raw /api/v1/nodes/lima-k-w1/proxy/configz | grep -o '"cacheUnauthorizedTTL":"[^"]*"'
+"cacheUnauthorizedTTL":"30s"
+$ kubectl logs who | tail -1 | tr ',' '\n' | grep -E 'remote_ip|"host"|"status"'
+"request":{"remote_ip":"10.200.1.2"
+"host":"10.200.0.2:8080"
+"status":200
+```
+
+Two things in that log line. It worked. And `remote_ip` is `10.200.1.2`: the web pod's own address on k-w2, not k-w2's `192.168.104.4`. The packet crossed two machines and arrived with its source unchanged: no NAT, as the rule asks.
+
+<Think id="pf-s46-think-cache" prompt="Why would a kubelet cache 'no' answers at all, when that made a fresh rule look broken for 30 seconds?" revealLabel="Check">
+Every `exec`, `logs` and metrics scrape would otherwise be a round trip to the API server, and a misbehaving client hammering a kubelet with denied requests would turn into load on the API server. Caching "yes" (5 minutes by default) and "no" (30 seconds) bounds that. The cost is exactly what you saw: a change takes up to the TTL to take effect. Knowing that turns "RBAC is broken" into "wait 30 seconds".
+</Think>
+
+**What a node may do.** The other direction: the kubelet's own certificate, used from k-w1:
+
+```
+$ k auth whoami | sed -n 2,3p
+Username                                            system:node:lima-k-w1
+Groups                                              [system:nodes system:authenticated]
+$ k label node lima-k-w1 demo=yes
+node/lima-k-w1 labeled
+$ k label node lima-k-w2 demo=yes
+Error from server (Forbidden): nodes "lima-k-w2" is forbidden: User "system:node:lima-k-w1" cannot get resource "nodes" in API group "" at the cluster scope: node: node 'lima-k-w1' cannot read 'lima-k-w2', only its own Node object
+$ k get secrets -A
+Error from server (Forbidden): secrets is forbidden: User "system:node:lima-k-w1" cannot list resource "secrets" in API group "" at the cluster scope: node: can only read namespaced object of this type
+$ k get pods -A --no-headers | wc -l
+Error from server (Forbidden): pods is forbidden: User "system:node:lima-k-w1" cannot list resource "pods" in API group "" at the cluster scope: node: can only list/watch pods with spec.nodeName field selector
+0
+```
+
+The Node authorizer ("a special-purpose authorization mode that specifically authorizes API requests made by kubelets") lets k-w1 change its own Node and nothing else. It can't even read k-w2's. It can't list secrets, only fetch the ones its own pods use. It can't list all pods, only "pods with spec.nodeName field selector", which is how the kubelet finds its own work. A stolen worker certificate gives an attacker that one node's view, not the cluster's.
+
+## Brick 4 · Services, and a cold start
+
+Pods come and go, and their addresses with them. A **Service** is a stable virtual address in front of a set of pods, and **kube-proxy** on every node makes it real, here with nftables:
+
+```yaml
+kind: KubeProxyConfiguration
+apiVersion: kubeproxy.config.k8s.io/v1alpha1
+clientConnection:
+  kubeconfig: /var/lib/kube-proxy/kubeconfig
+mode: nftables
+clusterCIDR: 10.200.0.0/16
+```
+
+Started like the kubelet (a unit running `kube-proxy --config=…`, its kubeconfig from k-cp). It logged two errors on its first sync, "Failed to list existing sets … no such file or directory", once for IPv4 and once for IPv6, before it had created its tables. They didn't repeat, and the Service below works.
+
+```
+$ kubectl expose deployment web --port=80
+service/web exposed
+$ kubectl get service web; kubectl get endpointslices -l kubernetes.io/service-name=web
+NAME   TYPE        CLUSTER-IP    EXTERNAL-IP   PORT(S)   AGE
+web    ClusterIP   10.32.0.252   <none>        80/TCP    0s
+NAME        ADDRESSTYPE   PORTS   ENDPOINTS               AGE
+web-7gdgh   IPv4          80      10.200.1.2,10.200.1.3   0s
+$ kubectl exec who -- wget -qO- http://10.32.0.252 | grep -o '<title>.*</title>'
+<title>Caddy works!</title>
+$ for i in 1 2 3 4 5 6; do kubectl exec who -- wget -qO- http://10.32.0.252 >/dev/null && echo ok; done | uniq -c
+      6 ok
+```
+
+`10.32.0.252`, from S45's `--service-cluster-ip-range`. The **EndpointSlice** lists the pods behind it (kept current by a controller in the controller manager). And here's what kube-proxy made of it, on k-w1:
+
+```
+$ sudo nft list table ip kube-proxy | grep -A1 '10.32.0.252 . tcp . 80'
+		elements = { 10.32.0.252 . tcp . 80 : goto service-PFISGYVC-default/web/tcp/,
+			     10.32.0.1 . tcp . 443 : goto service-2QRHZV4L-default/kubernetes/tcp/https }
+$ sudo nft list chain ip kube-proxy service-PFISGYVC-default/web/tcp/ | grep -vE '^table|^}'
+	chain service-PFISGYVC-default/web/tcp/ {
+		meta l4proto tcp dnat ip to numgen random mod 2 map { 0 : 10.200.1.2 . 80, 1 : 10.200.1.3 . 80 }
+	}
+```
+
+That's the whole of a ClusterIP Service: a map from `10.32.0.252 . tcp . 80` to a chain, and the chain rewrites the destination (`dnat`) to one of the pods, chosen at random. No process sits on 10.32.0.252; the address exists only as a rule on every node. The `kubernetes` Service (10.32.0.1:443, the API server) is in the same map.
+
+**A pod's own identity.** Every pod gets a service-account token, signed with S45's `service-accounts.key`:
+
+```
+$ kubectl exec who -- ls /var/run/secrets/kubernetes.io/serviceaccount
+ca.crt
+namespace
+token
+$ kubectl exec who -- cat /var/run/secrets/kubernetes.io/serviceaccount/token | python3 -c 'import sys,json,base64; p=sys.stdin.read().split(".")[1]; c=json.loads(base64.urlsafe_b64decode(p+"==")); print(json.dumps({k:c[k] for k in ("iss","sub","aud")}, indent=1)); print("lifetime:", (c["exp"]-c["iat"])//60, "min")'
+{
+ "iss": "https://192.168.104.1:6443",
+ "sub": "system:serviceaccount:default:default",
+ "aud": [
+  "https://192.168.104.1:6443"
+ ]
+}
+lifetime: 525600 min
+$ kubectl exec who -- sh -c 'wget -qO- --no-check-certificate --header "Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" https://10.32.0.1/api/v1/namespaces/default/pods 2>&1 | head -2'
+wget: server returned error: HTTP/1.1 403 Forbidden
+$ kubectl auth can-i list pods --as=system:serviceaccount:default:default
+no
+```
+
+`sub` is the pod's identity: service account `default` in namespace `default`. `iss` and `aud` are S45's `--service-account-issuer`. Its default rights are nothing: 403. (The year-long lifetime is the API server's `--service-account-extend-token-expiration`, on by default, which stretches tokens for "safe transition" from older token types.) S74 is about giving workloads exactly the rights they need.
+
+**SELinux.** Fedora runs SELinux in enforcing mode, and with containerd's defaults the containers weren't confined by it:
+
+```
+$ getenforce; ps -eZ | grep -E ' (caddy|containerd|kubelet)$' | sort -u -k4 | cut -c1-80
+Enforcing
+system_u:system_r:spc_t:s0         3242 ?        00:00:00 caddy
+system_u:system_r:unconfined_service_t:s0 2013 ? 00:00:02 containerd
+system_u:system_r:kubelet_t:s0-s0:c0.c1023 2937 ? 00:00:03 kubelet
+```
+
+`spc_t` is the "super privileged container" type: SELinux doesn't restrict it. Add this to containerd's config:
+
+```toml
+[plugins.'io.containerd.cri.v1.runtime']
+  # give each container its own SELinux label (container_t plus unique categories)
+  enable_selinux = true
+```
+
+Restart containerd, recreate the pods, and each container gets `container_t` plus its own pair of categories:
+
+```
+$ ps -eZ | grep -E ' caddy$' | cut -c1-70
+system_u:system_r:container_t:s0:c336,c444 4747 ? 00:00:00 caddy
+system_u:system_r:container_t:s0:c209,c684 4824 ? 00:00:00 caddy
+```
+
+Two pods on k-w1, two labels: a process that escapes one container still can't touch the other's files, because the categories differ. `/var/log/audit/audit.log` showed no container denials, only one unrelated line from Fedora's own sshd.
+
+**A reboot.** The real test of anything set up by hand. Restart k-w1:
+
+```
+$ limactl stop k-w1 && limactl start k-w1
+# back after 10 s
+$ swapon --show | wc -l; ip route show 10.200.1.0/24; systemctl is-active containerd kubelet kube-proxy | tr '\n' ' '; echo
+0
+active activating active 
+```
+
+The route is gone, and the kubelet is `activating`, which means it failed and systemd is retrying. Two separate surprises:
+
+- **The route.** `nmcli connection modify` saved it into the profile `cloud-init eth0`, and Lima runs cloud-init at every boot, which rewrote that profile. The route needs a home nobody else owns: a small unit of its own.
+- **The kubelet.** Its journal: `failed to run Kubelet: validate service connection: validate CRI v1 runtime API for endpoint "unix:///run/containerd/containerd.sock"`. My first containerd unit lacked `Type=notify`, so systemd counted containerd as started the moment the process existed, before its socket did, and started the kubelet into nothing. containerd's own unit file has `Type=notify`; that's why the unit in brick 1 has it.
+
+```ini
+[Unit]
+Description=routes to the other nodes' pod subnets
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/ip route replace 10.200.1.0/24 via 192.168.104.4
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`ip route replace` is idempotent: it adds the route, or leaves it if it's already there. Then the hard version: stop **all three** VMs, start them again, and wait.
+
+```
+$ systemctl is-active etcd kube-apiserver kube-controller-manager kube-scheduler | tr '\n' ' '; echo
+active active active active 
+$ kubectl get nodes; kubectl get pods -o wide | cut -c1-90
+NAME        STATUS   ROLES    AGE   VERSION
+lima-k-w1   Ready    <none>   15m   v1.37.2
+lima-k-w2   Ready    <none>   15m   v1.37.2
+NAME                  READY   STATUS    RESTARTS      AGE    IP           NODE        NOMI
+web-89d87cbff-pmp4t   1/1     Running   2 (19s ago)   5m8s   10.200.0.9   lima-k-w1   <non
+web-89d87cbff-vdphw   1/1     Running   1 (11s ago)   5m8s   10.200.1.6   lima-k-w2   <non
+who                   1/1     Running   2 (19s ago)   5m8s   10.200.0.8   lima-k-w1   <non
+$ kubectl exec web-89d87cbff-vdphw -- wget -qO- http://10.200.0.8:8080; echo; kubectl exec who -- wget -qO- http://10.32.0.252 | grep -o '<title>.*</title>'
+hello from who
+<title>Caddy works!</title>
+$ kubectl get events --field-selector involvedObject.name=who -o custom-columns=WHO:.reportingComponent,REASON:.reason,MESSAGE:.message | tail -6 | cut -c1-110
+kubelet   Created          Container created
+kubelet   Started          Container started
+kubelet   SandboxChanged   Pod sandbox changed, it will be killed and re-created.
+kubelet   Pulled           Container image "docker.io/library/caddy:2.11" already present on machine and can b
+kubelet   Created          Container created
+kubelet   Started          Container started
+```
+
+Every unit started by itself, both nodes Ready, every pod running, cross-node and Service traffic working. Look at `RESTARTS` and `IP`: each pod's containers restarted in a new sandbox (`SandboxChanged`), with a **new address**. Anything that had remembered `10.200.0.4` would now be talking to nobody; the Service followed the pods by itself. That's why you never use a pod's IP: you use a Service.
+
+<Aside type="note" title="The node, in one table">
+
+| Part | Runs as | Does |
+|---|---|---|
+| `kubelet` | systemd unit | registers the node; watches for pods bound to it; asks the runtime to run them; reports status; serves `logs`/`exec` on :10250 |
+| `containerd` + `runc` | systemd unit | pulls images, makes each pod's sandbox and containers (S26's namespaces and cgroups) |
+| CNI plugins (`bridge`, `host-local`) | run by containerd, per pod | a veth into the pod, an address from the node's /24, the bridge |
+| routes (`pod-routes`) | systemd oneshot | the way to every other node's /24; a real CNI plugin does this for you (S48) |
+| `kube-proxy` | systemd unit | turns Services and EndpointSlices into nftables rules |
+
+On k-w1 with three pods: kubelet 90 MB, containerd 75 MB, kube-proxy 43 MB, a Caddy 43 MB.
+
+</Aside>
+
+## 📖 Primary source
+
+Kelsey Hightower, [*Kubernetes The Hard Way*](https://github.com/kelseyhightower/kubernetes-the-hard-way), labs 9, 11 and 12 (30 minutes): the workers, the routes, and a smoke test. Compare its kubelet config with yours. Then the Kubernetes docs, [*Services, Load Balancing, and Networking*](https://kubernetes.io/docs/concepts/services-networking/) (15 minutes): the network model in five bullets. Match each to something you built today.
+
+## Hands-on
+
+<Steps>
+
+1. On both workers: binaries with checksums, containerd with its config, then the kubelet. Read the swap error yourself before you turn swap off.
+
+2. From k-cp, watch the nodes register and get their pod CIDRs: `kubectl get nodes -w` in one terminal while you start the second kubelet.
+
+3. Write the CNI config and the `pod-routes` units on all three machines. Confirm S45's pods start without you touching them.
+
+4. Run `who` on k-w1, `exec` from a web pod on k-w2, and work through the three failures. Wait less than 30 seconds the first time on step 3, and see the cached answer for yourself.
+
+5. Start kube-proxy, expose `web`, and find your Service's chain with `sudo nft list table ip kube-proxy`. Scale `web` to 4 and look at the chain again: what changed?
+
+6. Turn on `enable_selinux` and compare `ps -eZ` before and after.
+
+7. Stop all three VMs and start them. Then stop only k-w2 and watch `kubectl get nodes` and `kubectl get pods -o wide` for 6 minutes. When does the node turn `NotReady`, and what happens to its pods, and when? Write down the times: the phase gate asks you to explain them.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you. (Keys and kubeconfigs stay out of the chat.)
+
+## Check yourself
+
+<Quiz
+  question="A new node registers but stays NotReady: 'cni plugin not initialized'. Why do pods stay Pending?"
+  options={[
+    'The node carries a not-ready taint, so the scheduler skips it',
+    'The kubelet rejects pods until containerd restarts by itself',
+    'The API server refuses to bind pods to a node with no routes',
+  ]}
+  answer={0}
+>
+A node that isn't Ready gets the `node.kubernetes.io/not-ready:NoSchedule` taint. The scheduler won't place pods there until the taint is removed, which happens as soon as the network plugin is configured and the node reports Ready.
+</Quiz>
+
+<Quiz
+  question="A pod on k-w2 calls a pod on k-w1. What source address does the receiver see?"
+  options={[
+    'k-w2\'s own node address, since it routed the packet out',
+    'The Service IP, since all pod traffic passes through one',
+    'The sending pod\'s own address: there is no NAT between pods',
+  ]}
+  answer={2}
+>
+With routes between nodes and `ipMasq: false`, the packet keeps its source address: the access log showed `10.200.1.2`, the web pod's IP. That's the Kubernetes network model: pods talk to pods directly, without NAT.
+</Quiz>
+
+<Quiz
+  question="You add an RBAC rule, but kubectl logs on one node is still Forbidden. Most likely?"
+  options={[
+    'The kubelet must be restarted to reload RBAC rules',
+    'The kubelet cached the earlier "no" for up to 30 seconds',
+    'RBAC changes take effect only after the API server restarts',
+  ]}
+  answer={1}
+>
+The kubelet caches webhook authorization answers: "unauthorized" for 30 seconds by default (`cacheUnauthorizedTTL`). Wait, and the new rule applies; nothing needs restarting.
+</Quiz>
+
+<Quiz
+  question="What actually answers on a ClusterIP like 10.32.0.252?"
+  options={[
+    'A kube-proxy process listening on that address on each node',
+    'No process: a rule on each node rewrites it to a pod\'s address',
+    'The API server, which forwards each connection to a pod',
+  ]}
+  answer={1}
+>
+kube-proxy writes nftables rules on every node that match the Service's address and port and DNAT the packet to one of the pods. Nothing listens on the Service IP itself.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s46-teachback" prompt="Explain to a teammate, in 5–6 sentences, what happens on a worker between the scheduler writing a pod's nodeName and another pod reaching it through a Service, naming each piece." revealLabel="Compare with a model answer">
+*Model answer:* The kubelet on that node is watching for pods bound to it; it sees the new one and asks containerd, over its socket, to run it. containerd creates the pod's sandbox, and runs the CNI `bridge` plugin, which makes a veth pair, puts one end on the node's bridge and gives the pod an address from the node's own /24; then it pulls the image and has runc start the containers. The kubelet reports the pod's IP and status to the API server, and the EndpointSlice controller adds the IP to the Service's slice. kube-proxy on every node sees that and updates its nftables map, so a packet to the Service IP is DNATed to one of the pods. If that pod is on another node, the node's route sends the packet to that node, whose bridge delivers it, with the sender's own pod IP still as the source.
+</Think>
+
+**Next:** S47, workloads: pods, Deployments and Services properly, with probes, requests and limits, and what the kubelet does when a node runs out of memory. With the cluster you built today.
