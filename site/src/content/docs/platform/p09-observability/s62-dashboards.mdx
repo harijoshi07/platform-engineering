@@ -1,0 +1,713 @@
+---
+title: 'S62 · Dashboards that answer questions'
+description: "Two dashboards, each answering one question: are users OK (RED, from the gateway and from notes) and is any machine short of something (USE, from node_exporter and pressure stall information). Grafana provisioned entirely from files, dashboards generated from a short spec and checked by running every panel's query, three panels that misled on the first read, and a busy machine that users barely noticed."
+sidebar:
+  label: 'S62 · Dashboards'
+  order: 62
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈3.5 h">
+**a question first** → **the machines' numbers** → **Grafana from files** → **dashboards as code** → **panels that mislead**. Win: two dashboards you can read top to bottom in a minute, each one answering a question, defined in a file you review like code. You'll also see a CPU at 100% that the users' dashboard barely shows.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s62-recall-s60" prompt="S60: write the PromQL for notes' share of failed requests over 5 minutes, and say why you sum before dividing." revealLabel="Check">
+`sum(rate(notes_http_requests_total{code=~"5.."}[5m])) / sum(rate(notes_http_requests_total[5m]))`. Summing first gives the service's ratio: all failures over all requests. Averaging each pod's ratio would weigh a quiet pod the same as a busy one. ([S60](../s60-prometheus-and-promql/))
+</Think>
+
+<Think id="pf-s62-recall-s61" prompt="S61: a log line shows trace_id. What gets you from it to the request's spans, and from a span back to its log lines?" revealLabel="Check">
+Tempo, looked up by trace ID (`/api/v2/traces/ID`), gives every span of that request. Going back, the trace ID is in the log line, so a Loki search for it (`|= "ID"`) finds the line. Today Grafana does both with a click. ([S61](../s61-traces/))
+</Think>
+
+## The problem
+
+Prometheus has about 6,000 series now, Loki every log line, Tempo every request. None of that helps at 3 a.m. unless someone already wrote down which few numbers to look at, and in what order. That's what a dashboard is. Grafana's guidance: "A dashboard should tell a story or answer a question… (Hint: If the dashboard doesn't have a goal, then ask yourself if you really need the dashboard.)"
+
+## Brick 1 · A question first
+
+Two questions cover most of it, with a method each.
+
+**Are the users OK?** The RED method, from Tom Wilkie: "For every resource, monitor: Rate (the number of requests per second) Errors (the number of those requests that are failing) Duration (the amount of time those requests take)". Its point is sameness: "You model this for every single service in your architecture, and this gives you a nice, consistent view of how your architecture is behaving… and allows you to put people on call for code they didn't write."
+
+**Is any machine short of something?** The USE method, from Brendan Gregg: "For every resource, check utilization, saturation, and errors."
+
+- utilization: "the average time that the resource was busy servicing work"
+- saturation: "the degree to which the resource has extra work which it can't service, often queued"
+- errors: "the count of error events"
+
+Grafana's summary of the pair: "The USE method tells you how happy your machines are, the RED method tells you how happy your users are." And which one should wake someone up: "The best practice of alerting is to alert on symptoms rather than causes, so alerting should be done on RED dashboards."
+
+RED needs nothing new: S56's Traefik metrics give it for every service behind the gateway, and S59's notes metrics give it from inside. USE needs numbers about the machines.
+
+## Brick 2 · The machines' numbers
+
+**node_exporter** reads the kernel's counters (`/proc`, `/sys`) and serves them as metrics. One per node, so a DaemonSet:
+
+```yaml
+# node_exporter on every node: the machine's own CPU, memory, disk and network counters.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: node-exporter, namespace: monitoring}
+spec:
+  selector: {matchLabels: {app: node-exporter}}
+  template:
+    metadata:
+      labels: {app: node-exporter}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "9100"}
+    spec:
+      hostNetwork: true                    # the node's interfaces, not the pod's
+      hostPID: true                        # the node's processes
+      securityContext: {runAsNonRoot: true, runAsUser: 65534}
+      containers:
+        - name: node-exporter
+          image: quay.io/prometheus/node-exporter:v1.13.1
+          args:
+            - --path.procfs=/host/proc
+            - --path.sysfs=/host/sys
+            - --path.rootfs=/host/root
+            - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|var/lib/containerd|var/lib/kubelet)($|/)
+          ports: [{name: metrics, containerPort: 9100}]
+          resources:
+            requests: {cpu: 20m, memory: 24Mi}
+            limits: {memory: 64Mi}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            seLinuxOptions: {type: spc_t}  # read the host's files, as Alloy does (S58)
+          volumeMounts:
+            - {name: proc, mountPath: /host/proc, readOnly: true}
+            - {name: sys, mountPath: /host/sys, readOnly: true}
+            - {name: root, mountPath: /host/root, readOnly: true, mountPropagation: HostToContainer}
+      volumes:
+        - {name: proc, hostPath: {path: /proc}}
+        - {name: sys, hostPath: {path: /sys}}
+        - {name: root, hostPath: {path: /}}
+```
+
+- `hostNetwork` and `hostPID`: without them it would report the pod's own network interface and processes, not the machine's.
+- The host's `/`, `/proc` and `/sys` are mounted read-only, and SELinux needs `spc_t` to let a container read them, as with Alloy in S58.
+- Saturation for CPU, memory and disk comes from **pressure stall information** (PSI), which the kernel keeps in `/proc/pressure`. The kernel docs: "The “some” line indicates the share of time in which at least some tasks are stalled on a given resource." node_exporter turns it into counters such as `node_pressure_cpu_waiting_seconds_total`; its rate is the share of time something waited.
+
+Every series from the `pods` job should also say which machine it came from. One more relabel rule in Prometheus:
+
+```yaml
+          - {source_labels: [__meta_kubernetes_pod_node_name], target_label: node}      # S62: which machine
+```
+
+```
+$ kubectl apply -f m/prometheus.yaml | grep -v unchanged
+configmap/prometheus configured
+$ kubectl -n monitoring exec deploy/prometheus -- wget -qO- --post-data= http://localhost:9090/-/reload && echo reloaded
+reloaded
+```
+
+```
+$ kubectl apply -f m/node-exporter.yaml && kubectl -n monitoring rollout status ds/node-exporter --timeout=180s | tail -1
+daemonset.apps/node-exporter created
+daemon set "node-exporter" successfully rolled out
+$ pq 'up{app="node-exporter"}'
+up{app="node-exporter", instance="192.168.104.4:9100", job="pods", namespace="monitoring", node="lima-k-w2", pod="node-exporter-c8j2l"} => 1 @[1796716267.205]
+up{app="node-exporter", instance="192.168.104.3:9100", job="pods", namespace="monitoring", node="lima-k-w1", pod="node-exporter-25hxs"} => 1 @[1796716267.205]
+$ pq 'count by (node) ({app="node-exporter"})'
+{node="lima-k-w2"} => 1325 @[1796716267.331]
+{node="lima-k-w1"} => 1397 @[1796716267.331]
+```
+
+About 1,350 series per node: node_exporter is now the biggest source in Prometheus. That's its normal size; it reports every CPU, disk, interface and filesystem.
+
+## Brick 3 · Grafana from files
+
+Grafana draws the panels. Everything it needs comes from files: the data sources, where to find dashboards, and the dashboards themselves. So its own disk can be an `emptyDir`: a new pod should come up exactly the same (step 2 of Do it yourself checks it).
+
+```yaml
+# Grafana with nothing to remember: data sources and dashboards come from files, so its disk can be empty.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: grafana-provisioning, namespace: monitoring}
+data:
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - {name: Prometheus, type: prometheus, uid: prometheus, url: "http://prometheus.monitoring:9090", isDefault: true}
+      - name: Loki
+        type: loki
+        uid: loki
+        url: http://loki.logging:3100
+        jsonData:
+          derivedFields:                   # a trace_id in a log line becomes a link to the trace
+            - {name: trace_id, matcherRegex: '"trace_id":"(\w+)"', datasourceUid: tempo, url: "$${__value.raw}", urlDisplayLabel: Open trace}
+      - name: Tempo
+        type: tempo
+        uid: tempo
+        url: http://tempo.monitoring:3200
+        jsonData:
+          tracesToLogsV2:                  # and a span links to its service's log lines with that trace ID
+            datasourceUid: loki
+            tags: [{key: service.name, value: service_name}]
+            filterByTraceID: true
+            spanStartTimeShift: -1m
+            spanEndTimeShift: 1m
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: files
+        folder: Platform
+        type: file
+        allowUiUpdates: false              # change them in the files, not the UI
+        options: {path: /var/lib/grafana/dashboards}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: grafana, namespace: monitoring}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: grafana}}
+  template:
+    metadata: {labels: {app: grafana}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 472, fsGroup: 472}
+      containers:
+        - name: grafana
+          image: docker.io/grafana/grafana:13.3.2
+          env:
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom: {secretKeyRef: {name: grafana-admin, key: password}}
+            - {name: GF_ANALYTICS_REPORTING_ENABLED, value: "false"}
+            - {name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false"}
+          ports: [{name: http, containerPort: 3000}]
+          readinessProbe:
+            httpGet: {path: /api/health, port: http}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 384Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/grafana}
+            - {name: provisioning, mountPath: /etc/grafana/provisioning/datasources/datasources.yaml, subPath: datasources.yaml}
+            - {name: provisioning, mountPath: /etc/grafana/provisioning/dashboards/dashboards.yaml, subPath: dashboards.yaml}
+            - {name: dashboards, mountPath: /var/lib/grafana/dashboards}
+      volumes:
+        - {name: data, emptyDir: {}}
+        - {name: provisioning, configMap: {name: grafana-provisioning}}
+        - {name: dashboards, configMap: {name: grafana-dashboards}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: grafana, namespace: monitoring}
+spec:
+  selector: {app: grafana}
+  ports: [{name: http, port: 3000}]
+```
+
+- **Three data sources**, with fixed `uid`s so dashboards can name them.
+- **Links between them.** In Loki, a derived field turns the `"trace_id":"…"` in notes' log lines into a link to that trace in Tempo. In Tempo, `tracesToLogsV2` adds a link from a span to its service's log lines that contain the trace ID. S61's two manual lookups become clicks.
+- **`allowUiUpdates: false`.** A dashboard is changed in its file and reviewed, not edited in the browser, where nobody would see the change.
+- `$$` in the derived field is a literal `$`: provisioning files expand `$NAME` from the environment.
+
+```
+$ kubectl -n monitoring create secret generic grafana-admin --from-literal=password="$(openssl rand -hex 24)"
+secret/grafana-admin created
+$ cd dash && python3 dash.py && cd ..
+out/services-red.json: 9 panels
+out/nodes-use.json: 10 panels
+$ kubectl -n monitoring create configmap grafana-dashboards --from-file=dash/out/ --dry-run=client -o yaml | kubectl apply -f -
+configmap/grafana-dashboards created
+$ kubectl apply -f m/grafana.yaml && kubectl -n monitoring rollout status deploy/grafana --timeout=300s | tail -1
+configmap/grafana-provisioning created
+deployment.apps/grafana created
+service/grafana created
+deployment "grafana" successfully rolled out
+```
+
+Grafana's API answers the two questions that matter after a deploy: can it reach its data sources, and did it load the dashboards. A port-forward to 3001, because S55's port-forward to Gitea already holds 3000. The password is read from the Secret into a variable and never printed.
+
+```
+$ for ds in prometheus loki tempo; do printf '%s: ' $ds; curl -s -u admin:$GF_PW localhost:3001/api/datasources/uid/$ds/health | jq -r '.status + " " + .message'; done
+prometheus: OK Successfully queried the Prometheus API.
+loki: OK Data source successfully connected.
+tempo: OK Data source is working
+$ curl -s -u admin:$GF_PW 'localhost:3001/api/search?type=dash-db' | jq -r '.[] | .folderTitle + " / " + .title + "  (" + .uid + ")"'
+Platform / Nodes: is any machine short of something?  (nodes-use)
+Platform / Services: are users OK?  (services-red)
+```
+
+To look at it yourself, run `kubectl -n monitoring port-forward svc/grafana 3001:3000` on k-cp. Lima forwards the port to the Mac, so [http://localhost:3001](http://localhost:3001) works in your browser; log in as `admin`.
+
+## Brick 4 · Dashboards as code
+
+A dashboard is JSON, about 500 lines each for these two. Reviewing that in a pull request is hopeless. So the dashboards are written as a short spec, and a script turns the spec into JSON. The idea is the same as Grafana's Jsonnet and SDK tools, in 93 lines of Python. The first version:
+
+```python
+# dash.py: the dashboards as a short spec; writes Grafana's JSON into out/. Review the spec, not the JSON.
+import json, os
+
+R = 'rate({m}[5m])'
+NOTES = 'notes_http_requests_total'
+NOTES_LAT = 'notes_http_request_duration_seconds_bucket'
+TRAEFIK = 'traefik_service_requests_total'
+TRAEFIK_LAT = 'traefik_service_request_duration_seconds_bucket'
+
+def ratio(m, by=''):                        # share of requests answered with a 5xx
+    b = f' by ({by})' if by else ''
+    return f'sum{b} (rate({m}{{code=~"5.."}}[5m])) / sum{b} (rate({m}[5m]))'
+
+def pct(q, m, by='le'):                     # "q of requests were faster than"
+    return f'histogram_quantile({q}, sum by ({by}) (rate({m}[5m])))'
+
+SERVICES = {
+    'uid': 'services-red', 'title': 'Services: are users OK?',
+    'about': 'Rate, errors and duration (RED) for every service, as the gateway sees it; then notes, from its own metrics. '
+             'Read top to bottom. Failing over 2% or 95% slower than 300 ms: find the pod, then the failed requests below; '
+             'a trace_id in a log line opens its trace.',
+    'rows': [
+        ('Every service, at the gateway', [
+            ('Requests per second', 'reqps', [(f'sum by (service) ({R.format(m=TRAEFIK)})', '{{service}}')]),
+            ('Share failing', 'percentunit', [(ratio(TRAEFIK, 'service'), '{{service}}')]),
+            ('95% faster than', 's', [(pct(0.95, TRAEFIK_LAT, 'le, service'), '{{service}}')]),
+        ]),
+        ('notes', [
+            ('Requests per second, by status', 'reqps', [(f'sum by (code) ({R.format(m=NOTES)})', '{{code}}')]),
+            ('Share failing', 'percentunit', [(ratio(NOTES), 'failing')]),
+            ('50%, 95%, 99% faster than', 's', [(pct(0.5, NOTES_LAT), '50%'), (pct(0.95, NOTES_LAT), '95%'), (pct(0.99, NOTES_LAT), '99%')]),
+        ]),
+        ('notes: which pod?', [
+            ('Share failing, by pod', 'percentunit', [(ratio(NOTES, 'pod'), '{{pod}}')]),
+            ('95% faster than, by pod', 's', [(pct(0.95, NOTES_LAT, 'le, pod'), '{{pod}}')]),
+            ('Failed requests', 'logs', [('{namespace="notes"} | json | code >= 500', '')]),
+        ]),
+    ]}
+
+NODES = {
+    'uid': 'nodes-use', 'title': 'Nodes: is any machine short of something?',
+    'about': 'For each resource: utilization (how busy), saturation (how much work waits), errors (USE). '
+             'A busy machine is not a problem by itself; check the services dashboard first.',
+    'rows': [
+        ('CPU', [
+            ('Busy', 'percentunit', [('1 - avg by (node) (rate(node_cpu_seconds_total{mode="idle"}[5m]))', '{{node}}')]),
+            ('Time something waited for a CPU', 'percentunit', [('rate(node_pressure_cpu_waiting_seconds_total[5m])', '{{node}}')]),
+        ]),
+        ('Memory', [
+            ('In use', 'percentunit', [('1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes', '{{node}}')]),
+            ('Time something stalled on memory', 'percentunit', [('rate(node_pressure_memory_waiting_seconds_total[5m])', '{{node}}')]),
+            ('Major page faults per second', 'short', [('rate(node_vmstat_pgmajfault[5m])', '{{node}}')]),
+        ]),
+        ('Disk', [
+            ('Busy', 'percentunit', [('max by (node) (rate(node_disk_io_time_seconds_total[5m]))', '{{node}}')]),
+            ('Time something waited for I/O', 'percentunit', [('rate(node_pressure_io_waiting_seconds_total[5m])', '{{node}}')]),
+            ('Root filesystem full', 'percentunit', [('1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}', '{{node}}')]),
+        ]),
+        ('Network', [
+            ('Bytes in and out per second', 'Bps', [('sum by (node) (rate(node_network_receive_bytes_total{device!="lo"}[5m]) + rate(node_network_transmit_bytes_total{device!="lo"}[5m]))', '{{node}}')]),
+            ('Errors and drops per second', 'short', [('sum by (node) (rate(node_network_receive_errs_total[5m]) + rate(node_network_transmit_errs_total[5m]) + rate(node_network_receive_drop_total[5m]) + rate(node_network_transmit_drop_total[5m]))', '{{node}}')]),
+        ]),
+    ]}
+
+def panel(title, unit, targets, x, y, w, pid):
+    logs = unit == 'logs'
+    ds = {'type': 'loki' if logs else 'prometheus', 'uid': 'loki' if logs else 'prometheus'}
+    p = {'id': pid, 'type': 'logs' if logs else 'timeseries', 'title': title, 'datasource': ds,
+         'gridPos': {'x': x, 'y': y, 'w': w, 'h': 8},
+         'targets': [{'refId': chr(65 + i), 'datasource': ds, 'expr': e, **({} if logs else {'legendFormat': l})}
+                     for i, (e, l) in enumerate(targets)]}
+    if not logs:
+        p['fieldConfig'] = {'defaults': {'unit': unit, 'min': 0}, 'overrides': []}
+        p['options'] = {'legend': {'displayMode': 'table', 'placement': 'bottom', 'calcs': ['lastNotNull', 'max']}}
+    return p
+
+def build(d):
+    panels, y, pid = [{'id': 1, 'type': 'text', 'title': '', 'gridPos': {'x': 0, 'y': 0, 'w': 24, 'h': 3},
+                       'options': {'mode': 'markdown', 'content': d['about']}}], 3, 2
+    for row, items in d['rows']:
+        panels.append({'id': pid, 'type': 'row', 'title': row, 'collapsed': False, 'gridPos': {'x': 0, 'y': y, 'w': 24, 'h': 1}, 'panels': []})
+        pid, y, w = pid + 1, y + 1, 24 // len(items)
+        for i, (title, unit, targets) in enumerate(items):
+            panels.append(panel(title, unit, targets, i * w, y, w, pid)); pid += 1
+        y += 8
+    return {'apiVersion': 'dashboard.grafana.app/v1', 'kind': 'Dashboard', 'metadata': {'name': d['uid']},
+            'spec': {'title': d['title'], 'time': {'from': 'now-1h', 'to': 'now'}, 'refresh': '1m',
+                     'schemaVersion': 41, 'panels': panels}}
+
+os.makedirs('out', exist_ok=True)
+for d in (SERVICES, NODES):
+    json.dump(build(d), open(f"out/{d['uid']}.json", 'w'), indent=1)
+    print(f"out/{d['uid']}.json: {sum(len(i) for _, i in d['rows'])} panels")
+```
+
+- Each panel is a question as its title, a unit, and one or more queries. Rows run top to bottom: everything at the gateway, then notes, then which pod.
+- The first panel of each dashboard is text: the question, and what to do with the answer.
+- `ratio` and `pct` are written once. Every service's error ratio uses the same expression, which is the point of RED.
+
+The JSON goes into a ConfigMap, generated from the files rather than written by hand. Grafana watches the directory.
+
+A dashboard is a set of queries, and queries can be tested. `check.py` sends each panel's queries through Grafana's own query API, the way the browser would, and prints what each panel shows right now:
+
+```python
+# check.py DASHBOARD.json [PANEL-TITLE...]: run each panel's queries through Grafana, print what the panel would show now.
+import json, os, sys, base64, urllib.request
+auth = 'Basic ' + base64.b64encode(f"admin:{os.environ['GF_PW']}".encode()).decode()
+def post(body):
+    req = urllib.request.Request('http://localhost:3001/api/ds/query', json.dumps(body).encode(),
+                                 {'Content-Type': 'application/json', 'Authorization': auth})
+    return json.load(urllib.request.urlopen(req))
+def fmt(v, unit):
+    if v is None: return 'no data'
+    if unit == 'percentunit': return f'{v * 100:.1f}%'
+    if unit == 's': return f'{v * 1000:.0f} ms'
+    if unit == 'Bps': return f'{v / 1024:.1f} KiB/s'
+    return f'{v:.2f}'
+d = json.load(open(sys.argv[1]))['spec']
+want = sys.argv[2:]
+row = ''
+for p in d['panels']:
+    if p['type'] == 'row': row = p['title']; continue
+    if p['type'] == 'text' or (want and p['title'] not in want): continue
+    unit = p.get('fieldConfig', {}).get('defaults', {}).get('unit', 'logs')
+    print(f"[{row}] {p['title']}")
+    for t in p['targets']:
+        q = {'refId': t['refId'], 'datasource': t['datasource'], 'expr': t['expr']}
+        if unit == 'logs':
+            q.update(queryType='range', maxLines=2)
+            frames = post({'queries': [q], 'from': 'now-15m', 'to': 'now'})['results'][t['refId']].get('frames', [])
+            lines = [l for f in frames for fl in f['schema']['fields'] if fl['name'] == 'Line'
+                     for l in f['data']['values'][f['schema']['fields'].index(fl)]]
+            for l in lines[:2]: print(f"    {l[:200]}")
+            continue
+        q.update(instant=True, range=False, legendFormat=t.get('legendFormat', ''))
+        frames = post({'queries': [q], 'from': 'now-5m', 'to': 'now'})['results'][t['refId']].get('frames', [])
+        if not frames: print(f"    {t.get('legendFormat', '')}: no data")
+        for f in frames:
+            fl = f['schema']['fields'][1]
+            name = fl.get('config', {}).get('displayNameFromDS') or t.get('legendFormat', '')
+            print(f"    {name}: {fmt(f['data']['values'][1][-1], unit)}")
+```
+
+The first read:
+
+```
+$ python3 dash/check.py dash/out/services-red.json
+[Every service, at the gateway] Requests per second
+    httproute-notes-notes-gw-traefik-main-ep-web-0-93868959b1b69e678080-svc-notes-notes-0@kubernetesgateway: 4.21
+    httproute-web-web-gw-traefik-main-ep-web-0-83032cf78b063146a4f1-svc-web-web-stable-0@kubernetesgateway: 8.58
+[Every service, at the gateway] Share failing
+    httproute-notes-notes-gw-traefik-main-ep-web-0-93868959b1b69e678080-svc-notes-notes-0@kubernetesgateway: 1.9%
+[Every service, at the gateway] 95% faster than
+    httproute-web-web-gw-traefik-main-ep-web-0-83032cf78b063146a4f1-svc-web-web-stable-0@kubernetesgateway: 97 ms
+    httproute-notes-notes-gw-traefik-main-ep-web-0-93868959b1b69e678080-svc-notes-notes-0@kubernetesgateway: 99 ms
+[notes] Requests per second, by status
+    200: 4.22
+    500: 0.09
+[notes] Share failing
+    failing: 2.1%
+[notes] 50%, 95%, 99% faster than
+    50%: 15 ms
+    95%: 25 ms
+    99%: 432 ms
+[notes: which pod?] Share failing, by pod
+    notes-75f4c87c6-l2vpr: 2.1%
+    notes-75f4c87c6-8mzdv: 2.1%
+[notes: which pod?] 95% faster than, by pod
+    notes-75f4c87c6-l2vpr: 40 ms
+    notes-75f4c87c6-8mzdv: 25 ms
+[notes: which pod?] Failed requests
+    {"time":"2026-12-08T07:52:55.662086657Z","level":"INFO","msg":"request","route":"/api/notes/{id}","path":"/api/notes/661","code":500,"ms":1,"version":"0.2.0","trace_id":"efd9e4d104224de7aab28d4ae9321d
+    {"time":"2026-12-08T07:52:28.789514723Z","level":"INFO","msg":"request","route":"/api/notes/{id}","path":"/api/notes/19115","code":500,"ms":0,"version":"0.2.0","trace_id":"e540b6405e25a81da6dcc24d4a57
+```
+
+```
+$ python3 dash/check.py dash/out/nodes-use.json
+[CPU] Busy
+    lima-k-w2: 62.6%
+    lima-k-w1: 51.7%
+[CPU] Time something waited for a CPU
+    lima-k-w2: 10.0%
+    lima-k-w1: 2.1%
+[Memory] In use
+    lima-k-w2: 71.8%
+    lima-k-w1: 52.6%
+[Memory] Time something stalled on memory
+    lima-k-w2: 1.6%
+    lima-k-w1: 0.0%
+[Memory] Major page faults per second
+    lima-k-w2: 55.67
+    lima-k-w1: 0.04
+[Disk] Busy
+    lima-k-w2: 4.3%
+    lima-k-w1: 0.1%
+[Disk] Time something waited for I/O
+    lima-k-w2: 2.8%
+    lima-k-w1: 0.0%
+[Disk] Root filesystem full
+    lima-k-w2: 44.2%
+    lima-k-w1: 27.9%
+[Network] Bytes in and out per second
+    lima-k-w2: 2894.7 KiB/s
+    lima-k-w1: 73.5 KiB/s
+[Network] Errors and drops per second
+    lima-k-w2: 0.00
+    lima-k-w1: 0.00
+```
+
+<Think id="pf-s62-think-missing" prompt="Two services carry traffic at the gateway, but 'Share failing' lists only notes. Why is web missing, and why is that worse than showing it?" revealLabel="Check">
+web had no 5xx responses in the window, so `rate(...{code=~"5.."})` has no series for it. Division only matches series present on both sides, so web drops out instead of showing 0%. On a dashboard, a service that isn't failing and a service that isn't reporting now look the same: both are missing. The fix is to fill the numerator with zero for every service that has traffic.
+</Think>
+
+Two problems on the first read, both in the gateway row:
+
+- **web is missing from "Share failing".** With no failures, the numerator has no series for web, and division only keeps series on both sides. `x or y * 0` fills it: where `x` has no series, use `y` times zero.
+- **Names nobody can read.** Traefik names a service after its route: `httproute-notes-notes-gw-traefik-main-ep-web-0-…`. `label_replace` rewrites the label with a regular expression.
+
+The change to the spec:
+
+```diff
+-def ratio(m, by=''):                        # share of requests answered with a 5xx
++def ratio(m, by=''):                        # share of requests answered with a 5xx; 0, not nothing, when none failed
+-    return f'sum{b} (rate({m}{{code=~"5.."}}[5m])) / sum{b} (rate({m}[5m]))'
++    return f'(sum{b} (rate({m}{{code=~"5.."}}[5m])) or sum{b} (rate({m}[5m])) * 0) / sum{b} (rate({m}[5m]))'
++def svc(e):                                 # httproute-notes-notes-gw-traefik-... -> notes-notes
++    return f'label_replace({e}, "service", "$1", "service", "httproute-(.+)-gw-.*")'
++
+-            ('Requests per second', 'reqps', [(f'sum by (service) ({R.format(m=TRAEFIK)})', '{{service}}')]),
+-            ('Share failing', 'percentunit', [(ratio(TRAEFIK, 'service'), '{{service}}')]),
+-            ('95% faster than', 's', [(pct(0.95, TRAEFIK_LAT, 'le, service'), '{{service}}')]),
++            ('Requests per second', 'reqps', [(svc(f'sum by (service) ({R.format(m=TRAEFIK)})'), '{{service}}')]),
++            ('Share failing', 'percentunit', [(svc(ratio(TRAEFIK, 'service')), '{{service}}')]),
++            ('95% faster than', 's', [(svc(pct(0.95, TRAEFIK_LAT, 'le, service')), '{{service}}')]),
+```
+
+Regenerate, apply, and time how long Grafana takes to notice:
+
+```
+$ ver
+1
+$ cd dash && python3 dash.py >/dev/null && cd .. && kubectl -n monitoring create configmap grafana-dashboards --from-file=dash/out/ --dry-run=client -o yaml | kubectl apply -f -
+configmap/grafana-dashboards configured
+# Grafana had the new version 71 s after the apply
+$ ver
+2
+$ python3 dash/check.py dash/out/services-red.json 'Requests per second' 'Share failing' '95% faster than' | head -12
+[Every service, at the gateway] Requests per second
+    notes-notes: 4.15
+    web-web: 7.57
+[Every service, at the gateway] Share failing
+    notes-notes: 1.8%
+    web-web: 0.0%
+[Every service, at the gateway] 95% faster than
+    notes-notes: 99 ms
+    web-web: 167 ms
+[notes] Share failing
+    failing: 1.9%
+```
+
+A minute: the kubelet refreshes a ConfigMap volume periodically, and Grafana sees the new file after that. Shorter for nobody, and the same path every time: edit, review, apply.
+
+## Brick 5 · Panels that mislead
+
+**A number that flips.** The "95% faster than, by pod" panel from the first version, over 24 quiet minutes:
+
+```
+$ python3 dash/series.py 24 2 pod 'histogram_quantile(0.95, sum by (le, pod) (rate(notes_http_request_duration_seconds_bucket[5m])))'
+# every 2 min, oldest first
+   notes-75f4c87c6-8mzdv: 0.267 0.312 0.300 0.048 0.037 0.025 0.036 0.250 0.305 0.277 0.274 0.045 0.025
+   notes-75f4c87c6-l2vpr: 0.276 0.043 0.044 0.254 0.039 0.036 0.058 0.282 0.335 0.299 0.252 0.301 0.261
+$ python3 dash/series.py 24 2 pod '1 - sum by (pod) (rate(notes_http_request_duration_seconds_bucket{le="0.25"}[5m])) / sum by (pod) (rate(notes_http_request_duration_seconds_count[5m]))'
+# every 2 min, oldest first
+   notes-75f4c87c6-8mzdv: 0.054 0.066 0.063 0.046 0.045 0.033 0.032 0.050 0.063 0.056 0.055 0.046 0.037
+   notes-75f4c87c6-l2vpr: 0.055 0.034 0.036 0.051 0.042 0.038 0.044 0.057 0.075 0.061 0.050 0.063 0.052
+$ python3 dash/series.py 24 2 pod 'histogram_quantile(0.99, sum by (le, pod) (rate(notes_http_request_duration_seconds_bucket[5m])))'
+# every 2 min, oldest first
+   notes-75f4c87c6-8mzdv: 0.453 0.462 0.460 0.445 0.444 0.425 0.422 0.457 0.467 0.462 0.455 0.453 0.441
+   notes-75f4c87c6-l2vpr: 0.468 0.436 0.430 0.451 0.440 0.434 0.443 0.456 0.472 0.472 0.457 0.460 0.452
+```
+
+Each pod's 95th percentile jumps between 25–60 ms and 250–335 ms, with nothing changing. The second query shows why: notes makes about 5% of requests slow, and in any five minutes it's a bit more or a bit less than 5% (3.2% to 7.5% here). Line the two up: every time the share slower than 250 ms is 5% or more, the 95th percentile is at or above 250 ms. The 95th percentile sits exactly on the cliff between the fast group and the slow group, so it falls off one side or the other. The 99th percentile, well inside the slow group, holds steady (and too high, S60's wide-bucket error).
+
+Two changes:
+
+- At notes, show the **50th, 90th and 99th** percentiles: the fast group, the edge of the fast group, the slow group.
+- For "is it worse than usual", show **the share of requests slower than a bucket boundary**. `le="0.25"` is a bucket, so `1 - bucket{le="0.25"} / count` is exact, with no interpolation at all. At the gateway, Traefik's buckets are 0.1, 0.3, 1.2 and 5 s, which is also why its "95% faster than 99 ms" in the first read meant nothing: everything fell in the first bucket, 0–100 ms, and the estimate interpolated inside it.
+
+```diff
++NOTES_DUR = 'notes_http_request_duration_seconds'              # slower() adds _bucket and _count
++TRAEFIK_DUR = 'traefik_service_request_duration_seconds'
++def slower(m, le, by=''):                   # share slower than a bucket boundary: exact, no interpolation
++    b = f' by ({by})' if by else ''
++    return f'1 - sum{b} (rate({m}_bucket{{le="{le}"}}[5m])) / sum{b} (rate({m}_count[5m]))'
++
+-             'Read top to bottom. Failing over 2% or 95% slower than 300 ms: find the pod, then the failed requests below; '
++             'Read top to bottom. Failing or slow above the usual (notes: 2% fail, 5% slow by design): find the pod, then the failed requests below; '
+-            ('95% faster than', 's', [(svc(pct(0.95, TRAEFIK_LAT, 'le, service')), '{{service}}')]),
++            ('Share slower than 300 ms', 'percentunit', [(svc(slower(TRAEFIK_DUR, '0.3', 'service')), '{{service}}')]),
+-            ('50%, 95%, 99% faster than', 's', [(pct(0.5, NOTES_LAT), '50%'), (pct(0.95, NOTES_LAT), '95%'), (pct(0.99, NOTES_LAT), '99%')]),
++            ('50%, 90%, 99% faster than', 's', [(pct(0.5, NOTES_LAT), '50%'), (pct(0.9, NOTES_LAT), '90%'), (pct(0.99, NOTES_LAT), '99%')]),
+-            ('95% faster than, by pod', 's', [(pct(0.95, NOTES_LAT, 'le, pod'), '{{pod}}')]),
++            ('Share slower than 250 ms, by pod', 'percentunit', [(slower(NOTES_DUR, '0.25', 'pod'), '{{pod}}')]),
+```
+
+```
+$ cd dash && python3 dash.py >/dev/null && cd .. && kubectl -n monitoring create configmap grafana-dashboards --from-file=dash/out/ --dry-run=client -o yaml | kubectl apply -f -
+configmap/grafana-dashboards configured
+# version 2 -> 3, 52 s after the apply
+```
+
+**A busy machine.** Four busy loops on lima-k-w1, nothing else changed. First the numbers before:
+
+```
+$ python3 dash/check.py dash/out/nodes-use.json 'Busy' 'Time something waited for a CPU' | head -6
+[CPU] Busy
+    lima-k-w2: 26.4%
+    lima-k-w1: 7.0%
+[CPU] Time something waited for a CPU
+    lima-k-w2: 21.0%
+    lima-k-w1: 4.8%
+$ python3 dash/check.py dash/out/services-red.json 'Share failing' 'Share slower than 300 ms' '50%, 90%, 99% faster than' 'Share slower than 250 ms, by pod'
+[Every service, at the gateway] Share failing
+    notes-notes: 2.0%
+    web-web: 0.0%
+[Every service, at the gateway] Share slower than 300 ms
+    notes-notes: 4.4%
+    web-web: 0.1%
+[notes] Share failing
+    failing: 2.0%
+[notes] 50%, 90%, 99% faster than
+    50%: 16 ms
+    90%: 24 ms
+    99%: 448 ms
+[notes: which pod?] Share slower than 250 ms, by pod
+    notes-75f4c87c6-l2vpr: 5.2%
+    notes-75f4c87c6-8mzdv: 3.7%
+```
+
+Five minutes after the loops started:
+
+```
+$ kubectl run cpu-hog --image=docker.io/library/busybox:1.37.0 --restart=Never --overrides='{"spec":{"nodeName":"lima-k-w1"}}' -- sh -c 'for i in 1 2 3 4; do (while :; do :; done) & done; sleep 330'
+pod/cpu-hog created
+# 300 s after the hog started
+$ python3 dash/check.py dash/out/nodes-use.json 'Busy' 'Time something waited for a CPU' | head -6
+[CPU] Busy
+    lima-k-w2: 23.6%
+    lima-k-w1: 100.0%
+[CPU] Time something waited for a CPU
+    lima-k-w2: 18.0%
+    lima-k-w1: 78.3%
+$ python3 dash/check.py dash/out/services-red.json 'Share failing' 'Share slower than 300 ms' '50%, 90%, 99% faster than' 'Share slower than 250 ms, by pod'
+[Every service, at the gateway] Share failing
+    notes-notes: 2.2%
+    web-web: 0.0%
+[Every service, at the gateway] Share slower than 300 ms
+    notes-notes: 5.4%
+    web-web: 0.0%
+[notes] Share failing
+    failing: 2.3%
+[notes] 50%, 90%, 99% faster than
+    50%: 15 ms
+    90%: 25 ms
+    99%: 455 ms
+[notes: which pod?] Share slower than 250 ms, by pod
+    notes-75f4c87c6-l2vpr: 6.3%
+    notes-75f4c87c6-8mzdv: 4.7%
+$ kubectl delete pod cpu-hog --now >/dev/null && echo deleted
+deleted
+```
+
+lima-k-w1 went from 7% busy to 100%, and from 4.8% of the time with something waiting for a CPU to 78%. The nodes dashboard says so plainly.
+
+The services dashboard barely moved: failing 2.0% → 2.2%; slower than 300 ms at the gateway 4.4% → 5.4%; the 50th and 90th percentiles 16 and 24 ms → 15 and 25 ms. On the pod running on lima-k-w1, the share slower than 250 ms went 3.7% → 4.7%, and in the quiet 24 minutes above, the same pod ranged from 3.2% to 6.6%. Nothing a user would notice.
+
+Why not? The busy loops' pod has no resource requests, so Kubernetes classes it BestEffort, and the kubelet puts BestEffort pods in a cgroup with the lowest CPU weight. On lima-k-w1:
+
+```
+$ cat kubepods-besteffort.slice/cpu.weight kubepods-burstable.slice/cpu.weight kubepods-burstable.slice/kubepods-burstable-pod<notes>.slice/cpu.weight
+1
+23
+1
+```
+
+When both want the CPU, the burstable pods together (notes among them) win 23 to 1. A low-priority job used the spare CPU, and nothing else paid for it. A machine at 100% isn't an incident by itself: it's where you look next when the services dashboard shows a symptom. That's Grafana's "alert on symptoms rather than causes", and S63 builds on it.
+
+The nodes dashboard also shows something it can't explain by itself: lima-k-w2 had something waiting for a CPU about 20% of the time while only about 25% busy. No pod there has a CPU limit to be throttled by. Gregg's page covers it: "A burst of high utilization can cause saturation and performance issues, even though utilization is low when averaged over a long interval." lima-k-w2 runs the whole monitoring stack, Gitea and Postgres on two CPUs, and scrapes, flushes and compactions wake many of them at once. The kernel's own averages:
+
+```
+$ cat /proc/pressure/cpu   # on lima-k-w2, no hog running
+some avg10=11.04 avg60=15.02 avg300=18.43 total=965341117
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+```
+
+Worth knowing, and a reason to move something off lima-k-w2 one day, but not worth a page: the services dashboard shows no symptom.
+
+## Do it yourself
+
+<Steps>
+
+1. Deploy node_exporter and add the `node` label to Prometheus. Find the node with the most series per scrape, and the metric with the most series on it.
+2. Deploy Grafana from files with a password from a Secret. Delete its pod and check that everything comes back without touching the UI.
+3. Write `dash.py` and `check.py`. Make every panel return data before opening a browser.
+4. Open the services dashboard, click a `trace_id` in "Failed requests", and from the trace's notes span follow the link back to the logs.
+5. Graph the 90th, 95th and 99th percentiles of notes for an hour. Which one jumps, and how would you change `SLOW_PCT` to make a different one jump?
+6. Run the CPU hog on the other node, or two at once. What do RED and USE each show?
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="An error-ratio panel shows notes but not web, which has traffic and no errors. What is going on?"
+  options={[
+    'Grafana hides series whose value is zero by default',
+    'The numerator has no series for web, so division drops it',
+    'Traefik only counts responses for services with errors',
+  ]}
+  answer={1}
+>
+Binary operators keep only series present on both sides. `or sum by (service) (rate(...)) * 0` puts a zero numerator in for every service with traffic.
+</Quiz>
+
+<Quiz
+  question="notes makes 5% of its requests slow. Why does its 95th percentile jump between 25 and 280 ms?"
+  options={[
+    'Prometheus resamples histograms when the window moves',
+    'The pods take turns serving the slow requests each minute',
+    'It sits on the edge between the fast and slow groups',
+  ]}
+  answer={2}
+>
+When slightly more than 5% are slow, the 95th falls in the slow group; slightly fewer, in the fast group. Pick percentiles away from the edge, or show the share slower than a threshold.
+</Quiz>
+
+<Quiz
+  question="Which of these should page someone at night?"
+  options={[
+    'The share of failed requests at the gateway is far above usual',
+    'One node has spent the last ten minutes at 100% CPU busy',
+    'Memory on a node is 85% in use and still slowly climbing',
+  ]}
+  answer={0}
+>
+Page on symptoms users feel (RED). A busy or full machine is a cause to investigate, and often to fix in working hours, unless users are affected.
+</Quiz>
+
+<Quiz
+  question={'Why is `1 - bucket{le="0.25"} / count` more trustworthy than a 95th-percentile estimate?'}
+  options={[
+    'It is averaged over more samples, so it is less noisy',
+    'It reads a counted bucket directly, with no interpolation',
+    'It is computed in the service, not in the Prometheus server',
+  ]}
+  answer={1}
+>
+A boundary's count is exact. A percentile between boundaries is a guess that assumes requests are spread evenly inside the bucket.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s62-teachback" prompt="Explain to a teammate, in 5–6 sentences, what the two dashboards answer, where each number comes from, how a dashboard change gets to Grafana, and one way a panel can mislead." revealLabel="Compare with a model answer">
+*Model answer:* The services dashboard answers "are users OK?" with RED (requests per second, the share failing, and how slow) for every service at the gateway, from Traefik's metrics, then for notes from its own, then per pod to find a bad one, ending in its failed requests' log lines with links to their traces. The nodes dashboard answers "is any machine short of something?" with USE (how busy, how much waits (from the kernel's pressure stall information), and errors) for CPU, memory, disk and network, from node_exporter. Both are generated from a short Python spec into JSON, put in a ConfigMap, and Grafana loads them from files with UI edits turned off, so a change is a reviewed diff and shows up about a minute after it's applied; `check.py` runs every panel's query to prove it returns data. Panels mislead when a series is missing instead of zero (fill with `or … * 0`), when a percentile sits on the edge between two groups and flips, or when it interpolates inside a wide bucket; the share of requests slower than a bucket boundary is exact. Page on the RED dashboard; the USE dashboard explains why.
+</Think>
+
+**Next:** S63, SLOs and burn-rate alerts: decide what "OK" means for notes as a number, and alert when the error budget is going too fast.
