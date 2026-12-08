@@ -1,0 +1,620 @@
+---
+title: 'S45 · The hard way, part I'
+description: "A Kubernetes control plane built by hand on three Arm VMs: checked binaries, a certificate authority and one certificate per identity, etcd and the API server as systemd units, kubeconfigs, the controller manager and scheduler, and what the API server does with a certificate it doesn't know or a database that's gone."
+sidebar:
+  label: 'S45 · The hard way, I'
+  order: 45
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈3 h">
+**three machines and the binaries** → **a name for everyone** → **the database and the front door** → **the loops, and who may do what**. Win: a control plane you started yourself, one unit at a time. You can say which certificate each component holds, why it's shaped that way, and what the API server does with a stranger.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s45-recall-parts" prompt="S44: name the four control plane components, and say who started them in the kind cluster." revealLabel="Check">
+etcd (the only database), kube-apiserver (the front door, the only client of etcd), kube-scheduler (picks a node for each new pod), kube-controller-manager (the built-in loops). In kind, the kubelet started all four as static pods from files in `/etc/kubernetes/manifests`. Today systemd starts them instead, so there's no kubelet on the control plane at all. ([S44](../s44-architecture/))
+</Think>
+
+<Think id="pf-s45-recall-mtls" prompt="S12: in mutual TLS, what does the server check about the client, and what does it learn from a certificate that passes?" revealLabel="Check">
+That the client's certificate chains to a CA the server trusts, is within its dates, and is allowed for client authentication, and that the client holds the matching private key (it signs part of the handshake). What it learns is the certificate's subject: a name signed by someone the server trusts. ([S12](../../p02-networks/s12-tls-and-pki/))
+</Think>
+
+## The problem
+
+S44's cluster came out of one command, `kind create cluster`. kubeadm (inside kind) made a CA, a dozen certificates and the static pod files, and picked a hundred flags. When a cluster breaks at 3 a.m., those flags and certificates are what you're debugging. So for two sessions, do each step by hand, following the shape of Kelsey Hightower's tutorial: "Kubernetes The Hard Way is optimized for learning, which means taking the long route to ensure you understand each task required to bootstrap a Kubernetes cluster." Today, the control plane on one VM. S46, two workers and the first pod.
+
+It's the same Kubernetes as S44, v1.37, but with no kubeadm and no static pods: each component is a binary with a systemd unit (S01).
+
+## Brick 1 · Three machines and the binaries
+
+Three Fedora VMs from the Mac, with Lima, like `lab`:
+
+```bash
+for v in k-cp:2 k-w1:1.5 k-w2:1.5; do
+  limactl create --tty=false --name "${v%%:*}" --cpus 2 --memory "${v##*:}" --disk 15 \
+    --set '.mounts=[] | .containerd.user=false | .containerd.system=false | .networks=[{"lima":"user-v2"}]' \
+    template://fedora-45
+  limactl start "${v%%:*}"
+done
+```
+
+- No mounts: these machines don't need your Mac's home directory, and shouldn't see it.
+- No containerd from Lima: S46 installs the workers' runtime by hand.
+- `user-v2`: on Lima's default network the VMs can't reach each other. `user-v2` puts all three on one private subnet, with DNS names `lima-<name>.internal`.
+
+They need 5 GiB between them, so stop `lab` first if your Mac is short (`limactl stop lab`).
+
+```
+$ limactl list --format '{{.Name}} {{.Status}} {{.CPUs}} cpu {{.Memory}} B, network {{range .Config.Networks}}{{.Lima}}{{end}}' k-cp k-w1 k-w2
+k-cp Running 2 cpu 2147483648 B, network user-v2
+k-w1 Running 2 cpu 1610612736 B, network user-v2
+k-w2 Running 2 cpu 1610612736 B, network user-v2
+$ limactl shell k-cp -- ip -4 -br addr show eth0
+eth0             UP             192.168.104.1/24 
+$ limactl shell k-w1 -- ip -4 -br addr show eth0
+eth0             UP             192.168.104.3/24 
+$ limactl shell k-w2 -- ip -4 -br addr show eth0
+eth0             UP             192.168.104.4/24 
+$ limactl shell k-cp -- ping -c2 -q lima-k-w2.internal
+PING lima-k-w2.internal (192.168.104.4) 56(84) bytes of data.
+--- lima-k-w2.internal ping statistics ---
+2 packets transmitted, 2 received, 0% packet loss, time 7528ms
+rtt min/avg/max/mdev = 0.348/0.542/0.737/0.194 ms
+```
+
+`k-cp` is the control plane (`cp`), at 192.168.104.1. The workers are `.3` and `.4`. These addresses go into certificates in brick 2, so check yours and use them.
+
+Now, on `k-cp` (`limactl shell k-cp`), the binaries. Each Kubernetes binary has a `.sha256` file next to it at `dl.k8s.io`, and etcd publishes one `SHA256SUMS` for its release. Download, check, install, as for trivy in S40:
+
+```bash
+K=v1.37.2 E=v3.6.17
+mkdir -p ~/hw/dl && cd ~/hw/dl
+for b in kube-apiserver kube-controller-manager kube-scheduler kubectl; do
+  curl -fsSLO https://dl.k8s.io/release/$K/bin/linux/arm64/$b
+  curl -fsSLo $b.sha256 https://dl.k8s.io/release/$K/bin/linux/arm64/$b.sha256
+done
+curl -fsSLO https://github.com/etcd-io/etcd/releases/download/$E/etcd-$E-linux-arm64.tar.gz
+curl -fsSLO https://github.com/etcd-io/etcd/releases/download/$E/SHA256SUMS
+```
+
+```
+$ for b in kube-apiserver kube-controller-manager kube-scheduler kubectl; do echo "$(cat $b.sha256)  $b" | sha256sum -c; done
+kube-apiserver: OK
+kube-controller-manager: OK
+kube-scheduler: OK
+kubectl: OK
+$ grep ' etcd-v3.6.17-linux-arm64.tar.gz$' SHA256SUMS | sha256sum -c
+etcd-v3.6.17-linux-arm64.tar.gz: OK
+$ kube-apiserver --version; etcd --version | head -1; kubectl version --client | head -1
+Kubernetes v1.37.2
+etcd Version: 3.6.17
+Client Version: v1.37.2
+$ du -ch /usr/local/bin/{etcd,kube-*} | tail -1
+225M	total
+```
+
+(The install step between the checks and `--version`: `tar xzf` the etcd archive, then `sudo install -m 755` the four Kubernetes binaries plus `etcd` and `etcdctl` into `/usr/local/bin`.) 225 MB, mostly Go's static binaries: no packages, no dependencies.
+
+## Brick 2 · A name for everyone
+
+Every connection in a Kubernetes cluster is mutual TLS. Each component proves who it is with a client certificate; the API server proves who *it* is with a server certificate. And the docs say how the API server reads a client certificate:
+
+> "If a client certificate is presented and verified, the common name of the subject is used as the user name for the request. Client certificates can also indicate a user's group memberships using the certificate's organization fields."
+
+So `CN` is the **user** and `O` is the **group**. That's the whole login system for components, and the rest of this brick is choosing those two fields for each one. Think of the CA as a passport office: whoever it stamps, the API server believes, so `ca.key` is the most valuable file you'll make today.
+
+```bash
+#!/bin/bash
+# certs.sh: the cluster's CA and one certificate per identity. CN is the user name,
+# O the group: that is how the API server knows who is calling.
+set -euo pipefail
+cd ~/hw/pki
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out ca.key
+openssl req -x509 -new -key ca.key -days 365 -subj "/CN=hw-cluster-ca" -out ca.crt
+cert() {
+  local name=$1 cn=$2 o=$3 san=${4:-}
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$name.key"
+  openssl req -new -key "$name.key" -subj "/CN=$cn${o:+/O=$o}" \
+    -addext "basicConstraints=critical,CA:FALSE" \
+    -addext "keyUsage=critical,digitalSignature" \
+    -addext "extendedKeyUsage=clientAuth,serverAuth" \
+    ${san:+-addext "subjectAltName=$san"} -out "$name.csr"
+  openssl x509 -req -in "$name.csr" -CA ca.crt -CAkey ca.key -days 365 \
+    -copy_extensions copy -out "$name.crt" 2>/dev/null
+  rm "$name.csr"
+}
+cert admin                   admin                          system:masters
+cert kube-controller-manager system:kube-controller-manager ""
+cert kube-scheduler          system:kube-scheduler          ""
+cert kube-proxy              system:kube-proxy              ""
+cert kube-api-server         kube-apiserver                 "" "IP:192.168.104.1,IP:10.32.0.1,IP:127.0.0.1,DNS:kubernetes,DNS:kubernetes.default,DNS:kubernetes.default.svc,DNS:kubernetes.default.svc.cluster.local,DNS:lima-k-cp.internal"
+for w in k-w1:192.168.104.3 k-w2:192.168.104.4; do
+  cert "${w%%:*}" "system:node:lima-${w%%:*}" system:nodes "IP:${w##*:},DNS:lima-${w%%:*},DNS:lima-${w%%:*}.internal"
+done
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out service-accounts.key
+openssl pkey -in service-accounts.key -pubout -out service-accounts.pub
+chmod 600 ./*.key
+```
+
+```
+$ bash ~/hw/certs.sh && ls ~/hw/pki | column -c 100
+admin.crt			kube-controller-manager.crt	k-w1.key
+admin.key			kube-controller-manager.key	k-w2.crt
+ca.crt				kube-proxy.crt			k-w2.key
+ca.key				kube-proxy.key			service-accounts.key
+certs.sh			kube-scheduler.crt		service-accounts.pub
+kube-api-server.crt		kube-scheduler.key
+kube-api-server.key		k-w1.crt
+$ for c in admin kube-controller-manager kube-scheduler k-w1 kube-api-server; do openssl x509 -in $c.crt -noout -subject -nameopt sep_comma_plus_space; done
+subject=CN=admin, O=system:masters
+subject=CN=system:kube-controller-manager
+subject=CN=system:kube-scheduler
+subject=CN=system:node:lima-k-w1, O=system:nodes
+subject=CN=kube-apiserver
+$ openssl x509 -in kube-api-server.crt -noout -ext subjectAltName | tail -1 | fold -w 100
+    IP Address:192.168.104.1, IP Address:10.32.0.1, IP Address:127.0.0.1, DNS:kubernetes, DNS:kubern
+etes.default, DNS:kubernetes.default.svc, DNS:kubernetes.default.svc.cluster.local, DNS:lima-k-cp.in
+ternal
+$ openssl verify -CAfile ca.crt admin.crt k-w1.crt
+admin.crt: OK
+k-w1.crt: OK
+```
+
+(The listing includes a copy of `certs.sh` itself.) The names aren't free choices. Kubernetes ships access rules for these exact users and groups:
+
+| Certificate | CN (user) | O (group) | What the name buys |
+|---|---|---|---|
+| `admin` | `admin` | `system:masters` | the group bound to `cluster-admin`: everything |
+| `kube-controller-manager` | `system:kube-controller-manager` | | a built-in role with what the controllers need |
+| `kube-scheduler` | `system:kube-scheduler` | | a built-in role: read pods and nodes, write bindings |
+| `kube-proxy` | `system:kube-proxy` | | a built-in role: read services and endpoints (S46) |
+| `k-w1`, `k-w2` | `system:node:lima-k-w1` | `system:nodes` | the **Node** authorizer: a kubelet may only touch its own node and its pods (S46) |
+| `kube-api-server` | `kube-apiserver` | | the server's own name, and every name clients use for it |
+
+`system:masters` deserves a warning in the docs' own words: "system:masters is a break-glass, super user group can bypass the authorization layer of Kubernetes, such as RBAC." No rule can take power away from that group, and a certificate can't be revoked short of replacing the CA. So `admin.crt` belongs to the person who built the cluster, in a safe place, and everyday users get their own names (brick 4).
+
+The API server's **SANs** list every name a client might use for it: its IP, loopback (for the controller manager and scheduler on the same machine), and `10.32.0.1` and the `kubernetes.default…` names, which is how pods will reach it from inside the cluster (S48).
+
+Last, a key pair that isn't a certificate: `service-accounts.key` signs the tokens pods use to call the API server, and `.pub` checks them. Why P-256 and not the smaller, newer Ed25519? The token signer in the Kubernetes source accepts only `*rsa.PrivateKey` or `*ecdsa.PrivateKey`, so ECDSA everywhere keeps one kind of key. (These certificates are valid for a year. A real cluster rotates them before then; kubeadm has `kubeadm certs renew`.)
+
+<Think id="pf-s45-think-ca" prompt="Someone copies ca.key off k-cp. What can they do, and what does it take to fix?" revealLabel="Check">
+Anything. They can sign a certificate with `O=system:masters` and get full control of the cluster, and the API server will believe it, since it trusts whatever that CA signs. Revoking isn't possible: the Kubernetes API server doesn't check revocation lists. The fix is a new CA, new certificates for every component and user, and restarting everything that trusts the old CA. That's why real clusters keep the CA key off the control plane where they can, or in a managed service.
+</Think>
+
+## Brick 3 · The database and the front door
+
+Clients need a **kubeconfig**: a small YAML file with the API server's address, the CA to trust, and the client's own certificate and key. `kubectl config` writes them:
+
+```bash
+#!/bin/bash
+# kubeconfigs.sh: one kubeconfig per client identity: where the API server is,
+# which CA to trust, and the client's own certificate and key.
+set -euo pipefail
+cd ~/hw/pki
+kc() { # kc NAME SERVER
+  local f=$1.kubeconfig
+  kubectl config set-cluster hw --certificate-authority=ca.crt --embed-certs \
+    --server="$2" --kubeconfig="$f" >/dev/null
+  kubectl config set-credentials "$1" --client-certificate="$1.crt" --client-key="$1.key" \
+    --embed-certs --kubeconfig="$f" >/dev/null
+  kubectl config set-context default --cluster=hw --user="$1" --kubeconfig="$f" >/dev/null
+  kubectl config use-context default --kubeconfig="$f" >/dev/null
+}
+kc admin                   https://192.168.104.1:6443
+kc kube-controller-manager https://127.0.0.1:6443
+kc kube-scheduler          https://127.0.0.1:6443
+kc kube-proxy              https://192.168.104.1:6443
+kc k-w1                    https://192.168.104.1:6443
+kc k-w2                    https://192.168.104.1:6443
+chmod 600 ./*.kubeconfig
+```
+
+The controller manager and scheduler live next to the API server, so they use loopback. `--embed-certs` copies the certificates into the file, so each kubeconfig is one self-contained secret. Run it from `~/hw`; then, from `~/hw/pki`, the control plane's own files go to `/var/lib/kubernetes`:
+
+```
+$ bash kubeconfigs.sh && ls pki/*.kubeconfig | xargs -n1 basename | tr '\n' ' '; echo
+admin.kubeconfig kube-controller-manager.kubeconfig kube-proxy.kubeconfig kube-scheduler.kubeconfig k-w1.kubeconfig k-w2.kubeconfig 
+$ sudo cp {ca,kube-api-server,service-accounts}.* kube-{controller-manager,scheduler}.kubeconfig /var/lib/kubernetes/ && sudo ls /var/lib/kubernetes | tr '\n' ' '; echo
+ca.crt ca.key kube-api-server.crt kube-api-server.key kube-controller-manager.kubeconfig kube-scheduler.kubeconfig service-accounts.key service-accounts.pub 
+```
+
+Now two units. **etcd** first, one member on loopback:
+
+```ini
+[Unit]
+Description=etcd: the cluster's only database
+After=network-online.target
+
+[Service]
+# One member, on loopback: only the API server on this machine talks to it.
+# (A real control plane runs three or five members, with TLS between them.)
+ExecStart=/usr/local/bin/etcd \
+  --name k-cp \
+  --data-dir /var/lib/etcd \
+  --listen-client-urls http://127.0.0.1:2379 \
+  --advertise-client-urls http://127.0.0.1:2379 \
+  --listen-peer-urls http://127.0.0.1:2380 \
+  --initial-advertise-peer-urls http://127.0.0.1:2380 \
+  --initial-cluster k-cp=http://127.0.0.1:2380
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Plain HTTP on 127.0.0.1 is safe only because nothing else can reach it, and only the API server on this machine talks to it. A real control plane runs three or five etcd members on separate machines (a majority must agree on each write, so three survive one failure), with TLS between them and to the API server.
+
+Then the **API server**:
+
+```ini
+[Unit]
+Description=Kubernetes API server: the front door, and the only client of etcd
+After=etcd.service
+
+[Service]
+ExecStart=/usr/local/bin/kube-apiserver \
+  --advertise-address=192.168.104.1 \
+  --etcd-servers=http://127.0.0.1:2379 \
+  --tls-cert-file=/var/lib/kubernetes/kube-api-server.crt \
+  --tls-private-key-file=/var/lib/kubernetes/kube-api-server.key \
+  --client-ca-file=/var/lib/kubernetes/ca.crt \
+  --authorization-mode=Node,RBAC \
+  --enable-admission-plugins=NodeRestriction \
+  --kubelet-certificate-authority=/var/lib/kubernetes/ca.crt \
+  --kubelet-client-certificate=/var/lib/kubernetes/kube-api-server.crt \
+  --kubelet-client-key=/var/lib/kubernetes/kube-api-server.key \
+  --service-account-issuer=https://192.168.104.1:6443 \
+  --service-account-key-file=/var/lib/kubernetes/service-accounts.pub \
+  --service-account-signing-key-file=/var/lib/kubernetes/service-accounts.key \
+  --service-cluster-ip-range=10.32.0.0/24 \
+  --allow-privileged=true
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Each flag, in groups:
+
+- **Storage:** `--etcd-servers`. Its only database.
+- **Who it is:** `--tls-cert-file`/`--tls-private-key-file`, the certificate with all the SANs. `--advertise-address`: the IP it tells the cluster to use.
+- **Who you are:** `--client-ca-file`. Any client certificate signed by this CA is a login, with the CN/O rule above.
+- **What you may do:** `--authorization-mode=Node,RBAC`. Each request is asked of the Node authorizer first (for kubelets), then RBAC (for everyone else). `NodeRestriction` stops a kubelet from editing other nodes' objects even where RBAC would let it.
+- **Calling the kubelets:** for `kubectl logs` and `exec`, the API server is the *client*, so it needs a client certificate too (it reuses its own; S46 uses this).
+- **Pods' tokens:** the signing key, the public key to check tokens, and the `issuer` written into each one.
+- **Service addresses:** `--service-cluster-ip-range`, the range Services get their virtual IPs from (S48). The first, 10.32.0.1, is the API server's own, which is why it's in the SAN list.
+
+The unit files are in `~/hw/units`. From `~/hw`, install, start, and a few seconds later, check:
+
+```
+$ sudo cp units/{etcd,kube-apiserver}.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now etcd kube-apiserver 2>&1 | grep -v Created
+$ systemctl is-active etcd kube-apiserver
+active
+active
+$ etcdctl endpoint health
+127.0.0.1:2379 is healthy: successfully committed proposal: took = 3.051806ms
+$ kubectl get --raw='/readyz?verbose' | tail -4
+[+]poststarthook/apiservice-openapi-controller ok
+[+]poststarthook/apiservice-openapiv3-controller ok
+[+]shutdown ok
+readyz check passed
+$ kubectl auth whoami
+ATTRIBUTE                                           VALUE
+Username                                            admin
+Groups                                              [system:masters system:authenticated]
+Extra: authentication.kubernetes.io/credential-id   [X509SHA256=b6c5d5b1d94609bc2e75980c3fce9a389f90470ed1cc7f8d4a0d33ec52a514dd]
+$ kubectl get nodes
+No resources found
+```
+
+`/readyz?verbose` lists every check the API server runs before it calls itself ready (the last four of about forty shown). `kubectl` on k-cp uses `admin.kubeconfig`, copied to `~/.kube/config`. `auth whoami` shows the CN/O rule working: user `admin`, groups `system:masters` from the certificate, plus `system:authenticated`, which the API server adds to anyone who logged in. And `No resources found`: an API server with no nodes is a perfectly healthy API server.
+
+What does it keep in etcd, and what happens when etcd goes away?
+
+```
+$ sudo etcdctl get /registry --prefix --keys-only | grep -c .
+262
+$ sudo etcdctl get /registry/deployments/default/web --print-value-only | head -c 120 | tr -c '[:print:]' '.'; echo
+k8s.....apps/v1..Deployment........web....default".*$a747e4f5-ad10-425e-9fa6-3c930bd260102.8.B.........Z...app..webb&.!d
+```
+
+```
+$ sudo systemctl stop etcd; sleep 5; kubectl get --raw=/readyz/etcd
+Error from server (InternalError): an error on the server ("internal server error: error getting data from etcd: context deadline exceeded") has prevented the request from succeeding
+$ kubectl get pods --request-timeout=5s
+Unable to connect to the server: net/http: request canceled (Client.Timeout exceeded while awaiting headers)
+$ sudo systemctl start etcd; s=$SECONDS; until kubectl get --raw=/readyz/etcd >/dev/null 2>&1; do sleep 1; done; echo "ready after $((SECONDS-s)) s"; kubectl get pods
+ready after 4 s
+NAME                  READY   STATUS    RESTARTS   AGE
+web-89d87cbff-g6qf9   0/1     Pending   0          4m15s
+web-89d87cbff-ng4mp   0/1     Pending   0          4m15s
+```
+
+Without etcd the API server is still up, still answering `/readyz`, and says exactly what's wrong. But it can't serve anything, so `kubectl get pods` waits until it gives up. etcd back, and 4 seconds later the same pods are there: everything that matters lived in etcd, and the API server just reconnected. The same is true the other way round, so restart every other component and nothing is lost:
+
+```
+$ sudo systemctl restart kube-apiserver kube-controller-manager kube-scheduler; sleep 12; systemctl is-active kube-apiserver kube-controller-manager kube-scheduler | tr '\n' ' '; echo; kubectl get deployment,pods
+active active active 
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/web   0/2     2            0           3m43s
+
+NAME                      READY   STATUS    RESTARTS   AGE
+pod/web-89d87cbff-g6qf9   0/1     Pending   0          3m43s
+pod/web-89d87cbff-ng4mp   0/1     Pending   0          3m43s
+```
+
+The API server, controller manager and scheduler keep no state of their own: they rebuild their view from etcd (through the API server) each time they start. Back up etcd and you've backed up the cluster's desired state; the rest can be reinstalled.
+
+<Think id="pf-s45-think-stateless" prompt="Why does it matter that the API server, controller manager and scheduler keep no state of their own? Name two things it makes easy." revealLabel="Check">
+They can be restarted, upgraded or replaced at any time without losing anything, as long as etcd is safe. And you can run several copies of each: three API servers behind a load balancer all serve the same data, because the data isn't in them. Backups shrink to one thing, etcd (S70's restore drill comes back to this).
+</Think>
+
+## Brick 4 · The loops, and who may do what
+
+Two more units, each with its own kubeconfig, so each logs in as its own user:
+
+```ini
+[Unit]
+Description=Kubernetes controller manager: the built-in control loops
+After=kube-apiserver.service
+
+[Service]
+ExecStart=/usr/local/bin/kube-controller-manager \
+  --kubeconfig=/var/lib/kubernetes/kube-controller-manager.kubeconfig \
+  --cluster-signing-cert-file=/var/lib/kubernetes/ca.crt \
+  --cluster-signing-key-file=/var/lib/kubernetes/ca.key \
+  --root-ca-file=/var/lib/kubernetes/ca.crt \
+  --service-account-private-key-file=/var/lib/kubernetes/service-accounts.key \
+  --use-service-account-credentials=true \
+  --service-cluster-ip-range=10.32.0.0/24 \
+  --cluster-cidr=10.200.0.0/16 \
+  --allocate-node-cidrs=true \
+  --node-cidr-mask-size=24 \
+  --leader-elect=true
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```ini
+[Unit]
+Description=Kubernetes scheduler: picks a node for each new pod
+After=kube-apiserver.service
+
+[Service]
+ExecStart=/usr/local/bin/kube-scheduler \
+  --kubeconfig=/var/lib/kubernetes/kube-scheduler.kubeconfig \
+  --leader-elect=true
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The controller manager's flags, briefly:
+
+- `--cluster-signing-*`: it can sign certificates on the cluster's behalf (the CSR API). S46's kubelets use this. This is also why `ca.key` sits in `/var/lib/kubernetes`.
+- `--service-account-private-key-file`, `--root-ca-file`: it creates service accounts' tokens and gives every namespace a copy of the CA.
+- `--use-service-account-credentials`: each controller calls the API server with its own service account instead of the controller manager's certificate, so RBAC can limit each controller separately.
+- `--allocate-node-cidrs`, `--cluster-cidr=10.200.0.0/16`, `--node-cidr-mask-size=24`: each node that joins gets its own /24 of pod addresses (S46).
+- `--leader-elect` (both): if you run three of them, only one acts at a time.
+
+```
+$ sudo cp units/kube-{controller-manager,scheduler}.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now kube-controller-manager kube-scheduler 2>&1 | grep -v Created
+$ systemctl is-active kube-controller-manager kube-scheduler
+active
+active
+$ kubectl get leases -n kube-system -o custom-columns=LEASE:.metadata.name,HOLDER:.spec.holderIdentity
+LEASE                                  HOLDER
+apiserver-herir6hcj5qhpopdaaysxgq4he   apiserver-herir6hcj5qhpopdaaysxgq4he_28a36905-cc32-47ed-82ef-7665354529d7
+kube-controller-manager                lima-k-cp_842b5fa3-069d-4f76-b85d-0cefd0f204bd
+kube-scheduler                         lima-k-cp_06782d11-5b46-4cae-9991-38ade0f19949
+```
+
+That's what `--leader-elect` writes: a **Lease** per component, naming the copy that holds it. With one copy each, `lima-k-cp` holds both; if it stopped renewing, another copy would take over in seconds. The API server keeps a lease too, to say it's alive. And `--use-service-account-credentials` at work:
+
+```
+$ kubectl get serviceaccounts -n kube-system --no-headers | wc -l; kubectl get serviceaccounts -n kube-system --no-headers -o custom-columns=N:.metadata.name | head -6
+39
+attachdetach-controller
+certificate-controller
+clusterrole-aggregation-controller
+cronjob-controller
+daemon-set-controller
+default
+$ kubectl get pods -A -o wide 2>&1 | head -3; kubectl get --raw /api/v1/namespaces/kube-system/pods | head -c 120; echo
+NAMESPACE   NAME                  READY   STATUS    RESTARTS   AGE   IP       NODE     NOMINATED NODE   READINESS GATES
+default     web-89d87cbff-g6qf9   0/1     Pending   0          94s   <none>   <none>   <none>           <none>
+default     web-89d87cbff-ng4mp   0/1     Pending   0          94s   <none>   <none>   <none>           <none>
+{"kind":"PodList","apiVersion":"v1","metadata":{"resourceVersion":"436"},"items":[]}
+```
+
+39 service accounts in `kube-system`: one per controller, and `default` (the first six shown). And `kube-system` has no pods: in S44 the control plane ran as pods; here it's four processes systemd started.
+
+Now S44's experiment, on this cluster:
+
+```
+$ kubectl create deployment web --image=docker.io/library/caddy:2.11 --replicas=2; sleep 5; kubectl get deployment,replicaset,pods
+deployment.apps/web created
+NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/web   0/2     2            0           5s
+
+NAME                            DESIRED   CURRENT   READY   AGE
+replicaset.apps/web-89d87cbff   2         2         0       5s
+
+NAME                      READY   STATUS    RESTARTS   AGE
+pod/web-89d87cbff-g6qf9   0/1     Pending   0          5s
+pod/web-89d87cbff-ng4mp   0/1     Pending   0          5s
+$ kubectl get events -o custom-columns=WHO:.source.component,REASON:.reason,MESSAGE:.message | cut -c1-110
+WHO                     REASON              MESSAGE
+<none>                  FailedScheduling    no nodes available to schedule pods
+<none>                  FailedScheduling    no nodes available to schedule pods
+<none>                  FailedScheduling    no nodes available to schedule pods
+<none>                  FailedScheduling    no nodes available to schedule pods
+replicaset-controller   SuccessfulCreate    Created pod: web-89d87cbff-ng4mp
+replicaset-controller   SuccessfulCreate    Created pod: web-89d87cbff-g6qf9
+deployment-controller   ScalingReplicaSet   Scaled up replica set web-89d87cbff from 0 to 2
+```
+
+The first two loops ran: the deployment controller made a ReplicaSet, the ReplicaSet controller made two pods. The scheduler looked, and had nowhere to put them: "no nodes available to schedule pods." (Its events show `<none>` in the first column: the scheduler fills a newer field, `reportingComponent`, which says `default-scheduler`.) Those two pods will wait, Pending, until S46 gives them a node. Last, the memory:
+
+```
+$ ps -eo rss,comm --sort=-rss | head -5
+  RSS COMMAND
+268140 kube-apiserver
+98036 kube-controller
+52876 kube-scheduler
+42572 etcd
+```
+
+About 460 MB for the whole control plane, the API server more than half of it.
+
+### Who may do what
+
+`admin` can do everything. A teammate should get their own name and only what they need. Same CA, `CN=asha`, `O=devs`, a P-256 key like the others, and a `dev.kubeconfig` made the way `kc` does it:
+
+```
+$ openssl req -new -key dev.key -subj '/CN=asha/O=devs' -out dev.csr && openssl x509 -req -in dev.csr -CA ca.crt -CAkey ca.key -days 1 -out dev.crt
+Certificate request self-signature ok
+subject=CN=asha, O=devs
+$ kubectl --kubeconfig dev.kubeconfig auth whoami | head -3
+ATTRIBUTE                                           VALUE
+Username                                            asha
+Groups                                              [devs system:authenticated]
+$ kubectl --kubeconfig dev.kubeconfig get pods
+Error from server (Forbidden): pods is forbidden: User "asha" cannot list resource "pods" in API group "" in the namespace "default"
+$ kubectl create rolebinding devs-view --clusterrole=view --group=devs --namespace=default
+rolebinding.rbac.authorization.k8s.io/devs-view created
+$ kubectl --kubeconfig dev.kubeconfig get pods
+NAME                  READY   STATUS    RESTARTS   AGE
+web-89d87cbff-g6qf9   0/1     Pending   0          94s
+web-89d87cbff-ng4mp   0/1     Pending   0          94s
+$ kubectl --kubeconfig dev.kubeconfig delete pod --all
+Error from server (Forbidden): pods "web-89d87cbff-g6qf9" is forbidden: User "asha" cannot delete resource "pods" in API group "" in the namespace "default"
+Error from server (Forbidden): pods "web-89d87cbff-ng4mp" is forbidden: User "asha" cannot delete resource "pods" in API group "" in the namespace "default"
+$ kubectl auth can-i delete pods --as=asha --as-group=devs; kubectl auth can-i list pods --as=asha --as-group=devs
+no
+yes
+```
+
+Logged in (**authentication**: the API server knows it's `asha`, in `devs`), but `Forbidden` (**authorization**: nothing says `devs` may list pods). One **RoleBinding** gives the group the built-in `view` role in the `default` namespace, and she can list pods, but not delete them. `kubectl auth can-i` asks the same question without trying. The 403 is RBAC's answer; S74 comes back to least privilege for people and workloads.
+
+And a certificate that says `admin`, in `system:masters`, but signed by a different CA:
+
+```
+$ openssl x509 -in x.crt -noout -subject -issuer
+subject=CN=admin, O=system:masters
+issuer=CN=some-other-ca
+$ curl -s --cacert ~/hw/pki/ca.crt --cert x.crt --key x.key https://192.168.104.1:6443/api/v1/namespaces/default/pods | head -8
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Failure",
+  "message": "Unauthorized",
+  "reason": "Unauthorized",
+  "code": 401
+```
+
+`401 Unauthorized`: not "you may not", but "I don't know who you are". The subject says `system:masters`, and it doesn't matter: nothing in the certificate counts until the signature checks against `--client-ca-file`.
+
+<Aside type="note" title="Two questions, in order">
+
+| | Authentication | Authorization |
+|---|---|---|
+| Question | who are you? | may you do this? |
+| Here | client certificate, checked against `--client-ca-file` | Node authorizer, then RBAC |
+| Fails with | 401 Unauthorized | 403 Forbidden |
+| Fixed by | a certificate from the cluster's CA | a RoleBinding (or ClusterRoleBinding) |
+
+</Aside>
+
+## 📖 Primary source
+
+Kelsey Hightower, [*Kubernetes The Hard Way*](https://github.com/kelseyhightower/kubernetes-the-hard-way) (read the README and labs 4 to 8, 40 minutes): the same steps on four machines, with a jumpbox that holds the CA. Compare its certificate list and unit files with yours. Lab 6 does something this lesson skipped: encrypting Secrets before they reach etcd. Then the Kubernetes docs, [*PKI certificates and requirements*](https://kubernetes.io/docs/setup/best-practices/certificates/) (20 minutes): every certificate kubeadm makes, with its CN, O and SANs. Find the one you didn't make today (hint: etcd's), and say what it would protect.
+
+## Hands-on
+
+<Steps>
+
+1. Create the three VMs, check their addresses and that they can ping each other by name.
+
+2. On `k-cp`: download, check and install the binaries. Change one byte of a downloaded file (`printf x | dd of=kubectl bs=1 seek=1000 conv=notrunc`) and run the check again. What does it say?
+
+3. Run `certs.sh` with your addresses. For each certificate, say its CN and O and what they're for, without looking at the table.
+
+4. Write the kubeconfigs and the four units, start them in order, and check `readyz`, `auth whoami` and the leases. If something won't start: `journalctl -u kube-apiserver -n 30`.
+
+5. Make a certificate for yourself with a made-up name in a made-up group, and get from `Forbidden` to listing pods, with a RoleBinding. Then try `kubectl auth can-i --list` as that user.
+
+6. Stop etcd, run `kubectl get pods`, start it again. Then stop the scheduler and create a Deployment. Which objects exist? Start it again.
+
+7. Leave the VMs running, or stop them with `limactl stop k-cp k-w1 k-w2`: S46 needs all three, and the certificates and kubeconfigs in `~/hw/pki`.
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you. (Keep `.key` files and kubeconfigs out of the chat: they're logins.)
+
+## Check yourself
+
+<Quiz
+  question="A client certificate has subject CN=asha, O=devs. How does the API server read it?"
+  options={[
+    'User asha, in the group devs, if a trusted CA signed it',
+    'User devs, with asha as a display name for audit logs',
+    'Nothing: users must also exist in an API server user list',
+  ]}
+  answer={0}
+>
+The CN becomes the user name and each O becomes a group, once the certificate checks against `--client-ca-file`. Kubernetes has no user objects: whoever the CA names is a user.
+</Quiz>
+
+<Quiz
+  question="A certificate signed by a different CA says CN=admin, O=system:masters. What happens?"
+  options={[
+    'It gets full access, because system:masters skips RBAC',
+    '403 Forbidden, because RBAC doesn\'t know that CA',
+    '401 Unauthorized: the signature fails, so nothing in it counts',
+  ]}
+  answer={2}
+>
+Authentication comes first. The certificate doesn't chain to the cluster's CA, so the API server doesn't know who's calling and stops there, with 401. The subject is never read.
+</Quiz>
+
+<Quiz
+  question="etcd stops. What happens to the API server and to kubectl?"
+  options={[
+    'The API server exits, and systemd keeps restarting it',
+    'The API server stays up but can\'t serve; kubectl times out',
+    'The API server serves stale data from its cache, read-only',
+  ]}
+  answer={1}
+>
+The process stays up and its health checks say `etcd failed`, but requests can't be served, so kubectl waits and gives up. When etcd returns, it reconnects and nothing was lost.
+</Quiz>
+
+<Quiz
+  question="Why is 10.32.0.1 in the API server certificate's SAN list?"
+  options={[
+    'It\'s the address etcd uses to call back the API server',
+    'Pods reach the API server at that Service IP, and check the name',
+    'kubectl on the Mac connects through it to reach the VM',
+  ]}
+  answer={1}
+>
+The first address of `--service-cluster-ip-range` goes to the `kubernetes` Service, which points at the API server. Pods call that IP, and TLS checks the certificate is valid for the address they dialled.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s45-teachback" prompt="Explain to a teammate, in 5–6 sentences, how components prove who they are in your cluster, what decides what each may do, and which one file would hand over the whole cluster if stolen." revealLabel="Compare with a model answer">
+*Model answer:* The cluster has one CA, and every component has a certificate from it: the API server a server certificate for every name it's reached by, and each client a client certificate whose CN is its user name and O its group. The API server trusts any client certificate that chains to `--client-ca-file`, so the CA decides who exists; a certificate from any other CA gets 401. What a known user may do is authorization: the Node authorizer for kubelets, and RBAC for everyone else, with built-in roles for names like `system:kube-scheduler` and RoleBindings for people; without a rule, 403. `system:masters` skips RBAC entirely, so only the cluster owner's break-glass certificate should carry it. The file that hands over everything is `ca.key`: with it anyone can sign a `system:masters` certificate, and there's no revocation, only replacing the CA.
+</Think>
+
+**Next:** S46, the hard way, part II: containerd, runc and the kubelet on the two workers, their node certificates at work, pod networking between three machines, and the two Pending pods finally running.
