@@ -1,0 +1,456 @@
+---
+title: 'S43 · Desired state'
+description: "The idea under all of Kubernetes, built in 171 lines of Go: a reconcile loop that reads how many copies of a command should run, observes how many do from /proc, and fixes the difference every second. It survives killed processes, scaling, a broken spec, its own death, and a crash loop, with exponential backoff."
+sidebar:
+  label: 'S43 · Desired state'
+  order: 43
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈2.5 h">
+**commands forget** → **the loop** → **observe, don't remember** → **crash loops**. Win: `keeper`, a 171-line Go program that keeps N copies of a command running. Kill one and it's back within a second. Change N and it scales. Kill keeper itself, and the next keeper finds the survivors and carries on. A command that keeps crashing gets restarted with exponential backoff, the way Kubernetes does it.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s43-recall-systemd" prompt="S01: tick.service had Restart=on-failure. What did systemd do after kill -9, and after kill -TERM?" revealLabel="Check">
+After `kill -9` it counted a failure and restarted the service 2 seconds later, with a new PID. After `kill -TERM`, a clean stop, it left it stopped. systemd already is a small control loop for one machine: it knows what should run and acts when reality differs. ([S01](../../p01-linux/s01-boot-and-systemd/))
+</Think>
+
+<Think id="pf-s43-recall-proc" prompt="S02: what is a zombie, what is an orphan, and who adopts an orphan?" revealLabel="Check">
+A zombie is a child that has exited but hasn't been waited for by its parent: a row in the process table holding its exit code. An orphan is a child still running when its parent exits. Orphans are adopted by init (PID 1), which also reaps them when they exit. ([S02](../../p01-linux/s02-processes-from-the-inside/))
+</Think>
+
+<Think id="pf-s43-recall-converge" prompt="S35: what made apply.sh safe to run again, and what did the nightly plan in S40 add to that idea?" revealLabel="Check">
+It compared desired (`desired.json`) with actual and acted only on the difference, so a second run did nothing: idempotent. S40 ran the comparison on a schedule, so drift was found the next morning. Today's step: run the comparison every second, forever, and fix what it finds. ([S35](../../p06-iac/s35-why-code/), [S40](../../p06-iac/s40-iac-in-ci/))
+</Think>
+
+## The problem
+
+Phase 6 made Dristi's infrastructure a description that a tool makes true. But the tool runs when someone merges, or at night. Between runs, a server can crash, a process can die, and nothing puts it back until the next run. And Dristi still runs on one server, started by hand in Compose.
+
+Kubernetes, which this phase is about, is mostly one idea applied over and over. Its docs start from a thermostat: "In robotics and automation, a _control loop_ is a non-terminating loop that regulates the state of a system." You set the temperature you want; the thermostat measures the temperature there is, and turns the heating on or off. Then: "In Kubernetes, controllers are control loops that watch the state of your cluster, then make or request changes where needed. Each controller tries to move the current cluster state closer to the desired state."
+
+Before meeting any of Kubernetes' controllers, you'll write one. It manages Linux processes on the lab VM instead of containers on a cluster, and that's the only difference that matters today.
+
+## Brick 1 · Commands forget
+
+The usual way to run three copies of something is to start three:
+
+```
+$ for i in 1 2 3; do sleep 3600 & disown; done; pgrep -c -f 'sleep 3600$'
+3
+$ kill -9 $(pgrep -n -f 'sleep 3600$'); sleep 3; pgrep -c -f 'sleep 3600$'
+2
+```
+
+Three ran. One died, and two are left, and nothing anywhere knows there should be three. The command `sleep 3600 &` was an **instruction**: it did its job once and was gone. What was missing is a **record** of what should be true, and something that keeps checking it.
+
+That's the difference between imperative ("start three") and declarative ("there should be three"). A declaration can be checked at any moment, by anyone, against what really exists. And something can act on the difference, over and over, without knowing how it came about.
+
+## Brick 2 · The loop
+
+The record is a file:
+
+```json title="desired.json"
+{"name": "web", "replicas": 3, "command": ["sleep", "3600"]}
+```
+
+And the thing that keeps checking it:
+
+```go title="keeper/main.go"
+// keeper keeps N copies of a command running: a reconcile loop.
+// Every tick it reads the desired state from a file, observes the actual state
+// from /proc (processes labelled KEEPER=<name>), and acts on the difference.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"syscall"
+	"time"
+)
+
+type desired struct {
+	Name     string   `json:"name"`
+	Replicas int      `json:"replicas"`
+	Command  []string `json:"command"`
+}
+
+type proc struct {
+	pid, ppid int
+	start     uint64 // start time in clock ticks since boot, from /proc/PID/stat
+}
+
+var t0 = time.Now()
+
+func logf(format string, a ...any) {
+	fmt.Printf("t=%5.1fs  %s\n", time.Since(t0).Seconds(), fmt.Sprintf(format, a...))
+}
+
+// observe finds this keeper's processes by their label, the way a controller
+// finds its pods by labels: from the world, not from memory. Children inherit
+// the label, so only the top of each labelled process tree counts as a replica.
+func observe(name string) []proc {
+	label := []byte("KEEPER=" + name + "\x00")
+	var found []proc
+	dirs, _ := filepath.Glob("/proc/[0-9]*")
+	for _, d := range dirs {
+		env, err := os.ReadFile(d + "/environ")
+		if err != nil || !bytes.Contains(append([]byte{0}, env...), append([]byte{0}, label...)) {
+			continue
+		}
+		stat, err := os.ReadFile(d + "/stat")
+		if err != nil {
+			continue
+		}
+		// Fields after the command name, which is in parentheses: state, ppid, ... starttime (20th).
+		f := bytes.Fields(stat[bytes.LastIndexByte(stat, ')')+2:])
+		if len(f) < 20 || f[0][0] == 'Z' {
+			continue // gone, or a zombie waiting to be reaped
+		}
+		pid, _ := strconv.Atoi(filepath.Base(d))
+		ppid, _ := strconv.Atoi(string(f[1]))
+		start, _ := strconv.ParseUint(string(f[19]), 10, 64)
+		found = append(found, proc{pid, ppid, start})
+	}
+	labelled := map[int]bool{}
+	for _, p := range found {
+		labelled[p.pid] = true
+	}
+	var top []proc
+	for _, p := range found {
+		if !labelled[p.ppid] {
+			top = append(top, p)
+		}
+	}
+	sort.Slice(top, func(i, j int) bool { return top[i].start < top[j].start })
+	return top
+}
+
+func start(d desired) (int, error) {
+	cmd := exec.Command(d.Command[0], d.Command[1:]...)
+	cmd.Env = append(os.Environ(), "KEEPER="+d.Name)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // Ctrl-C on keeper doesn't reach them
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	go cmd.Wait() // reap it when it exits, so it doesn't linger as a zombie
+	return cmd.Process.Pid, nil
+}
+
+func main() {
+	file := flag.String("f", "desired.json", "desired state file")
+	every := flag.Duration("every", time.Second, "how often to reconcile")
+	flag.Parse()
+
+	var (
+		lastStart time.Time
+		failures  int // rounds in a row in which a process died young
+		backoff   time.Duration
+		lastSpec  []byte
+		seen      = map[int]time.Time{} // pids we've observed alive, and when we first saw them
+	)
+	for ; ; time.Sleep(*every) {
+		var d desired
+		b, err := os.ReadFile(*file)
+		if err == nil {
+			err = json.Unmarshal(b, &d)
+		}
+		if err != nil || d.Name == "" || len(d.Command) == 0 || d.Replicas < 0 {
+			logf("desired state unreadable, changing nothing: %v", err)
+			continue
+		}
+		if !bytes.Equal(b, lastSpec) {
+			failures = 0 // a new spec gets a fresh start, as a new pod would
+			lastSpec = b
+		}
+
+		actual := observe(d.Name)
+		alive := map[int]bool{}
+		for _, p := range actual {
+			alive[p.pid] = true
+			if _, ok := seen[p.pid]; !ok {
+				seen[p.pid] = time.Now()
+			}
+		}
+		crashed, survived := false, false
+		for pid, since := range seen {
+			if !alive[pid] {
+				delete(seen, pid)
+				if time.Since(since) < 10*time.Second {
+					crashed = true // died within 10 s of starting: a crash, not a normal exit
+				} else {
+					survived = true
+				}
+				logf("observed: pid %d gone after %.1fs", pid, time.Since(since).Seconds())
+			}
+		}
+		if crashed {
+			failures++
+		} else if survived {
+			failures = 0
+		}
+
+		diff := d.Replicas - len(actual)
+		switch {
+		case diff > 0:
+			backoff = 0
+			if failures > 0 {
+				backoff = min(time.Second<<(failures-1), 30*time.Second)
+			}
+			if wait := time.Until(lastStart.Add(backoff)); wait > 0 {
+				logf("want %d, have %d: crash loop, backing off (%d failures, next start in %.0fs)",
+					d.Replicas, len(actual), failures, wait.Seconds())
+				continue
+			}
+			for range diff {
+				pid, err := start(d)
+				if err != nil {
+					logf("start failed: %v", err)
+					break
+				}
+				lastStart = time.Now()
+				seen[pid] = lastStart
+				logf("want %d, have %d: started pid %d", d.Replicas, len(actual), pid)
+			}
+		case diff < 0:
+			for _, p := range actual[len(actual)+diff:] { // the youngest ones
+				syscall.Kill(p.pid, syscall.SIGTERM)
+				delete(seen, p.pid)
+				logf("want %d, have %d: stopped pid %d", d.Replicas, len(actual), p.pid)
+			}
+		}
+	}
+}
+```
+
+The main loop does three things every second, and only these: **read** the desired state, **observe** the actual state, **act** on the difference. It never asks how the difference came about. Three lessons from S02 are inside it: `Setpgid` puts each child in its own process group, so Ctrl-C on keeper doesn't reach them; `go cmd.Wait()` reaps each child when it exits, so none lingers as a zombie; and `observe` reads `/proc/PID/environ` and `/proc/PID/stat` directly.
+
+`go build -o keeper-bin .` (Go 1.27, no dependencies), then run it in the background with its log in a file:
+
+```
+$ cat desired.json
+{"name": "web", "replicas": 3, "command": ["sleep", "3600"]}
+$ ./keeper-bin -f desired.json >> keeper.log & disown; sleep 2.5
+# keeper.log, new lines:
+t=  0.0s  want 3, have 0: started pid 262140
+t=  0.0s  want 3, have 0: started pid 262141
+t=  0.0s  want 3, have 0: started pid 262142
+$ pgrep -c -f 'sleep 3600$'
+3
+$ kill -9 $(pgrep -o -f 'sleep 3600$'); sleep 2
+# keeper.log, new lines:
+t=  3.0s  observed: pid 262140 gone after 3.0s
+t=  3.0s  want 3, have 2: started pid 262155
+$ sed -i 's/"replicas": 3/"replicas": 5/' desired.json; sleep 2
+# keeper.log, new lines:
+t=  5.0s  want 5, have 3: started pid 262165
+t=  5.0s  want 5, have 3: started pid 262166
+$ sed -i 's/"replicas": 5/"replicas": 1/' desired.json; sleep 2
+# keeper.log, new lines:
+t=  7.0s  want 1, have 5: stopped pid 262142
+t=  7.0s  want 1, have 5: stopped pid 262155
+t=  7.0s  want 1, have 5: stopped pid 262165
+t=  7.0s  want 1, have 5: stopped pid 262166
+$ echo '{"name": "web", "replicas": 4' > desired.json; sleep 2.5; pgrep -c -f 'sleep 3600$'
+1
+# keeper.log, new lines:
+t=  9.1s  desired state unreadable, changing nothing: unexpected end of JSON input
+t= 10.1s  desired state unreadable, changing nothing: unexpected end of JSON input
+t= 11.1s  desired state unreadable, changing nothing: unexpected end of JSON input
+```
+
+Each change was fixed within a second, by the same code:
+
+- **A process was killed.** keeper didn't hear about the death. On its next pass it counted 2 where there should be 3, and started one.
+- **Desired went to 5, then to 1.** Nobody told keeper to "scale up" or "scale down". It read the file, counted, and started 2 or stopped 4 (the youngest first, which are the least likely to be doing anything important yet).
+- **A broken file.** The JSON was cut off. keeper changed nothing, said so every second, and the one running process kept running. When the record of what you want is unreadable, doing nothing is the only safe move.
+
+## Brick 3 · Observe, don't remember
+
+keeper could have kept a list of the PIDs it started. It doesn't: every pass, `observe` scans `/proc` for processes carrying the label `KEEPER=web` in their environment, which `start` sets. It finds its processes the way a Kubernetes controller finds its pods, by labels on things in the world, not by memory. Here's why that matters:
+
+```
+$ kill -9 $(pgrep -x keeper-bin); sleep 0.5; ps -o pid,ppid,comm -p $(pgrep -d, -f 'sleep 3600$')
+    PID    PPID COMMAND
+ 262141       1 sleep
+$ sed -i 's/"replicas": 1/"replicas": 3/' desired.json; kill -9 $(pgrep -f 'sleep 3600$'); sleep 3; pgrep -c -f 'sleep 3600$'
+0
+$ ./keeper-bin -f desired.json >> keeper.log & disown; sleep 2.5
+# keeper.log, new lines:
+t=  0.0s  want 3, have 0: started pid 262209
+t=  0.0s  want 3, have 0: started pid 262210
+t=  0.0s  want 3, have 0: started pid 262212
+$ kill -9 $(pgrep -x keeper-bin); sleep 0.5; ./keeper-bin -f desired.json >> keeper.log & disown; sleep 3.5
+# keeper.log, new lines:
+$ pgrep -c -f 'sleep 3600$'
+3
+```
+
+(Before this, `desired.json` was put back to 1 replica.) Three things happened:
+
+1. **keeper died, and its process lived on**, adopted by PID 1 (S02's orphan). A controller's death doesn't take down what it manages.
+2. **While keeper was down**, desired went to 3 and the last process was killed. Nobody was watching. A new keeper started from nothing: it observed 0, read 3, and started 3. It never needed to know what happened while it was away.
+3. **keeper was killed and started again with 3 running**: the new one logged nothing at all. It observed 3, read 3, and had no difference to act on.
+
+That third one is the test of a good controller. If keeper had kept its list in memory, the new one would have started 3 more. A controller that acts on events ("a process died, start one") misses whatever happens while it's down or busy. One that compares what's wanted with what is, every time, catches up after any gap. This is called **level-triggered**, as against **edge-triggered**: it reacts to the level (how many there are), not to the edges (each start and death).
+
+Labels have a catch, which the next brick hit: a child process inherits its parent's environment, label included. So `observe` counts only the top of each labelled process tree: a labelled process whose parent is also labelled is somebody's child, not a replica.
+
+<Think id="pf-s43-think-two" prompt="You start two keepers on the same desired.json by mistake. What happens, and what would Kubernetes do about the same problem?" revealLabel="Check">
+Usually they agree: both observe 3 and do nothing. But when one process dies, both may see 2 within the same second and both start one: 4. Then both see 4 and both stop one: 2. They can fight like this. Kubernetes avoids it for controllers by **leader election**: several copies run for availability, but only the one holding a lease acts. And its API server records changes with version numbers, so two writers can't both update the same object from the same old version (S37's lock is the same idea, for state).
+</Think>
+
+## Brick 4 · Crash loops
+
+What if the command itself is broken, and dies a second after every start? Restarting it at once, forever, wastes the machine and fills the log. Kubernetes' answer: "After containers in a Pod exit, the kubelet restarts them with an exponential backoff delay (10s, 20s, 40s, …), that is capped at 300 seconds (5 minutes)." keeper does the same, faster for the lab: a process that dies within 10 s of starting counts as a crash, and each round of crashes in a row doubles the wait before the next start (1, 2, 4, 8, 16 s, capped at 30), counted from the last start:
+
+```
+$ cat desired.json
+{"name": "web", "replicas": 2, "command": ["sh", "-c", "sleep 1; exit 1"]}
+$ ./keeper-bin -f desired.json >> keeper.log & disown; sleep 20
+# keeper.log, new lines:
+t=  0.0s  want 2, have 0: started pid 262249
+t=  0.0s  want 2, have 0: started pid 262250
+t=  1.0s  observed: pid 262249 gone after 1.0s
+t=  1.0s  observed: pid 262250 gone after 1.0s
+t=  1.0s  want 2, have 0: started pid 262255
+t=  1.0s  want 2, have 0: started pid 262256
+t=  2.0s  observed: pid 262255 gone after 1.0s
+t=  2.0s  observed: pid 262256 gone after 1.0s
+t=  2.0s  want 2, have 0: crash loop, backing off (2 failures, next start in 1s)
+t=  3.0s  want 2, have 0: started pid 262264
+t=  3.0s  want 2, have 0: started pid 262265
+t=  4.0s  observed: pid 262264 gone after 1.0s
+t=  4.0s  observed: pid 262265 gone after 1.0s
+t=  4.0s  want 2, have 0: crash loop, backing off (3 failures, next start in 3s)
+t=  5.0s  want 2, have 0: crash loop, backing off (3 failures, next start in 2s)
+t=  6.0s  want 2, have 0: crash loop, backing off (3 failures, next start in 1s)
+t=  7.0s  want 2, have 0: started pid 262274
+t=  7.0s  want 2, have 0: started pid 262275
+t=  9.0s  observed: pid 262275 gone after 2.0s
+t=  9.1s  observed: pid 262274 gone after 2.0s
+t=  9.1s  want 2, have 0: crash loop, backing off (4 failures, next start in 6s)
+t= 10.1s  want 2, have 0: crash loop, backing off (4 failures, next start in 5s)
+t= 11.1s  want 2, have 0: crash loop, backing off (4 failures, next start in 4s)
+t= 12.1s  want 2, have 0: crash loop, backing off (4 failures, next start in 3s)
+t= 13.1s  want 2, have 0: crash loop, backing off (4 failures, next start in 2s)
+t= 14.1s  want 2, have 0: crash loop, backing off (4 failures, next start in 1s)
+t= 15.1s  want 2, have 0: started pid 262290
+t= 15.1s  want 2, have 0: started pid 262291
+t= 16.1s  observed: pid 262290 gone after 1.0s
+t= 16.1s  observed: pid 262291 gone after 1.0s
+t= 16.1s  want 2, have 0: crash loop, backing off (5 failures, next start in 15s)
+t= 17.1s  want 2, have 0: crash loop, backing off (5 failures, next start in 14s)
+t= 18.1s  want 2, have 0: crash loop, backing off (5 failures, next start in 13s)
+t= 19.1s  want 2, have 0: crash loop, backing off (5 failures, next start in 12s)
+$ printf '{"name": "web", "replicas": 2, "command": ["sleep", "3600"]}\n' > desired.json; sleep 3
+# keeper.log, new lines:
+t= 20.1s  want 2, have 0: started pid 262304
+t= 20.1s  want 2, have 0: started pid 262305
+$ pgrep -c -f 'sleep 3600$'
+2
+```
+
+The starts came at 0, 1, 3, 7 and 15 s: each gap twice the one before. After the fifth round, keeper settled in to wait 16 s. Then the spec changed, the command fixed, and keeper started both at once, without waiting out the backoff. A new spec gets a fresh start, as a new pod would in Kubernetes. And a process that runs past 10 s and then dies resets the count, as the kubelet does after "a container has executed for 10 minutes without any problems".
+
+You've now seen `CrashLoopBackOff`, the most famous status in Kubernetes, from the inside. It isn't an error from Kubernetes. It's a controller telling you it's still trying, and waiting longer each time.
+
+<Aside type="note" title="What keeper doesn't do">
+It runs on one machine, so if the VM dies, everything dies. It has no notion of health beyond "the process exists" (S31's health checks would be the next step). It can't roll from one command to another gradually: change the command and running processes keep the old one, because they still count. And its desired state is a file that anyone can edit, with no history and no access control. Kubernetes' answers to these are the rest of this phase: an API server in front of a database (S44), many machines (S45, S46), probes and rolling updates (S47).
+</Aside>
+
+## 📖 Primary source
+
+Kubernetes docs, [*Controllers*](https://kubernetes.io/docs/concepts/architecture/controller/) (10 minutes). Read it after the session, and find keeper in it: the control loop, the desired and current state, direct control versus control via the API server, and "It's useful to have simple controllers rather than one, monolithic set of control loops that are interlinked. Controllers can fail, so Kubernetes is designed to allow for that."
+
+## Hands-on
+
+<Steps>
+
+1. Build keeper, and repeat bricks 2 to 4. While it runs, watch with `watch -n 0.5 "pgrep -a -f 'sleep 3600'"` in a second terminal.
+
+2. Start three processes by hand with `KEEPER=web sleep 3600 &`, then start keeper with `replicas: 2`. What does it do, and which one does it stop? Were they "its" processes?
+
+3. Change the command in `desired.json` from `sleep 3600` to `sleep 3599`. What happens to the running processes, and why? Change `observe` so a process whose command differs from the spec counts as wrong, and roll them over one at a time. That's a tiny Deployment.
+
+4. Start two keepers on the same file. Kill processes until you see them fight (watch the logs). Then add a lock: the keeper that can create `keeper.lock` with `O_EXCL` acts; the other only watches. What happens when the lock holder is killed with `kill -9`?
+
+5. Add a `-status` file that keeper writes every pass: desired, observed, failures, and the time of the last action. That's the `status` half of a Kubernetes object, next to `spec`.
+
+6. Make keeper's period 10 s instead of 1 s, kill a process, and time how long until it's back. What does the loop's period trade off?
+
+7. Write down, for Dristi on its server today: what is the desired state, who or what watches it, and what happens at 3 a.m. if the app process dies? (Compose's `restart:` setting is a small controller too: which kind?)
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A process keeper manages is killed. How does keeper find out?"
+  options={[
+    'On its next pass, it counts fewer processes than desired',
+    'The kernel sends keeper a signal naming the dead process',
+    'It reads the death from a log that every process writes',
+  ]}
+  answer={0}
+>
+keeper doesn't listen for deaths. Every pass it observes what's running and compares with what's wanted, so any shortfall, whatever caused it, is fixed the same way.
+</Quiz>
+
+<Quiz
+  question="keeper is restarted while 3 of its processes are running and 3 are desired. Why does it start none?"
+  options={[
+    'It reads the PIDs it saved to disk before it was killed',
+    'It finds them by their label in /proc and counts three',
+    'The processes reconnect to the new keeper as it starts',
+  ]}
+  answer={1}
+>
+keeper keeps no memory of what it started. It observes the world each pass, by the `KEEPER=web` label in each process's environment, so a new keeper sees exactly what the old one would have seen.
+</Quiz>
+
+<Quiz
+  question="What does level-triggered mean for a controller?"
+  options={[
+    'It acts on each event, such as a start or a death, in order',
+    'It only acts when the difference passes a threshold level',
+    'It compares desired and actual state each time, so gaps don\'t matter',
+  ]}
+  answer={2}
+>
+An edge-triggered controller reacts to events and misses any that happen while it's down or busy. A level-triggered one recomputes the difference from the current state every time, so it catches up after any gap.
+</Quiz>
+
+<Quiz
+  question="A command crashes a second after each start. Why back off instead of restarting it immediately?"
+  options={[
+    'Because Linux forbids restarting a process more than once',
+    'Immediate restarts waste the machine and rarely fix anything',
+    'Because the backoff gives the process time to finish starting',
+  ]}
+  answer={1}
+>
+A command that crashes at once will crash again; restarting it in a tight loop burns CPU and floods the logs, possibly hurting what else runs there. Exponential backoff keeps trying, at a falling cost, until the spec or the world changes.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s43-teachback" prompt="Explain to a teammate, in 5–6 sentences, what a controller is and why Kubernetes is built from them, using: desired state, actual state, reconcile, label, level-triggered, backoff." revealLabel="Compare with a model answer">
+*Model answer:* A controller is a loop that reads the desired state, observes the actual state, and acts on the difference, forever, like a thermostat. It doesn't care how the difference arose: a killed process, a changed spec and a fresh start are all just "fewer than wanted" or "more than wanted". It finds what it manages by labels on things in the world rather than by memory, so a controller that restarts picks up exactly where the last one was, and nothing breaks when it's down for a while. That's level-triggered: it reacts to the current state, not to a stream of events it might miss. When something keeps failing, it backs off exponentially instead of hammering, and a new spec resets the count. Kubernetes is many small controllers like this, each owning one kind of object, all reading and writing desired state through one API.
+</Think>
+
+**Next:** S44, the architecture: who keeps the desired state (the API server and etcd), and the controllers, scheduler and kubelet that each run a loop like keeper's against it.
