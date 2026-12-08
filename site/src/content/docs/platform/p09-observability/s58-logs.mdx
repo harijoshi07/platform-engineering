@@ -1,0 +1,576 @@
+---
+title: 'S58 · Logs'
+description: "Where a pod's logs actually are (a file per container on its node, gone with the pod), why structured logs beat text, Loki and its one rule (index labels, not content), Grafana Alloy on every node reading those files, the SELinux denial that stopped it, and LogQL: find the 404s, count them, read the logs of a pod that no longer exists, and an Argo CD message from the last session."
+sidebar:
+  label: 'S58 · Logs'
+  order: 58
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈3 h">
+**where logs live** → **structured logs** → **Loki** → **Alloy on every node** → **LogQL**. Win: every container's output in the cluster goes to one place that outlives pods and nodes. You can ask it "which requests failed in the last five minutes, and where were they going", or read the logs of a pod deleted ten minutes ago.
+</Aside>
+
+## First, from memory
+
+<Think id="pf-s58-recall-logs" prompt="S47: how do you see why a container keeps restarting, and what does exit code 137 mean?" revealLabel="Check">
+`kubectl logs --previous` shows the last run's output, and `kubectl describe pod` the last state and exit code. 137 is 128 + 9: killed by SIGKILL, either the OOM killer at the memory limit or the kubelet after a failed liveness probe and the grace period. ([S47](../../p07-kubernetes/s47-workloads/))
+</Think>
+
+<Think id="pf-s58-recall-selinux" prompt="S46: what SELinux type does a container on your workers run as, and what is spc_t?" revealLabel="Check">
+`container_t`, with its own pair of categories, so one container can't touch another's files. `spc_t` is the "super privileged container" type, which SELinux doesn't restrict; before `enable_selinux = true` in containerd's config, every container ran as it. ([S46](../../p07-kubernetes/s46-the-hard-way-2/))
+</Think>
+
+## The problem
+
+Phase 9 is observability: being able to ask a running system what it's doing, and why, without changing it first. Three kinds of signal answer different questions. **Logs**: what happened, one event at a time. **Metrics**: how much, how often, how fast, as numbers over time (S59, S60). **Traces**: where one request spent its time across services (S61).
+
+Logs first, because every program already writes them. The question is where they go. The Twelve-Factor App: "A twelve-factor app never concerns itself with routing or storage of its output stream. It should not attempt to write to or manage logfiles. Instead, each running process writes its event stream, unbuffered, to stdout." Every container in the cluster does. Then what?
+
+## Brick 1 · Where logs live
+
+Traefik's pods, and the last line `kubectl logs` gives for one of them:
+
+```
+$ kubectl -n traefik get pods -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName
+NAME                       NODE
+traefik-6b484bbcb5-682d9   lima-k-w2
+traefik-6b484bbcb5-dnm7v   lima-k-w2
+$ kubectl -n traefik logs traefik-6b484bbcb5-682d9 --tail=1 | cut -c1-230
+10.200.1.120 - - [08/Dec/2026:06:49:50 +0000] "GET /cgi-bin/hi HTTP/1.1" 200 7 "-" "-" 9989 "listener-web-http-5b3226d4ebd42b7200f1@kubernetesgateway -> httproute-web-web-gw-traefik-main-ep-web-0-83032cf78b063146a4f1@kubernetesgat
+```
+
+On that node, as root:
+
+```
+$ ls /var/log/pods | grep -E '^(traefik|web)_'
+traefik_traefik-6b484bbcb5-682d9_e3a67e18-8441-4db8-bafa-df90abab9ff2
+traefik_traefik-6b484bbcb5-dnm7v_02e55b6f-dd5b-4eff-a91a-e798e253f95c
+web_web-77c9977f94-4dwlz_1a60c01e-de3e-41d6-adfd-4319b1c098f6
+web_web-77c9977f94-cnfsp_b1bcd3da-2e7b-4bc8-9a79-f99ca4a4523b
+$ cd /var/log/pods/traefik_traefik-6b484bbcb5-682d9_*/traefik && stat -c '%A %U %s %C %n' *
+-rw-r----- root 3100697 system_u:object_r:container_log_t:s0 0.log
+$ tail -n 1 0.log | cut -c1-230
+2026-12-08T06:50:23.730998555Z stdout F 10.200.1.120 - - [08/Dec/2026:06:50:23 +0000] "GET /cgi-bin/hi HTTP/1.1" 200 7 "-" "-" 10142 "listener-web-http-5b3226d4ebd42b7200f1@kubernetesgateway -> httproute-web-web-gw-traefik-main-ep
+$ grep -i containerLog /var/lib/kubelet/kubelet-config.yaml || echo 'not set: the defaults'
+not set: the defaults
+```
+
+- The container runtime writes each container's stdout and stderr to a file, `/var/log/pods/NAMESPACE_POD_UID/CONTAINER/N.log` (N counts restarts), labelled `container_log_t` and readable only by root.
+- Each line is in the **CRI format**: a timestamp, the stream (`stdout` or `stderr`), `F` for a full line or `P` for part of a long one, then what the program wrote.
+- `kubectl logs` asks the API server, which asks the kubelet on that node, which reads this file.
+- Rotation is the kubelet's. The docs: "You can configure two kubelet configuration settings, `containerLogMaxSize` (default 10Mi) and `containerLogMaxFiles` (default 5)". Unset here, so 50 MiB per container at most. Traefik's file reached 3 MB in the 40 minutes since its pod started, mostly S56's load generator.
+
+What happens to them when the pod goes:
+
+```
+$ kubectl -n load logs loadgen-68595497d5-8jx6r --tail=3
+web v3
+web v3
+web v3
+$ kubectl -n load delete pod loadgen-68595497d5-8jx6r --wait=true
+pod "loadgen-68595497d5-8jx6r" deleted from load namespace
+$ kubectl -n load logs loadgen-68595497d5-8jx6r --tail=3
+error: error from server (NotFound): pods "loadgen-68595497d5-8jx6r" not found in namespace "load"
+```
+
+Gone. The kubelet deletes a pod's log directory with the pod, and a dead node takes all of its files with it: exactly when you need logs most. The Kubernetes docs: "In a cluster, logs should have a separate storage and lifecycle independent of nodes, pods, or containers. This concept is called cluster-level logging. … Kubernetes does not provide a native storage solution for log data."
+
+## Brick 2 · Structured logs
+
+Traefik's access log, as it was: one line per request in a format from web servers of the 1990s.
+
+```
+10.200.1.120 - - [08/Dec/2026:06:49:50 +0000] "GET /cgi-bin/hi HTTP/1.1" 200 7 "-" "-" 9989 "listener-web-http-…
+```
+
+To ask "how many 5xx went to web-stable" you'd write a regular expression for the positions of the status and the backend, and it breaks the day a field is added. The same log as JSON, one flag:
+
+```
+$ kubectl -n traefik patch deploy traefik --type json -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--accesslog.format=json"},{"op":"add","path":"/spec/template/spec/topologySpreadConstraints/0/matchLabelKeys","value":["pod-template-hash"]}]' && kubectl -n traefik rollout status deploy/traefik --timeout=180s | tail -1
+deployment.apps/traefik patched
+deployment "traefik" successfully rolled out
+$ kubectl -n traefik get pods -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName
+NAME                       NODE
+traefik-5b7bf46777-dmn8q   lima-k-w2
+traefik-5b7bf46777-mhdt8   lima-k-w1
+traefik-6b484bbcb5-682d9   lima-k-w2
+```
+
+```
+$ kubectl -n traefik logs traefik-5b7bf46777-mhdt8 --tail=1 | jq .
+{
+  "ClientAddr": "10.200.1.133:57432",
+  "ClientHost": "10.200.1.133",
+  "ClientPort": "57432",
+  "ClientUsername": "-",
+  "DownstreamContentSize": 7,
+  "DownstreamStatus": 200,
+  "Duration": 2029586,
+  "KubernetesServiceName": "web-stable",
+  "KubernetesServiceNamespace": "web",
+  "KubernetesServicePort": "80",
+  "OriginContentSize": 7,
+  "OriginDuration": 1890960,
+  "OriginStatus": 200,
+  "Overhead": 138626,
+  "RequestAddr": "web.lab.test",
+  "RequestContentSize": 0,
+  "RequestCount": 40,
+  "RequestHost": "web.lab.test",
+  "RequestMethod": "GET",
+  "RequestPath": "/cgi-bin/hi",
+  "RequestPort": "-",
+  "RequestProtocol": "HTTP/1.1",
+  "RequestScheme": "http",
+  "RetryAttempts": 0,
+  "RouterName": "listener-web-http-5b3226d4ebd42b7200f1@kubernetesgateway -> httproute-web-web-gw-traefik-main-ep-web-0-83032cf78b063146a4f1@kubernetesgateway",
+  "ServiceAddr": "10.200.0.95:8080",
+  "ServiceName": "httproute-web-web-gw-traefik-main-ep-web-0-83032cf78b063146a4f1-svc-web-web-stable-0@kubernetesgateway",
+  "ServiceURL": "http://10.200.0.95:8080",
+  "StartLocal": "2026-12-08T06:51:22.186710937Z",
+  "StartUTC": "2026-12-08T06:51:22.186710937Z",
+  "entryPointName": "web",
+  "level": "info",
+  "msg": "",
+  "time": "2026-12-08T06:51:22Z"
+}
+```
+
+Every field has a name. Status, Kubernetes Service, durations in nanoseconds, the route: a query asks for `DownstreamStatus >= 500` by name, and new fields don't break old queries. That's a **structured log**: an event as key-value pairs, serialised (usually as JSON, one object per line). Argo CD's components log JSON too, as you saw in S54 and S57. In your own code it's a choice of logger: Go's standard library has `log/slog` with a JSON handler. Log events with fields (`"msg":"payment failed","order":"o-123","err":"timeout"`), not sentences with values glued in.
+
+<Aside type="note" title="Found on the way: both gateways on one node">
+Before this patch, both Traefik pods were on k-w2, despite S52's spread constraint with `DoNotSchedule`. The constraint counts every pod with `app=traefik`, including the old ReplicaSet's pods during a rolling update, so a rollout can stack the new pods on one node and still satisfy it. The patch above adds `matchLabelKeys: [pod-template-hash]`, which makes the constraint count only pods of the same revision; the new pods landed one per node. S52's drain would have taken both gateways down.
+</Aside>
+
+## Brick 3 · Loki
+
+A log store has to take every line from every node, keep it for days, and find lines fast. Loki's design, from its docs: "Unlike other logging systems, Loki does not index the contents of the logs, but only indexes metadata about your logs as a set of labels for each log stream. A log stream is a set of logs which share the same labels."
+
+So a query is two steps. The **labels** (`{namespace="traefik"}`) pick streams through a small index; then Loki reads those streams' compressed chunks and filters the lines, like `grep` across machines. Cheap to store, fast when the labels narrow things down, slow when they don't.
+
+One process with everything in it, on a local volume, keeping three days:
+
+```yaml
+# Loki in one process ("monolithic"), chunks and index on a local volume. Enough for a lab; not for a team.
+apiVersion: v1
+kind: Namespace
+metadata: {name: logging}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: loki, namespace: logging}
+data:
+  loki.yaml: |
+    auth_enabled: false                  # one tenant; anyone who can reach port 3100 can read and write
+    server: {http_listen_port: 3100, log_level: warn}
+    common:
+      instance_addr: 127.0.0.1
+      path_prefix: /loki
+      replication_factor: 1
+      ring: {kvstore: {store: inmemory}}
+      storage:
+        filesystem: {chunks_directory: /loki/chunks, rules_directory: /loki/rules}
+    schema_config:
+      configs:
+        - {from: "2026-01-01", store: tsdb, object_store: filesystem, schema: v13, index: {prefix: index_, period: 24h}}
+    limits_config:
+      reject_old_samples: true
+      reject_old_samples_max_age: 168h
+      retention_period: 72h
+    compactor:
+      working_directory: /loki/compactor
+      retention_enabled: true
+      delete_request_store: filesystem
+    analytics: {reporting_enabled: false}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: loki, namespace: logging}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources: {requests: {storage: 2Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: loki, namespace: logging}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: loki}}
+  template:
+    metadata: {labels: {app: loki}}
+    spec:
+      securityContext: {fsGroup: 10001}
+      containers:
+        - name: loki
+          image: docker.io/grafana/loki:3.7.11
+          args: [-config.file=/etc/loki/loki.yaml, -target=all]
+          ports: [{containerPort: 3100}]
+          readinessProbe:
+            httpGet: {path: /ready, port: 3100}
+            initialDelaySeconds: 15
+          resources:
+            requests: {cpu: 100m, memory: 192Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/loki}
+            - {name: data, mountPath: /loki}
+      volumes:
+        - {name: config, configMap: {name: loki}}
+        - {name: data, persistentVolumeClaim: {claimName: loki}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: loki, namespace: logging}
+spec:
+  selector: {app: loki}
+  ports: [{port: 3100, targetPort: 3100}]
+```
+
+```
+$ kubectl apply -f m/loki.yaml && kubectl -n logging rollout status deploy/loki --timeout=240s | tail -1
+namespace/logging created
+configmap/loki created
+persistentvolumeclaim/loki created
+deployment.apps/loki created
+service/loki created
+deployment "loki" successfully rolled out
+```
+
+`auth_enabled: false` means one tenant and no authentication: anyone who can reach port 3100 can read every log and write fake ones. Fine for a lab; S72 comes back to who can reach what.
+
+## Brick 4 · Alloy on every node
+
+Something on each node has to read those files and send them. For years that was Promtail. Its docs now: "Promtail is end of life (EOL) as of March 2, 2026. … All future feature development will occur in Grafana Alloy." Alloy is a general collector (logs, metrics, traces) configured as a graph of components, each passing its output to the next:
+
+```yaml
+# Grafana Alloy on every node: read the pod log files the kubelet's runtime writes, label them, push them to Loki.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: alloy, namespace: logging}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: alloy-logs}
+rules:
+  - {apiGroups: [""], resources: [pods], verbs: [get, list, watch]}   # to know which pod a log file belongs to
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: alloy-logs}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: alloy-logs}
+subjects: [{kind: ServiceAccount, name: alloy, namespace: logging}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: alloy, namespace: logging}
+data:
+  config.alloy: |
+    // The pods on this node, from the API server.
+    discovery.kubernetes "pods" {
+      role = "pod"
+      selectors {
+        role  = "pod"
+        field = "spec.nodeName=" + sys.env("NODE_NAME")
+      }
+    }
+
+    // Labels for each stream, and the file each container's log is in.
+    discovery.relabel "pods" {
+      targets = discovery.kubernetes.pods.targets
+      rule {
+        source_labels = ["__meta_kubernetes_namespace"]
+        target_label  = "namespace"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_name"]
+        target_label  = "pod"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_container_name"]
+        target_label  = "container"
+      }
+      rule {
+        source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+        separator     = "/"
+        target_label  = "__path__"
+        replacement   = "/var/log/pods/*$1/*.log"
+      }
+    }
+
+    local.file_match "pods" {
+      path_targets = discovery.relabel.pods.output
+    }
+
+    loki.source.file "pods" {
+      targets    = local.file_match.pods.targets
+      forward_to = [loki.process.pods.receiver]
+    }
+
+    // Each line is "<time> <stream> <P|F> <message>" (the CRI format): keep the message, use the time.
+    loki.process "pods" {
+      stage.cri {}
+      forward_to = [loki.write.loki.receiver]
+    }
+
+    loki.write "loki" {
+      endpoint {
+        url = "http://loki.logging.svc:3100/loki/api/v1/push"
+      }
+    }
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: alloy, namespace: logging}
+spec:
+  selector: {matchLabels: {app: alloy}}
+  template:
+    metadata: {labels: {app: alloy}}
+    spec:
+      serviceAccountName: alloy
+      containers:
+        - name: alloy
+          image: docker.io/grafana/alloy:v1.22.0
+          args: [run, /etc/alloy/config.alloy, --storage.path=/var/lib/alloy, --server.http.listen-addr=0.0.0.0:12345]
+          env:
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+          ports: [{containerPort: 12345}]
+          securityContext:
+            seLinuxOptions: {type: spc_t}    # a node agent: may read every pod's logs and keep state on the host
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/alloy}
+            - {name: pods, mountPath: /var/log/pods, readOnly: true}
+            - {name: state, mountPath: /var/lib/alloy}       # positions: where it got to in each file, kept across restarts
+      volumes:
+        - {name: config, configMap: {name: alloy}}
+        - {name: pods, hostPath: {path: /var/log/pods}}
+        - {name: state, hostPath: {path: /var/lib/alloy, type: DirectoryOrCreate}}
+```
+
+- `discovery.kubernetes` asks the API server for the pods on this node (`NODE_NAME` from the downward API); `discovery.relabel` turns their metadata into labels (`namespace`, `pod`, `container`) and a file path with the pod's UID.
+- `loki.source.file` tails each file and remembers how far it got (the `/var/lib/alloy` volume), so a restart doesn't resend everything. `stage.cri` takes the CRI prefix off and uses its timestamp.
+- A **DaemonSet**: one pod per node, which is the only way to read every node's files.
+
+The `securityContext` wasn't in the first version. Without it:
+
+```
+$ kubectl -n logging get pods -l app=alloy
+NAME          READY   STATUS   RESTARTS      AGE
+alloy-8vqvj   0/1     Error    4 (72s ago)   2m16s
+alloy-c7hwj   0/1     Error    3 (30s ago)   45s
+$ kubectl -n logging logs ds/alloy
+Found 2 pods, using pod/alloy-8vqvj
+Error: failed to create the remotecfg service: mkdir /var/lib/alloy/remotecfg: permission denied
+```
+
+Permission denied, for root, on a directory owned by root with mode 755. That's SELinux. On the node:
+
+```
+$ grep "avc:.*comm=\"alloy\"" /var/log/audit/audit.log | tail -1 | grep -o "avc:.*"
+avc:  denied  { create } for  pid=69823 comm="alloy" name="remotecfg" scontext=system_u:system_r:container_t:s0:c451,c898 tcontext=system_u:object_r:container_var_lib_t:s0 tclass=dir permissive=0
+$ stat -c "%U %C %n" /var/lib/alloy /var/log/pods
+root system_u:object_r:container_var_lib_t:s0 /var/lib/alloy
+root system_u:object_r:container_log_t:s0 /var/log/pods
+```
+
+A `container_t` process (S46) may not create anything in `container_var_lib_t`, and couldn't have read `container_log_t` either. That's the confinement doing its job: an ordinary container must not read other containers' logs. (`ausearch -ts recent` didn't show this denial here; grepping the audit log did.) A log shipper is the exception: a node agent whose job is to read every container's output. `spc_t` says so explicitly, in the one container that needs it:
+
+```
+$ kubectl apply -f m/alloy.yaml | grep -v unchanged && kubectl -n logging rollout status ds/alloy --timeout=180s | tail -1
+daemonset.apps/alloy configured
+daemon set "alloy" successfully rolled out
+$ kubectl -n logging get pods -o wide | awk '{print $1, $2, $3, $4, $7}' | column -t
+NAME                   READY  STATUS   RESTARTS  NODE
+alloy-44ksn            1/1    Running  0         lima-k-w2
+alloy-lj6vs            1/1    Running  0         lima-k-w1
+loki-578fd879c8-9tmwt  1/1    Running  0         lima-k-w2
+$ kubectl -n logging logs ds/alloy | grep -c -E 'level=(error|warn)'
+Found 2 pods, using pod/alloy-44ksn
+0
+```
+
+The labels Loki has now, and how many values each has:
+
+```
+$ logcli labels --since=1h 2>/dev/null
+container
+filename
+namespace
+pod
+service_name
+stream
+$ logcli series --since=1h --analyze-labels '{}' 2>/dev/null
+Total Streams:  18
+Unique Labels:  6
+
+Label Name    Unique Values  Found In Streams
+pod           17             18
+filename      17             18
+service_name  14             18
+container     14             18
+namespace     9              18
+stream        2              18
+```
+
+- `filename` came from `loki.source.file`, `service_name` from Loki itself (it "automatically tries to populate a default service_name label while ingesting logs", from the container name here), `stream` from `stage.cri`.
+- 18 streams in the last hour: one per container that wrote something, per stream. Every new pod makes new streams, because `pod` is a label.
+
+That last point is the rule to remember. The docs: "High cardinality causes Loki to build a huge index and to flush thousands of tiny chunks to the object store. Loki performs very poorly when your labels have high cardinality." A label should be something you **select by** with few values: namespace, app, container. A request ID, a user, a status code, a path: those belong in the line, where a query can still filter on them.
+
+## Brick 5 · LogQL
+
+`logcli`, Loki's command-line client (3.7.11, sha256 checked), through a port-forward to the Service. Every query starts with a **stream selector**, then an optional pipeline:
+
+```
+$ logcli query --since=1m --limit=2 --quiet --output=raw '{namespace="traefik"}' | cut -c1-200
+{"ClientAddr":"10.200.1.133:37072","ClientHost":"10.200.1.133","ClientPort":"37072","ClientUsername":"-","DownstreamContentSize":7,"DownstreamStatus":200,"Duration":2182834,"KubernetesServiceName":"we
+{"ClientAddr":"10.200.1.133:37048","ClientHost":"10.200.1.133","ClientPort":"37048","ClientUsername":"-","DownstreamContentSize":7,"DownstreamStatus":200,"Duration":3360673,"KubernetesServiceName":"we
+```
+
+Six requests that fail, three to a path web doesn't have, three to a host no route matches:
+
+```
+$ for i in 1 2 3; do curl -s -o /dev/null -w '%{http_code} ' --resolve web.lab.test:31080:192.168.104.3 http://web.lab.test:31080/nope; curl -s -o /dev/null -w '%{http_code} ' --resolve nobody.lab.test:31080:192.168.104.3 http://nobody.lab.test:31080/; done; echo
+404 404 404 404 404 404 
+$ logcli query --since=5m --limit=6 --quiet --output=raw '{namespace="traefik"} | json | DownstreamStatus >= 400 | line_format "{{.DownstreamStatus}} {{.RequestHost}}{{.RequestPath}} service={{.KubernetesServiceName}} router={{.RouterName}}"' | cut -c1-160
+404 nobody.lab.test/ service= router=listener-web-http-5b3226d4ebd42b7200f1@kubernetesgateway
+404 web.lab.test/nope service=web-stable router=listener-web-http-5b3226d4ebd42b7200f1@kubernetesgateway -> httproute-web-web-gw-traefik-main-ep-web-0-83032cf78
+404 nobody.lab.test/ service= router=listener-web-http-5b3226d4ebd42b7200f1@kubernetesgateway
+404 web.lab.test/nope service=web-stable router=listener-web-http-5b3226d4ebd42b7200f1@kubernetesgateway -> httproute-web-web-gw-traefik-main-ep-web-0-83032cf78
+404 nobody.lab.test/ service= router=listener-web-http-5b3226d4ebd42b7200f1@kubernetesgateway
+404 web.lab.test/nope service=web-stable router=listener-web-http-5b3226d4ebd42b7200f1@kubernetesgateway -> httproute-web-web-gw-traefik-main-ep-web-0-83032cf78
+$ logcli instant-query --quiet 'sum by (RequestHost, DownstreamStatus) (count_over_time({namespace="traefik"} | json [5m]))' | jq -c '.[] | {host: .metric.RequestHost, status: .metric.DownstreamStatus, n: .value[1]}'
+{"host":"web.lab.test","status":"200","n":"2982"}
+{"host":"nobody.lab.test","status":"404","n":"3"}
+{"host":"web.lab.test","status":"404","n":"3"}
+```
+
+- `| json` parses each line into labels for that query only; `DownstreamStatus >= 400` filters on one; `line_format` prints just the fields you want.
+- The two kinds of 404 look different: one reached `web-stable` (busybox had no such file), the other has no service at all (Traefik found no route: S50's 404).
+- `count_over_time(... [5m])` turns lines into numbers: a **metric query** over logs. Useful, but slow at volume; counting is what metrics are for (S59).
+
+Order matters in a pipeline. The docs: "Line filter expressions are the fastest way to filter logs once the log stream selectors have been applied", and "Use parser expressions only after line filter expressions." Both of these find the same three lines:
+
+```
+$ time (logcli query --since=30m --limit=5000 --quiet --output=raw '{namespace="traefik"} |= "nobody.lab.test"' | wc -l)
+3
+
+real	0m0.059s
+user	0m0.031s
+sys	0m0.011s
+$ time (logcli query --since=30m --limit=5000 --quiet --output=raw '{namespace="traefik"} | json | RequestHost="nobody.lab.test"' | wc -l)
+3
+
+real	0m0.070s
+user	0m0.018s
+sys	0m0.013s
+```
+
+At lab size there's no difference. At a few gigabytes a day, `|=` (a plain substring match) before `| json` means only matching lines get parsed.
+
+What `kubectl logs` can't do. S57's gate, from Argo CD's controller, written before Loki existed (Alloy read the files from the start):
+
+```
+$ logcli query --since=2h --limit=3 --quiet --output=raw '{namespace="argocd", container="argocd-application-controller"} |= "will not retry" | json | line_format "{{.time}} {{.application}}: {{.msg}}"' | cut -c1-200
+2026-12-08T06:43:04Z dristi: Skipping auto-sync: failed previous sync attempt to [ff825221c1777c71f36b54529a259edaf3730095] and will not retry for [ff825221c1777c71f36b54529a259edaf3730095]
+2026-12-08T06:41:02Z dristi: Skipping auto-sync: failed previous sync attempt to [ff825221c1777c71f36b54529a259edaf3730095] and will not retry for [ff825221c1777c71f36b54529a259edaf3730095]
+2026-12-08T06:37:04Z dristi: Skipping auto-sync: failed previous sync attempt to [ff825221c1777c71f36b54529a259edaf3730095] and will not retry for [ff825221c1777c71f36b54529a259edaf3730095]
+```
+
+And a pod that's gone:
+
+```
+$ kubectl -n load delete pod loadgen-68595497d5-fh6fs --wait=true
+pod "loadgen-68595497d5-fh6fs" deleted from load namespace
+$ kubectl -n load logs loadgen-68595497d5-fh6fs --tail=2
+error: error from server (NotFound): pods "loadgen-68595497d5-fh6fs" not found in namespace "load"
+$ logcli query --since=10m --limit=2 --quiet --output=raw '{namespace="load", pod="loadgen-68595497d5-fh6fs"}'
+web v3
+web v3
+```
+
+<Think id="pf-s58-think-labels" prompt="A teammate wants to add the HTTP status and the client IP as Loki labels, 'so queries are faster'. What do you say, and what do you suggest instead?" revealLabel="Check">
+Client IPs are unbounded: every new client becomes a new stream, which is exactly the high-cardinality case the docs warn about. Status codes are fewer, but they multiply every other label's streams. Both stay in the line: `| json | DownstreamStatus >= 500` or `|= "nobody.lab.test"` filters within the streams the labels already picked. If a query is slow, narrow the labels (namespace, container) and the time range first, and put a line filter before the parser.
+</Think>
+
+## Do it yourself
+
+<Steps>
+
+1. On a worker, find one pod's log file, read its last lines raw, and match one to `kubectl logs`. Then make a pod write a line longer than 16 KiB and look for `P` lines.
+2. Switch Traefik's access log to JSON and write two queries with `jq` on `kubectl logs`: the share of 4xx, and the slowest request.
+3. Deploy Loki and Alloy. Leave out `spc_t` first and find the denial in `/var/log/audit/audit.log` yourself.
+4. Drop the `filename` label in `loki.process` (`stage.label_drop`) and check the stream count before and after with `logcli series --analyze-labels`.
+5. Kill the load generator's pod, then find its last 20 lines in Loki. Then find every Argo CD log line in the last day with `level` `warning` or `error`, grouped by `msg`.
+6. Stop Loki for two minutes, then start it. Did Alloy resend what it couldn't deliver, or are lines missing? How do you check?
+
+</Steps>
+
+Anything look different from what the lesson says? Paste the output into the chat and **ask**. Your teacher (Claude) can work through it with you.
+
+## Check yourself
+
+<Quiz
+  question="A pod is deleted after it crashed. Where can you still read its logs?"
+  options={[
+    'With kubectl logs --previous, from the API server',
+    'Only in a log store that shipped them before it went',
+    'In etcd, where the kubelet keeps a copy for a day',
+  ]}
+  answer={1}
+>
+The files live on the node and go with the pod. `--previous` is for a container that restarted inside a pod that still exists.
+</Quiz>
+
+<Quiz
+  question="What does Loki index?"
+  options={[
+    'Each stream\'s labels, such as namespace and container',
+    'Every word in every line, for full-text search later',
+    'The JSON fields of each line, parsed at ingestion time',
+  ]}
+  answer={0}
+>
+Only labels. Content is compressed into chunks and filtered at query time, which is why labels must narrow things down and stay few.
+</Quiz>
+
+<Quiz
+  question="Alloy, running as root, can't create a directory in a root-owned hostPath with mode 755. The likeliest cause on these workers?"
+  options={[
+    'The hostPath volume was mounted read-only by default',
+    'The DaemonSet lacks RBAC permission to write host files',
+    'SELinux: container_t may not write that host directory',
+  ]}
+  answer={2}
+>
+The audit log showed `avc: denied { create }` with `scontext=…container_t…` and `tcontext=…container_var_lib_t`. RBAC governs the Kubernetes API, not files.
+</Quiz>
+
+<Quiz
+  question="Which of these makes a good Loki label?"
+  options={[
+    'request_id, so one request is easy to find',
+    'namespace, so each team selects its streams',
+    'status, so every error query is fast to run',
+  ]}
+  answer={1}
+>
+Few values, used to select. Request IDs are unbounded and statuses multiply streams; both belong in the line, filtered with `|=` or after `| json`.
+</Quiz>
+
+## Your turn
+
+<Think id="pf-s58-teachback" prompt="Explain to a teammate, in 5–6 sentences, the path of one line a container writes, from its stdout to a logcli result, and why it survives the pod." revealLabel="Compare with a model answer">
+*Model answer:* The program writes to stdout, and the container runtime appends the line, with a timestamp and the stream, to a file under `/var/log/pods` on that node, which the kubelet rotates at 10 MiB and deletes with the pod. Alloy runs on every node as a DaemonSet, asks the API server which pods are on its node, tails their files, strips the CRI prefix, labels each line with namespace, pod and container, and pushes it to Loki, remembering its position so a restart doesn't resend. Loki groups lines into streams by their labels, indexes only the labels, and stores the lines compressed in chunks, so it keeps them after the pod and its file are gone. A LogQL query picks streams by label, then filters lines (a substring first, then a parser like `json` for fields), and can count them over time. Labels must stay few and low in cardinality; anything per request stays in the line. On these workers, SELinux keeps ordinary containers away from the log files, so Alloy runs as `spc_t`, a privilege given to exactly one kind of pod.
+</Think>
+
+**Next:** S59, metrics, the model: counters, gauges and histograms, what a Prometheus exporter is, and writing one in Go.
