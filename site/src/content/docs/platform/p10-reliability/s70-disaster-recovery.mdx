@@ -1,0 +1,313 @@
+---
+title: 'S70 · Disaster recovery'
+description: "How much data you may lose (RPO) and how long you may be down (RTO), decided before the disaster. An inventory of where this platform's state lives (one disk, it turns out), backups that live somewhere else, and restore drills for the database, the cluster's etcd and the git repository: each one restored and checked, because a backup you haven't restored is a hope."
+sidebar:
+  label: 'S70 · Disaster recovery'
+  order: 70
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: disaster recovery · ≈3 h">
+Everything so far kept the platform running. This is about getting it back after it's gone. **Win:** notes' database is backed up every 15 minutes to another node, and you've restored that backup, the cluster's etcd and the platform's git repository, and checked each one.
+</Aside>
+
+## Recall
+
+<Think id="pf-s70-recall" prompt="S49 asked: should Postgres live on Kubernetes? What did the answer depend on, and which part of that answer is this session about?" revealLabel="Check">
+On who runs it: a managed database gives you backups, point-in-time recovery and failover as a service; on the cluster, those are your job. This session is that job: backups that survive the node, and restores you've actually done.
+</Think>
+
+## 1 · Two numbers, decided first
+
+From AWS's [reliability pillar](https://docs.aws.amazon.com/wellarchitected/latest/reliability-pillar/disaster-recovery-dr-objectives.html):
+
+> "RTO is the maximum acceptable delay between the interruption of service and restoration of service."
+
+> "RPO is the maximum acceptable amount of time since the last data recovery point."
+
+In plain words: **RPO** is how much recent data you may lose (time since the last good copy); **RTO** is how long you may be down. Both are "Defined by the organization", in the page's words: a business decision with a price, not a technical fact. Smaller numbers cost more.
+
+| RPO you want | What it takes | Here |
+|---|---|---|
+| a day | a nightly dump | easy |
+| 15 minutes | a dump every 15 minutes | today's CronJob |
+| seconds | continuous archiving of the write-ahead log (WAL) | Postgres' point-in-time recovery |
+| zero | synchronous replication to another place | a second database, always in step |
+
+Postgres' docs describe the third: "At all times, PostgreSQL maintains a write ahead log (WAL) in the pg_wal/ subdirectory of the cluster's data directory." Archive those files as they're written, keep a base backup, and you can replay to any moment; "just specify the required stopping point", for example "right before the junior DBA dropped your main transaction table" ([Continuous Archiving and PITR](https://www.postgresql.org/docs/18/continuous-archiving.html)).
+
+## 2 · Where does the state live?
+
+Before backing anything up, list what would be lost. Every persistent volume in the lab, and the node it's on:
+
+```
+$ kubectl get pv -o json | jq -r '.items[] | [.spec.claimRef.namespace + "/" + .spec.claimRef.name, .spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0], .spec.capacity.storage] | @tsv'
+notes/data-postgres-0	lima-k-w2	1Gi
+gitea/data	lima-k-w2	1Gi
+logging/loki	lima-k-w2	2Gi
+monitoring/prometheus	lima-k-w2	4Gi
+monitoring/tempo	lima-k-w2	2Gi
+```
+
+All five on one node. If lima-k-w2's disk died, the database, the git server, and all metrics, logs and traces would go with it. And the Secrets created by hand (never in git) exist only in etcd, on k-cp:
+
+```
+$ kubectl get secrets -A -o json | jq -r '.items[] | select(.type == "Opaque" or .type == "kubernetes.io/tls") | select(.metadata.annotations["argocd.argoproj.io/tracking-id"] == null) | .metadata.namespace + "/" + .metadata.name' | grep -v -E '^kube-system/' | column -c 100
+argo-rollouts/argo-rollouts-notification-secret	cert-manager/lab-ca
+argocd/argocd-initial-admin-secret		dristi-lab/dristi-env
+argocd/argocd-notifications-secret		monitoring/grafana-admin
+argocd/argocd-redis				notes/notes-db
+argocd/argocd-secret				traefik/shop-tls
+cert-manager/cert-manager-webhook-ca
+```
+
+<Think id="pf-s70-inventory" prompt="Before reading on: for each of those five volumes and for the Secrets, decide whether losing it is a disaster, an inconvenience or fine. What does that make each one's RPO?" revealLabel="Compare with mine">
+notes' database: a disaster (user data); RPO minutes. Gitea: a disaster for the platform: it's the source of truth Argo CD rebuilds from. Secrets: a disaster in a quiet way (the passwords to the database and Grafana, the CA's private key); a copy must exist somewhere safe. Prometheus, Loki, Tempo: an inconvenience (history lost; they refill); no backup, accept it. That's a real decision: write it down, so nobody discovers it during the disaster.
+</Think>
+
+## 3 · The database: dump, somewhere else
+
+`pg_dump` makes a consistent copy while the database runs. From the [Postgres docs](https://www.postgresql.org/docs/18/backup-dump.html):
+
+> "Dumps created by pg_dump are internally consistent, meaning, the dump represents a snapshot of the database at the time pg_dump began running."
+
+> "pg_dump does not block other operations on the database while it is working."
+
+The point of the backup is that it survives what kills the database, so it must not live next to it. A CronJob whose pods may never run on the database's node (a pod anti-affinity), writing to a volume that therefore lands on another node:
+
+```yaml
+# notes' backups: a pg_dump every 15 minutes, kept on a volume on another node than the database.
+# Losing the database's node must not lose its backups too.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: notes-backups}
+spec:
+  storageClassName: local-path        # binds to the node of the first pod that uses it
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: notes-backup}
+spec:
+  schedule: "*/15 * * * *"            # RPO: at most 15 minutes of writes lost
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata: {labels: {app: notes-backup}}
+        spec:
+          restartPolicy: OnFailure
+          securityContext: {runAsUser: 70, runAsGroup: 70, runAsNonRoot: true}
+          affinity:
+            podAntiAffinity:           # never on the same node as the database
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector: {matchLabels: {app: postgres}}
+                  topologyKey: kubernetes.io/hostname
+          containers:
+            - name: pg-dump
+              image: docker.io/library/postgres:18.7-alpine
+              env:
+                - name: NODE
+                  valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+                - {name: PGHOST, value: postgres}
+                - {name: PGUSER, value: notes}
+                - {name: PGDATABASE, value: notes}
+                - name: PGPASSWORD
+                  valueFrom: {secretKeyRef: {name: notes-db, key: password}}
+              command: [sh, -c]
+              args:
+                - |
+                  set -e
+                  f=/backups/notes-$(date -u +%Y%m%dT%H%M%SZ).dump
+                  pg_dump --format=custom --file="$f.part"     # custom format: compressed, restorable by table
+                  mv "$f.part" "$f"                            # a half-written file never looks like a backup
+                  ls -1t /backups/*.dump | tail -n +97 | xargs -r rm --   # keep 96: one day
+                  echo "backup $(basename "$f") $(stat -c %s "$f") bytes on $NODE"
+              volumeMounts: [{name: backups, mountPath: /backups}]
+          volumes:
+            - name: backups
+              persistentVolumeClaim: {claimName: notes-backups}
+```
+
+Into the platform repo by pull request, then one run now instead of waiting 15 minutes:
+
+```
+$ git diff --stat; ship notes-backup 'notes: a pg_dump every 15 minutes, kept off the database node'
+ apps/notes/kustomization.yaml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+#24 merged: notes: a pg_dump every 15 minutes, kept off the database node
+# Argo CD created the CronJob 5s after the merge
+$ kubectl -n notes create job backup-now --from=cronjob/notes-backup && kubectl -n notes wait --for=condition=complete job/backup-now --timeout=180s
+job.batch/backup-now created
+job.batch/backup-now condition met
+$ kubectl -n notes logs job/backup-now
+backup notes-20261208T134419Z.dump 148240 bytes on lima-k-w1
+$ kubectl -n notes get pod -l app=notes-backup,job-name=backup-now -o custom-columns=POD:.metadata.name,NODE:.spec.nodeName,STATUS:.status.phase; kubectl -n notes get pod postgres-0 -o custom-columns=POD:.metadata.name,NODE:.spec.nodeName --no-headers
+POD                NODE        STATUS
+backup-now-52x8z   lima-k-w1   Succeeded
+postgres-0   lima-k-w2
+```
+
+(`git diff --stat` only counts files git already tracks; the new `backup.yaml` went in through `ship`'s `git add -A`.) The dump ran on lima-k-w1; the database is on lima-k-w2.
+
+## 4 · Restore it, or it isn't a backup
+
+From the SRE book's [Data Integrity](https://sre.google/sre-book/data-integrity/) chapter:
+
+> "No one really wants to make backups; what people really want are restores."
+
+The drill: write a marker row **after** the backup, restore the backup into a separate scratch Postgres, and compare.
+
+My first attempt failed, and the failure is worth seeing:
+
+```
+$ kubectl -n notes apply -f restore-pod.yaml && kubectl -n notes wait --for=condition=Ready pod/postgres-restore --timeout=180s
+pod/postgres-restore created
+pod/postgres-restore condition met
+# restore database ready after 2s
+$ kubectl -n notes exec postgres-restore -- pg_restore --no-owner -U notes -d notes /backups/notes-20261208T134419Z.dump && echo restored notes-20261208T134419Z.dump
+pg_restore: error: connection to server on socket "/run/postgresql/.s.PGSQL.5432" failed: FATAL:  the database system is shutting down
+```
+
+The official Postgres image, on first start, runs a temporary server to create the database and user, stops it, then starts the real one. Its own log shows the sequence:
+
+```
+$ kubectl -n notes logs postgres-restore | grep -E 'ready to accept|shutting down|init process complete' | sed -E 's/^[0-9-]+ [0-9:.]+ UTC //'
+[41] LOG:  database system is ready to accept connections
+[45] LOG:  shutting down
+PostgreSQL init process complete; ready for start up.
+[1] LOG:  database system is ready to accept connections
+```
+
+The readiness check (`pg_isready`) said "ready" to the temporary server, and the restore hit it as it shut down. A drill found it, which is what drills are for: a real recovery script needs to wait for the server that stays. The second attempt waits for "init process complete" and for a query to succeed: (`q` is a one-line helper: `q() { kubectl -n notes exec $1 -- psql -U notes -d notes -tAc "$2"; }`):
+
+```
+$ kubectl -n notes delete job backup-now --ignore-not-found >/dev/null; kubectl -n notes create job backup-now --from=cronjob/notes-backup && kubectl -n notes wait --for=condition=complete job/backup-now --timeout=180s && kubectl -n notes logs job/backup-now
+job.batch/backup-now created
+job.batch/backup-now condition met
+backup notes-20261208T134517Z.dump 148240 bytes on lima-k-w1
+$ kubectl -n notes exec postgres-0 -- psql -U notes -d notes -c "INSERT INTO notes VALUES (40000, 'written after the backup')"
+INSERT 0 1
+$ kubectl -n notes apply -f restore-pod.yaml
+pod/postgres-restore created
+# the restore database accepts queries after 4s
+$ kubectl -n notes exec postgres-restore -- pg_restore --no-owner -U notes -d notes /backups/notes-20261208T134517Z.dump && echo restored notes-20261208T134517Z.dump
+restored notes-20261208T134517Z.dump
+# restored after 4s
+$ q postgres-restore "SELECT count(*) AS notes, count(*) FILTER (WHERE id = 40000) AS marker FROM notes"
+32768|0
+$ q postgres-0 "SELECT count(*) AS notes, count(*) FILTER (WHERE id = 40000) AS marker FROM notes"
+32769|1
+$ for id in 0 7 32767; do [ "$(q postgres-0 "SELECT md5(text) FROM notes WHERE id = $id")" = "$(q postgres-restore "SELECT md5(text) FROM notes WHERE id = $id")" ] && echo "id $id: same" || echo "id $id: DIFFERENT"; done
+id 0: same
+id 7: same
+id 32767: same
+# verified after 4s
+```
+
+The restore has 32,768 notes and no marker; the live database has 32,769 with it. That one row is the RPO made visible: what a disaster at that moment would have lost. And the restore took seconds, for a 148 KB dump. That's the smallest part of the RTO: noticing, deciding, getting a node and a database to restore into take far longer.
+
+<Quiz
+  question="Backups run every 15 minutes and have never been restored. What is the honest RPO?"
+  options={[
+    'Unknown: a backup that has never been restored may not restore',
+    '15 minutes, because the backups run on that schedule each time',
+    'Zero, because the database keeps a write-ahead log of changes',
+  ]}
+  answer={0}
+>
+The schedule is the RPO you're paying for. The one you have is whatever your last restorable backup gives you, and you only know which those are by restoring them.
+</Quiz>
+
+## 5 · The cluster's own state: etcd
+
+From the [Kubernetes docs](https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/):
+
+> "All Kubernetes objects are stored in etcd. Periodically backing up the etcd cluster data is important to recover Kubernetes clusters under disaster scenarios, such as losing all control plane nodes."
+
+This cluster's etcd runs on k-cp (you set it up in S45). A snapshot, its status, and a restore into a scratch etcd on other ports, with the counts compared against the live one (`count()` lists the keys under `/registry/KIND`: `etcdctl --endpoints $1 get /registry/$2 --prefix --keys-only | grep -c .`):
+
+```
+$ etcdctl --endpoints http://127.0.0.1:2379 snapshot save /var/backups/etcd/snap-20261208T134427Z.db 2>&1 | tail -1
+Server version 3.6.0
+$ etcdutl snapshot status /var/backups/etcd/snap-20261208T134427Z.db -w table
++----------+----------+------------+------------+---------+
+|   HASH   | REVISION | TOTAL KEYS | TOTAL SIZE | VERSION |
++----------+----------+------------+------------+---------+
+| 14c93c53 |    98812 |       1368 |      20 MB |   3.6.0 |
++----------+----------+------------+------------+---------+
+$ etcdutl snapshot restore /var/backups/etcd/snap-20261208T134427Z.db --data-dir /tmp/etcd-restore --name drill --initial-cluster drill=http://127.0.0.1:12380 --initial-advertise-peer-urls http://127.0.0.1:12380 2>&1 | tail -1
+2026-12-08T13:44:27Z	info	snapshot/v3_snapshot.go:333	restored snapshot	{"path": "/var/backups/etcd/snap-20261208T134427Z.db", "wal-dir": "/tmp/etcd-restore/member/wal", "data-dir": "/tmp/etcd-restore", "snap-dir": "/tmp/etcd-restore/member/snap", "initial-memory-map-size": 10737418240}
+$ printf '%-14s %6s %9s\n' kind live restored; for k in namespaces deployments secrets configmaps; do printf '%-14s %6s %9s\n' $k $(count http://127.0.0.1:2379 $k) $(count http://127.0.0.1:12379 $k); done
+kind             live  restored
+namespaces         19        19
+deployments        29        29
+secrets            12        12
+configmaps         41        41
+$ etcdctl --endpoints http://127.0.0.1:12379 get /registry/secrets/notes/notes-db --keys-only
+/registry/secrets/notes/notes-db
+```
+
+Same counts, and `notes-db` is in it. Is it readable? S45 skipped encrypting Secrets before they reach etcd. The first bytes of the stored value say which format it's in (`k8s:enc:` when encrypted):
+
+```
+$ etcdctl --endpoints http://127.0.0.1:2379 get /registry/secrets/notes/notes-db --print-value-only | head -c 4 | od -c | head -1
+0000000   k   8   s  \0
+```
+
+`k8s` followed by a zero byte: the plain format. So that snapshot file holds every Secret in a form anyone with the file can read, and it needs the same protection as the secrets themselves. S75 comes back to this.
+
+## 6 · The source of truth needs a copy too
+
+GitOps rebuilds the platform from git. Here, git lives in Gitea, inside the cluster, on lima-k-w2. A mirror outside the cluster, and a clone from it with Gitea not involved:
+
+```
+$ gitas ana clone --quiet --mirror http://localhost:3000/lab/platform.git /var/backups/git/platform.git && git -C /var/backups/git/platform.git count-objects -vH | grep size-pack
+size-pack: 40.54 KiB
+$ git clone --quiet /var/backups/git/platform.git /tmp/platform-restore && git -C /tmp/platform-restore log --oneline -1 && ls /tmp/platform-restore /tmp/platform-restore/apps
+a2f9de8 Merge pull request 'notes: a pg_dump every 15 minutes, kept off the database node' (#24) from notes-backup into main
+/tmp/platform-restore:
+apps
+argocd
+charts
+runbooks
+
+/tmp/platform-restore/apps:
+notes
+shop
+web
+```
+
+A mirror keeps the repository, not Gitea's own data (users, tokens, pull request discussions). For a platform team that's usually the right trade: the repository is the part you can't recreate.
+
+<Think id="pf-s70-rto" prompt="lima-k-w2's disk is gone. Using today's pieces, list the steps to get notes serving again, in order, with a rough time for each. What's the RTO, and what's the slowest step?" revealLabel="Compare with mine">
+Mine: notice and decide (the page plus 10–15 minutes to call it a disaster); a new worker VM joined to the cluster (20–30 minutes by hand from S45's steps; faster if it's scripted); Gitea back with the repository pushed from the mirror (15 minutes); Argo CD resyncs the apps (minutes); Postgres restored from the newest dump on lima-k-w1 (minutes); notes back. About an hour, and the slowest steps are the human ones and the node, not the restore. That's why teams script node creation and practise the whole sequence, not just the restore.
+</Think>
+
+## 7 · Strategies, by how much you'll pay
+
+AWS's [disaster recovery whitepaper](https://docs.aws.amazon.com/whitepapers/latest/disaster-recovery-workloads-on-aws/disaster-recovery-options-in-the-cloud.html) names four strategies, from cheapest and slowest to dearest and fastest: backup and restore, pilot light, warm standby, and multi-site active/active. This lab is now at the first. Each step up keeps more of the system running somewhere else, so less has to be rebuilt.
+
+| Strategy | Kept running elsewhere | RTO | Cost |
+|---|---|---|---|
+| backup and restore | backups only | hours | lowest |
+| pilot light | data replicated; core services ready to start | tens of minutes | low |
+| warm standby | a scaled-down full copy | minutes | medium |
+| active/active | a full copy, serving | near zero | highest |
+
+## Teach-back
+
+<Think id="pf-s70-teachback" prompt="Your manager asks: 'We have backups, so we're covered for disasters, right?' Answer using: RPO, RTO, restore drill, off-node, source of truth." revealLabel="Compare with a model answer">
+*Model answer:* Backups set our **RPO** (15 minutes for notes now), but only if they restore, so we run a **restore drill** and check the data, not just the file. They must be **off-node**: until today, every volume and its only copy shared one disk. **RTO** is mostly not the restore (seconds here) but getting a node, a database and the platform back, which we've never timed end to end. And the **source of truth** for rebuilding, our git server, lived inside the cluster it would rebuild; it now has a mirror outside. So: covered for losing the database's node, not yet for a fast recovery.
+</Think>
+
+Anything look different from what you got (a dump on the same node as the database, a restore with the marker in it, counts that don't match)? **ask**. Your teacher (Claude) can walk the drill with you.
+
+**Next:** S71, game day: break the platform on purpose, run it as an incident, and write the postmortem.
