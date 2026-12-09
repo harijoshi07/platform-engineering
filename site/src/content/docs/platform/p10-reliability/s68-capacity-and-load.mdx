@@ -1,0 +1,419 @@
+---
+title: 'S68 · Capacity and load testing'
+description: "How much traffic notes can take before it stops meeting its objectives, found by a breakpoint test with k6 rather than guessed. Open versus closed load models (and why the lab's own load generator under-reports trouble), what a first test on a busy laptop really measured, requests against limits, and a memory headroom ticket so S65's incident is seen hours ahead."
+sidebar:
+  label: 'S68 · Capacity and load testing'
+  order: 68
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: capacity and load testing · ≈3 h">
+"Will it hold?" is a number, not a feeling. **Win:** you know the request rate at which notes stops meeting its latency objective, what runs out first, and you have a ticket that warns before a node runs short of memory again.
+</Aside>
+
+## Recall
+
+<Think id="pf-s68-recall" prompt="S65's incident started with no deploy and no traffic spike. What ran out, and how long before T+0 could a graph have shown it?" revealLabel="Check">
+Memory on lima-k-w2. It was reading from disk constantly for hours before T+0, so the right graph would have shown it hours ahead. Nothing alerted on it, because nothing measured it against a limit. Capacity is that question asked in advance. (Section 9 finds out which graph was the right one.)
+</Think>
+
+## 1 · Capacity is a number with a condition
+
+"notes can take 200 requests a second" means nothing alone. The useful form is: **at what rate does it stop meeting its objectives** (here: 99.5% succeed, 98% within 250 ms), on what hardware, with what data. Below that rate you have headroom; above it, users pay.
+
+From the SRE book's [Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/):
+
+> "Load test components until they break. As load increases, a component typically handles requests successfully until it reaches a point at which it can’t handle more requests. At this point, the component should ideally start serving errors or degraded results in response to additional load, but not significantly reduce the rate at which it successfully handles requests."
+
+Two things to find, then: where the break is, and how it breaks (gracefully, with a few errors and the good rate held, or by collapsing).
+
+## 2 · Open and closed load
+
+There are two ways to generate load, and they answer different questions. From k6's [Open and closed models](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/):
+
+> "In short, in the closed model, VU iterations start only when the last iteration finishes. In the open model, on the other hand, VUs arrive independently of iteration completion."
+
+> "In some testing literature, this problem is known as coordinated omission. In other words, when the target system is stressed and starts to respond more slowly, a closed model load test will wait, resulting in increased iteration durations and a tapering off of the arrival rate of new VU iterations."
+
+The lab's own load generator (the busybox loop in namespace `load` since S56) is closed: request, wait, sleep 0.2 s, repeat. When notes slowed down in S65, it sent fewer requests, so fewer failed. Real users are closer to open: they don't wait for each other.
+
+<Quiz
+  question="A closed-loop load generator hits a service that slows from 20 ms to 2 s per request. What happens to its request rate?"
+  options={[
+    'It drops sharply, so the test under-reports the damage done',
+    'It holds steady, since the generator sends on a fixed schedule',
+    'It rises, because the generator retries the slow requests again',
+  ]}
+  answer={0}
+>
+Each loop waits for its answer before sending the next, so a 100× slower answer means far fewer requests. The test quietly stops pushing exactly when it matters: coordinated omission.
+</Quiz>
+
+## 3 · Kinds of test
+
+k6's [load test types](https://grafana.com/docs/k6/latest/testing-guides/test-types/), in the order to run them:
+
+| Type | What it checks |
+|---|---|
+| smoke | "Smoke tests validate that your script works and that the system performs adequately under minimal load." |
+| average load | normal traffic, normal results |
+| stress | above-normal traffic |
+| soak | "Soak tests assess the reliability and performance of your system over extended periods." |
+| spike | "sudden, short, and massive increases in activity" |
+| breakpoint | "Breakpoint tests gradually increase load to identify the capacity limits of the system." |
+
+Today: a smoke test, then a breakpoint test.
+
+## 4 · Smoke first
+
+k6 runs on k-cp and sends to Traefik's NodePort on a worker, so the load crosses the same gateway users do. Two requests a second for 20 seconds, open model:
+
+```js
+// smoke.js: does the script work, and is notes fine at a trickle?
+import http from 'k6/http';
+import { check } from 'k6';
+
+const TARGET = __ENV.TARGET || 'http://192.168.104.3:31080';   // Traefik's NodePort on a worker
+
+export const options = {
+  scenarios: {
+    smoke: { executor: 'constant-arrival-rate', rate: 2, timeUnit: '1s', duration: '20s', preAllocatedVUs: 2 },
+  },
+};
+
+export default function () {
+  const res = http.get(`${TARGET}/api/notes/${Math.floor(Math.random() * 32768)}`,
+    { headers: { Host: 'notes.lab.test' }, timeout: '5s' });
+  check(res, { 'status 200': (r) => r.status === 200 });
+}
+```
+
+```
+$ k6 run smoke.js 2>&1 | grep -E 'checks|http_req_duration|http_req_failed|http_reqs|iterations' | grep -v expected_response
+              * smoke: 2.00 iterations/s for 20s (maxVUs: 2, gracefulStop: 30s)
+    checks_total.......: 41      2.048702/s
+    checks_succeeded...: 100.00% 41 out of 41
+    checks_failed......: 0.00%   0 out of 41
+    http_req_duration..............: avg=17.61ms min=8.17ms med=17.29ms max=33.07ms p(90)=24.24ms p(95)=26.36ms
+    http_req_failed................: 0.00%  0 out of 41
+    http_reqs......................: 41     2.048702/s
+    iterations.....................: 41     2.048702/s
+```
+
+(k6's once-a-second progress lines are cut.) The script works and notes answers. Now the real test.
+
+## 5 · The breakpoint test
+
+Steps of 10, 25, 50, 100, 200, 400 and 800 requests a second, each held for 2 minutes so Prometheus' 1-minute rates settle. k6 stops by itself once 5% fail or the 99th percentile passes 2 s.
+
+```js
+// breakpoint.js: raise the arrival rate step by step until notes breaks.
+// Open model: k6 starts requests on schedule whether or not earlier ones have finished.
+import http from 'k6/http';
+import { check } from 'k6';
+
+const TARGET = __ENV.TARGET || 'http://192.168.104.3:31080';
+const STEPS = [10, 25, 50, 100, 200, 400, 800];          // requests per second
+const stages = STEPS.flatMap((rps) => [
+  { target: rps, duration: '10s' },                      // ramp to the step
+  { target: rps, duration: '110s' },                     // hold it, so 1-minute rates settle
+]);
+
+export const options = {
+  scenarios: {
+    breakpoint: { executor: 'ramping-arrival-rate', startRate: 10, timeUnit: '1s',
+                  preAllocatedVUs: 50, maxVUs: 1000, stages },
+  },
+  thresholds: {
+    // stop the test, don't just report: past this point we've learned what we came for
+    http_req_failed: [{ threshold: 'rate<0.05', abortOnFail: true, delayAbortEval: '20s' }],
+    http_req_duration: [{ threshold: 'p(99)<2000', abortOnFail: true, delayAbortEval: '20s' }],
+  },
+};
+
+export default function () {
+  const res = http.get(`${TARGET}/api/notes/${Math.floor(Math.random() * 32768)}`,
+    { headers: { Host: 'notes.lab.test' }, timeout: '5s' });
+  check(res, { 'status 200': (r) => r.status === 200 });
+}
+```
+
+While it ran, a sampler printed what notes, Traefik and both workers looked like every 30 seconds (`fail` and `slow` are the shares of requests failing and over 250 ms; `cpu` is the share of each worker's CPU in use; `psi` is CPU pressure, the share of time something was waiting for a CPU; the last two columns are CPU cores used by notes and Traefik):
+
+```
+$ cat steps.out
+     t notes/s    fail    slow   p99ms  gw_p99   cpu_w1/w2   psi_w1/w2  notes traefik
+   +0s     7.9   0.000   0.008      45     100  0.06/0.10   0.04/0.07    0.01    0.02
+  +31s    10.3   0.000   0.009      35     339  0.06/0.09   0.04/0.07    0.01    0.02
+  +62s    14.6   0.000   0.012     296     544  0.06/0.09   0.04/0.06    0.01    0.02
+  +92s    14.5   0.000   0.008      31     100  0.05/0.09   0.04/0.06    0.01    0.02
+ +123s    14.5   0.000   0.012     296     403  0.07/0.10   0.04/0.07    0.01    0.02
+ +154s    22.7   0.000   0.012     287     368  0.07/0.11   0.04/0.08    0.02    0.03
+ +184s    29.5   0.000   0.011     279     349  0.06/0.10   0.04/0.07    0.02    0.04
+ +215s    29.5   0.000   0.011     279     354  0.06/0.10   0.04/0.07    0.02    0.03
+ +246s    29.4   0.000   0.016     343     590  0.07/0.11   0.05/0.08    0.02    0.04
+ +277s    43.3   0.000   0.011     269     428  0.06/0.10   0.04/0.07    0.03    0.04
+ +307s    54.7   0.000   0.010      44     357  0.06/0.10   0.04/0.07    0.03    0.05
+ +338s    54.5   0.000   0.011     274     410  0.08/0.13   0.05/0.09    0.04    0.05
+ +369s    54.5   0.000   0.011     274     386  0.08/0.14   0.06/0.10    0.04    0.06
+ +400s    81.5   0.000   0.011     266     409  0.04/0.08   0.04/0.07    0.04    0.06
+ +431s   104.8   0.000   0.010      49     100  0.05/0.10   0.05/0.08    0.05    0.06
+ +461s   104.8   0.000   0.011     265     352  0.04/0.08   0.04/0.07    0.05    0.06
+ +492s   104.7   0.000   0.012     291     451  0.08/0.14   0.06/0.10    0.05    0.08
+ +522s   174.2   0.000   0.009      83     336  0.11/0.20   0.09/0.14    0.09    0.11
+ +553s   204.6   0.000   0.011     273     411  0.10/0.20   0.09/0.14    0.09    0.12
+ +583s   204.6   0.000   0.012     285     386  0.07/0.15   0.07/0.11    0.08    0.10
+ +614s   241.1   0.000   0.011     280     409  0.10/0.18   0.09/0.14    0.12    0.14
+ +645s   374.0   0.000   0.012     289     461  0.19/0.32   0.15/0.25    0.16    0.19
+ +676s   404.3   0.000   0.011     271     336  0.10/0.25   0.10/0.17    0.14    0.18
+ +707s   404.1   0.000   0.010     255     332  0.21/0.37   0.16/0.27    0.17    0.21
+ +738s   473.9   0.000   0.013     308     538  0.23/0.41   0.18/0.30    0.18    0.24
+ +769s   734.7   0.000   0.014     321     562  0.28/0.47   0.21/0.35    0.22    0.28
+ +800s   805.0   0.000   0.010     250     351  0.26/0.48   0.18/0.31    0.22    0.28
+ +831s   790.6   0.000   0.048     755     988  0.32/0.56   0.24/0.43    0.24    0.32
+ +861s   562.0   0.000   0.060     826    1046  0.15/0.31   0.11/0.21    0.18    0.23
+=====breakpoint
+$ k6 run breakpoint.js > k6.out 2>&1; echo exit=$?
+exit=0
+$ grep -E 'thresholds|http_req_duration|http_req_failed|http_reqs|dropped_iterations|vus_max|checks|level=error|aborted|interrupted' k6.out | grep -v expected_response | head -20
+running (00m01.0s), 0000/0050 VUs, 9 complete and 0 interrupted iterations
+$ grep -E "level=warning|✓|✗|http_req_duration|http_req_failed|http_reqs|dropped_iterations|vus_max" k6.out | grep -v expected_response | sed -E "s/ Consider not using.*//"
+time="2026-12-08T14:54:29Z" level=warning msg="The test has generated metrics with 100015 unique time series, which is higher than the suggested limit of 100000 and could cause high memory usage.
+time="2026-12-08T14:57:10Z" level=warning msg="The test has generated metrics with 200005 unique time series, which is higher than the suggested limit of 100000 and could cause high memory usage.
+    http_req_duration
+    ✓ 'p(99)<2000' p(99)=325.79ms
+    http_req_failed
+    ✓ 'rate<0.05' rate=0.00%
+    ✓ status 200
+    http_req_duration..............: avg=29.16ms min=30.95µs med=15.91ms max=1.55s p(90)=26.12ms p(95)=76.2ms 
+    http_req_failed................: 0.00%  0 out of 185004
+    http_reqs......................: 185004 220.437392/s
+    dropped_iterations.............: 1245   1.483452/s
+    vus_max........................: 367    min=50          max=367
+breakpoint ✓ [ 100% ] 0000/0367 VUs  14m0s  800.00 iters/s
+```
+
+Read it top down. Up to 400 requests a second, nothing moves: no failures, about 1% slow (the 1% of lookups that are slow on purpose, which also holds the 99th percentile near 300 ms), and both workers mostly idle. In the 800 step, the last rows, 4.8% and then 6% of requests are slow, and the latency objective allows 2%. notes broke its promise, and k6 never stopped: its thresholds (5% failing, a 2-second 99th percentile) were far looser than the objective, so the test "passed". Write a test's thresholds from the objective, not from what feels broken.
+
+Two more lines in k6's summary. `dropped_iterations: 1245`: requests k6 should have started on schedule and couldn't, so near the top the generator itself was short. And the warning about 200,000 time series: every URL had a different note id, and k6 keeps a series per URL, in memory.
+
+## 6 · Finding the knee
+
+The coarse run says "somewhere between 400 and 800". A second run with smaller steps there. One change besides the steps: every URL gets the same `name` tag, so k6 keeps one time series instead of one per note id (the warning above):
+
+```js
+// knee.js: the breakpoint run found the break between 400 and 800 requests/s. Smaller steps there.
+// All URLs share one name tag, so k6 keeps one time series, not one per note id.
+import http from 'k6/http';
+import { check } from 'k6';
+
+const TARGET = __ENV.TARGET || 'http://192.168.104.3:31080';
+const STEPS = [400, 500, 600, 700, 800, 900];
+const stages = STEPS.flatMap((rps) => [{ target: rps, duration: '10s' }, { target: rps, duration: '110s' }]);
+
+export const options = {
+  scenarios: {
+    knee: { executor: 'ramping-arrival-rate', startRate: 400, timeUnit: '1s',
+            preAllocatedVUs: 200, maxVUs: 1000, stages },
+  },
+  thresholds: {
+    http_req_failed: [{ threshold: 'rate<0.05', abortOnFail: true, delayAbortEval: '20s' }],
+    http_req_duration: [{ threshold: 'p(99)<2000', abortOnFail: true, delayAbortEval: '20s' }],
+  },
+};
+
+export default function () {
+  const res = http.get(`${TARGET}/api/notes/${Math.floor(Math.random() * 32768)}`,
+    { headers: { Host: 'notes.lab.test' }, timeout: '5s', tags: { name: '/api/notes/{id}' } });
+  check(res, { 'status 200': (r) => r.status === 200 });
+}
+```
+
+```
+$ k6 run knee.js > k6b.out 2>&1; echo exit=$?
+exit=99
+$ grep -E "✓|✗|http_req_duration|http_req_failed|http_reqs|dropped_iterations|vus_max|level=(error|warning)" k6b.out | grep -v expected_response
+time="2026-12-08T15:10:10Z" level=warning msg="Insufficient VUs, reached 1000 active VUs and cannot initialize more" executor=ramping-arrival-rate scenario=knee
+    http_req_duration
+    ✗ 'p(99)<2000' p(99)=2.04s
+    http_req_failed
+    ✓ 'rate<0.05' rate=0.00%
+    ✓ status 200
+    http_req_duration..............: avg=77.87ms min=24.42µs med=17.99ms max=4.65s p(90)=60.28ms p(95)=235.93ms
+    http_req_failed................: 0.00%  0 out of 218313
+    http_reqs......................: 218313 517.250835/s
+    dropped_iterations.............: 2684   6.359224/s
+    vus_max........................: 1000   min=200         max=1000
+knee ✗ [  59% ] 0230/1000 VUs  07m02.1s/12m0s  700.00 iters/s
+time="2026-12-08T15:10:14Z" level=error msg="thresholds on metrics 'http_req_duration' were crossed; at least one has abortOnFail enabled, stopping test prematurely"
+$ cat steps2.out
+     t notes/s    fail    slow   p99ms  gw_p99   cpu_w1/w2   psi_w1/w2  notes traefik
+   +0s     4.5   0.000   0.015     333     474  0.04/0.06   0.03/0.05    0.00    0.02
+  +31s   197.3   0.000   0.010     248     296  0.10/0.20   0.09/0.15    0.08    0.11
+  +62s   404.6   0.000   0.010     247     602  0.18/0.35   0.15/0.26    0.16    0.22
+  +93s   404.3   0.000   0.015     333     603  0.21/0.39   0.17/0.29    0.18    0.22
+ +124s   404.5   0.000   0.010     258     267  0.11/0.26   0.11/0.18    0.13    0.16
+ +155s   440.8   0.000   0.010     259     295  0.14/0.30   0.12/0.20    0.14    0.18
+ +186s   504.5   0.000   0.010     254     274  0.12/0.28   0.10/0.19    0.14    0.18
+ +216s   504.3   0.000   0.010     250     223  0.11/0.28   0.10/0.18    0.14    0.18
+ +247s   505.8   0.000   0.010     244     292  0.18/0.35   0.14/0.25    0.20    0.24
+ +279s   573.3   0.000   0.010     255     301  0.36/0.60   0.27/0.46    0.30    0.36
+ +311s   604.0   0.000   0.011     275     371  0.40/0.64   0.30/0.50    0.31    0.40
+ +343s   604.4   0.000   0.012     291     459  0.40/0.66   0.30/0.52    0.31    0.40
+ +375s   607.9   0.000   0.022     394     855  0.47/0.77   0.35/0.63    0.32    0.42
+ +408s   672.1   0.000   0.016     344    1074  0.48/0.76   0.37/0.62    0.33    0.46
+ +441s   466.2   0.030   0.371    1000    4759  0.48/0.82   0.38/0.66    0.24    0.37
+```
+
+Up to 500 a second, notes is as comfortable as at 4: 1% slow, no failures. At 600 it's on the edge: slow goes 1.1%, 1.2%, then 2.2%, past the objective's 2%, and CPU pressure on lima-k-w2 (the node with the database and the monitoring) reaches 0.5: half the time, something there is waiting for a CPU. At 700 it falls over: 37% slow, 3% failing, the gateway's 99th percentile near 5 seconds, and k6 runs out of workers and aborts.
+
+So notes' capacity in this lab is about **500 requests a second within its objective**, 600 is the edge, and CPU on the database's node runs out first. One caveat, measured on the laptop at the same time: its load rose from 11 to 33 over the last two steps. At the very top, the machine running every VM and k6 was saturated too, so 700 is the lab's limit as much as notes'.
+
+<Think id="pf-s68-knee" prompt="At 700 requests a second, k6 said 'Insufficient VUs, reached 1000 active VUs'. Using Little's law (requests in flight = arrival rate × time each one takes), explain why a load generator runs out of workers exactly when the system slows down." revealLabel="Check">
+In an open model, k6 needs one VU per request in flight. At 700 a second and 20 ms each, that's 14 VUs. When responses slow to 1.4 s, it's 700 × 1.4 ≈ 1,000: the cap. Past that, k6 can't start requests on schedule and drops them, which quietly turns the open model back into a closed one. Set maxVUs from the slowest latency you want to measure, and watch `dropped_iterations`: a load test whose generator is saturated is measuring itself.
+</Think>
+
+## 7 · The first two runs measured my laptop
+
+The runs above are the third and fourth. The first two broke at the very first step, 10 requests a second. The sampler from each:
+
+```
+# the first run
+     t notes/s    fail    slow   p99ms  gw_p99   cpu_w1/w2   psi_w1/w2  notes traefik
+  +14s     4.6   0.047   0.086    1000    5000  0.32/0.40   0.30/0.12    0.03    0.11
+  +51s     6.4   0.238   0.409    1000    5000  0.64/0.82   0.53/0.75    0.03    0.14
+# the second run
+     t notes/s    fail    slow   p99ms  gw_p99   cpu_w1/w2   psi_w1/w2  notes traefik
+   +0s     5.2   0.000   0.004      25      99  0.03/0.06   0.03/0.06    0.00    0.02
+  +30s    10.9   0.000   0.004      25      99  0.03/0.07   0.03/0.06    0.01    0.02
+  +63s    14.4   0.000   0.008     207     262  0.10/0.10   0.09/0.15    0.01    0.04
+ +107s    10.3   0.041   0.164    1000    5000  0.50/0.55   0.11/0.16    0.04    0.12
+```
+
+Same script, same cluster, and up to a quarter of requests failing at a load the later runs handled 60 times over. A trace from the second run, printed during the investigation (the slowest traces from that minute took 15 to 21 seconds):
+
+```
+$ python3 ~/s61/tree.py /tmp/trace.json
+  start     took  span
+    0.0  15846.2  traefik: GET  [23431b0a135f27e7]
+  112.6  13657.4    traefik: ReverseProxy  [a866a14183963c06]  ERROR
+  255.7    341.7      notes: GET /api/notes/{id}  [60c49028e55dd466]
+  255.7    308.1        notes: pool.acquire  [1cd3e0c4b046ed1e]
+  564.1      0.6        notes: SELECT  [a05f35d4e7085a02]
+  564.7     32.3        notes: render  [b332c9adc7e63d02]
+```
+
+notes answered in 342 ms. Traefik's call to it took 13.7 seconds and failed. The time was lost between them, and its shape is a clue: TCP retransmits a lost packet after about 1 second, then 2, 4, 8, so a request that loses packets repeatedly waits 1 + 2 + 4 + 8 ≈ 15 seconds. Packets between the VMs were being lost.
+
+All the VMs share one laptop, and their network between each other is a program on it (Lima's `user-v2` network). During the first run the laptop was busy with other work; during the second, its load rose from 2 to 7 while the test ran. Afterwards, the same 10 requests a second for 150 seconds, on a quiet laptop: no failures, a 99th percentile of 312 ms (the 1% of lookups that are slow on purpose), no retransmissions.
+
+The lesson isn't about laptops. **A load test measures the system plus everything it shares**: the host, the network, the load generator. Note what else was running, repeat a result before believing it, and when one run disagrees with the others, find out why before you average it in.
+
+## 8 · Requests, limits, and what the scheduler counts
+
+Capacity isn't only request rate. The scheduler places pods by their **requests**; it never looks at limits or actual use. What the two workers have promised:
+
+```
+$ kubectl describe nodes | grep -A8 "Allocated resources" | grep -E "memory|cpu"
+  cpu                570m (28%)   0 (0%)
+  memory             568Mi (17%)  906Mi (27%)
+  cpu                1105m (55%)   0 (0%)
+  memory             1584Mi (48%)  4106Mi (124%)
+```
+
+The first pair is lima-k-w1, the second lima-k-w2. On lima-k-w2, requests are 48% of memory, so the scheduler thinks there's plenty of room, while the limits add up to 124%: if every pod used what it's allowed, the node would run out. On lima-k-w1, 15 of 24 pods request no memory at all, so the scheduler counts them as free. That's how S65's node filled up with nobody's permission: every pod was within its rules.
+
+From the [Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/):
+
+> "The scheduler ensures that, for each resource type, the sum of the resource requests of the scheduled containers is less than the capacity of the node."
+
+Honest requests (close to what a pod really uses) make the scheduler's picture true. Limits well above requests are a bet that not everyone needs their maximum at once.
+
+## 9 · A ticket before the next S65
+
+S67's postmortem, action 1: a ticket when any node's available memory stays under 15% for 15 minutes. A ticket, not a page: it gives hours of warning, so it can wait for working hours. Before shipping a rule written from memory, check that it would have caught the incident it's for. Prometheus still has S65's data, so ask it about the 90 minutes before T0:
+
+```
+# T0 = S65's first symptom; each query looks at the 90 minutes before it
+$ pqt 'min_over_time((node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)[90m:1m])'
+lima-k-w1	0.44
+lima-k-w2	0.178
+$ pqt 'count_over_time((node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.15)[90m:1m])'
+$ pqt 'quantile_over_time(0.5, rate(node_vmstat_pgmajfault[5m])[90m:1m])'
+lima-k-w1	0.07
+lima-k-w2	157.103
+$ pqt 'count_over_time((rate(node_vmstat_pgmajfault[30m]) > 50)[90m:1m])'
+lima-k-w2	86
+```
+
+The 15% rule would never have fired: lima-k-w2's lowest point was 17.8% available (the second query found no minute under 15%, so it printed nothing). Yet the node was thrashing. The kernel's own definition of the number explains why ([proc.rst](https://docs.kernel.org/filesystems/proc.html)):
+
+> "An estimate of how much memory is available for starting new applications, without swapping. Calculated from MemFree, SReclaimable, the size of the file LRU lists, and the low watermarks in each zone."
+
+"The file LRU lists" are the page cache: copies of files in memory, which the kernel can drop when it needs room, so they count as available. But some of those files are in constant use (programs, Prometheus' and Loki's data files). Drop them and they're read straight back from disk: a **major page fault**. lima-k-w2 was doing that 157 times a second (median) while lima-k-w1 did almost none, so major faults are the symptom to alert on. The rule uses a 30-minute rate so that a burst at boot, while programs load for the first time, doesn't count.
+
+```yaml
+# capacity.yaml: warnings with hours of lead time. Tickets, not pages.
+groups:
+  - name: capacity
+    rules:
+      - alert: NodeMemoryThrashing         # what S65's node did for hours before it failed
+        expr: rate(node_vmstat_pgmajfault[30m]) > 50
+        for: 15m
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $labels.node }} reads {{ $value | humanize }} pages/s back from disk: it is short of memory."
+          description: "Major page faults: memory the node had to drop and read again. Next: kubectl top pods -A --sort-by=memory, compare with requests, add memory or move work (S65, S68)."
+      - alert: NodeMemoryLow               # the slow-leak backstop; S65 never went below 17.8%
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.15
+        for: 15m
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $labels.node }} has {{ $value | humanizePercentage }} of its memory available."
+```
+
+The same way S66 loaded rules (run from the S68 directory; `slo/out` and `meta.yaml` are S66's):
+
+```
+=====apply
+$ kubectl -n monitoring create configmap prometheus-rules --from-file=../../s66/slo/out/ --from-file=../../s66/meta.yaml --from-file=capacity.yaml --dry-run=client -o yaml | kubectl apply -f -
+configmap/prometheus-rules configured
+# the file reached the pod after 62s
+$ kubectl -n monitoring exec deploy/prometheus -- wget -qO- --post-data= localhost:9090/-/reload && echo reloaded
+reloaded
+# a minute later
+$ kubectl -n monitoring exec deploy/prometheus -- wget -qO- localhost:9090/api/v1/rules | jq -r '.data.groups[] | select(.name == "capacity") | .rules[] | [.name, .health, .state] | @tsv'
+NodeMemoryThrashing	ok	inactive
+NodeMemoryLow	ok	inactive
+$ pq 'rate(node_vmstat_pgmajfault[30m])'
+lima-k-w2	9.022
+lima-k-w1	1.461
+$ pq 'node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes'
+lima-k-w2	0.477
+lima-k-w1	0.625
+```
+
+Both are healthy and quiet: after the resize to 3.5 GiB, lima-k-w2 faults about 9 pages a second and has 48% available. The postmortem's action said 15%, and the data said that was the wrong signal. Write that back on S67's issue #33 (`$B` holds the comment: the backtest, and the two rules), then close it: an action item is a hypothesis until it's tested.
+
+```
+$ api ana POST /repos/lab/platform/issues/33/comments "$(jq -n --arg b "$B" '{body: $b}')" | jq -r '.id | type' && api ana PATCH /repos/lab/platform/issues/33 '{"state":"closed"}' | jq -r '"#\(.number) \(.state): \(.title)"'
+number
+#33 closed: Ticket when a node is short of memory for 15 minutes
+```
+
+<Think id="pf-s68-headroom" prompt="Today's normal traffic is about 4 requests a second. Using your breakpoint result, how much headroom does notes have? Name two changes that would raise its capacity and one that would only make it look higher." revealLabel="Compare with mine">
+About 500 a second against 4.4 today: over 100 times. That says more about the lab's traffic than about notes. Changes that raise capacity: more CPU for the database's node, or the database on a node of its own so notes, Traefik and Prometheus don't compete with it; and a cache in front of the lookups. More notes replicas help only until the database is the limit, and here it already is. One that only makes it look higher: a closed-loop load generator. It slows down when notes does, so it never pushes hard enough to see the break; S56's load generator would report "fine" at any load. Looser test thresholds do the same, as the coarse run showed.
+</Think>
+
+## Teach-back
+
+<Think id="pf-s68-teachback" prompt="Your manager asks: 'Can notes handle the launch next week?' Answer using: breakpoint, objective, open model, headroom, requests." revealLabel="Compare with a model answer">
+*Model answer:* We ran a **breakpoint** test: an **open-model** load that keeps sending at a set rate whether or not notes keeps up, so slowness can't hide by slowing the test down. notes keeps its latency **objective** up to the rate where it broke, on today's hardware, which gives us the **headroom** over normal traffic. If launch traffic is expected below that with a margin, yes; if not, we add replicas or capacity first and test again. And the cluster must have room for them: pods' memory **requests** are what the scheduler counts, and some of ours are missing, so the nodes look emptier than they are.
+</Think>
+
+Anything look different from what you got (a break at a very low rate, numbers that change a lot between runs, k6 dropping iterations)? **ask**. Your teacher (Claude) can read the trace with you and find what ran out.
+
+**Next:** S69, failure modes: timeouts, retries, circuit breakers and bulkheads, measured.
