@@ -284,7 +284,7 @@ $ pq 'sum(increase(notes_http_requests_total{code=~"5.."}[7m])) / (0.005 * sum(r
 ```markdown
 # Postmortem: notes failed every request after a Postgres setting changed
 
-Status: reviewed · Incident: incidents/2026-12-08-notes-search-path.md · Severity: SEV-2
+Status: reviewed · Incident: incidents/2026-12-08-notes-search-path.md · Severity: SEV-1 (declared SEV-2 during the incident; by the scale, every request failing is SEV-1)
 Author: Claude (responder) · Blameless: the change and the review process are the subject, not the people
 
 ## Summary
@@ -362,6 +362,8 @@ $ api ana GET '/repos/lab/platform/issues?labels=postmortem&state=open&type=issu
 $ ship pm-notes-search-path 'postmortem: notes failed every request after a Postgres setting changed'
 #44 merged: postmortem: notes failed every request after a Postgres setting changed
 ```
+
+The severity line was corrected a day later, by its own pull request (#46): I'd declared SEV-2, and S65's scale says SEV-1. A postmortem is the place to fix the record, openly.
 
 The three factors that matter are all before the page: nothing tested notes after the sync, the reviewer wasn't an owner, and production took the change in 2 seconds. The response was fine; the system let a one-line change reach every user unchecked. Those action items are the next sessions' work as much as this one's: S68 measures what notes can take, S69 changes what happens when a dependency breaks.
 

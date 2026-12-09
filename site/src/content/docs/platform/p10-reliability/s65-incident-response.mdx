@@ -485,6 +485,8 @@ synced by hand under a freeze; no data lost. web and the rest of the platform we
 
 **Two more things worth noticing.** Users were failing for almost 5 minutes before the page, and the change took 2 seconds to reach production: no human saw it between merge and sync. And the page resolved at T+9m58s, 9 minutes after the fix: the 5-minute window needed 5 minutes to clear, then Alertmanager sends a resolved notification on the group's next 5-minute tick. "Resolved" in the pager is not "resolved" for users; the test requests at T+1m02s were.
 
+And the severity was wrong. Section 2's scale says SEV-1 when "over half of requests" are bad, and notes was failing all of them; I declared SEV-2 from memory instead of reading the table. With one responder it changed nothing, but SEV-1 means updates every 10 minutes and more people, and that's the decision the table exists to take out of a stressed head.
+
 No status update went out. With one responder and a fix in a minute it felt unnecessary, and it's the first follow-up I'd hold someone else to: declaring means telling people, even if the next update says "fixed".
 
 ## Teach-back
