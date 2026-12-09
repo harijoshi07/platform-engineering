@@ -1,0 +1,388 @@
+---
+title: 'S67 · Postmortems'
+description: "What a postmortem is for, when to write one, and how to keep it blameless. Contributing factors instead of a single root cause, a trigger instead of a culprit, and action items that are specific, owned and tracked until done. Worked example: the full postmortem of the lab's real incident from S65, with its follow-ups filed as issues."
+sidebar:
+  label: 'S67 · Postmortems'
+  order: 67
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: postmortems · ≈2.5 h">
+An incident is expensive. A postmortem is how you get something back for it. **Win:** the lab's real incident has a postmortem in the repo, its action items are issues with owners, and you've written one for your S65 mock.
+</Aside>
+
+## Recall
+
+<Think id="pf-s67-recall" prompt="S65 and S66: list everything that went wrong in the lab's real incident, from memory. Then sort your list: which were things people did, and which were things about the system?" revealLabel="Check">
+Things people did: no one declared an incident; one responder held every role; pods were moved, which moved the shortage; a stale clone was trusted. Things about the system: workers too small for what ran on them, with no swap and no headroom alarm; Prometheus and Alertmanager on the node that failed; automated sync stayed on during the incident; a scheduled drill could change production with nobody watching; nothing outside the cluster watched the alerting path. Look at the first list again: every item there was made easy, or invisible, by something in the second. That's the point of this session.
+</Think>
+
+## 1 · What a postmortem is for
+
+From the SRE book's [Postmortem Culture](https://sre.google/sre-book/postmortem-culture/):
+
+> "A postmortem is a written record of an incident, its impact, the actions taken to mitigate or resolve it, the root cause(s), and the follow-up actions to prevent the incident from recurring."
+
+> "The primary goals of writing a postmortem are to ensure that the incident is documented, that all contributing root cause(s) are well understood, and, especially, that effective preventive actions are put in place to reduce the likelihood and/or impact of recurrence."
+
+**When.** Decide the triggers before the incident, so nobody argues afterwards. The book's list: "User-visible downtime or degradation beyond a certain threshold", "Data loss of any kind", "On-call engineer intervention (release rollback, rerouting of traffic, etc.)", "A resolution time above some threshold", "A monitoring failure (which usually implies manual incident discovery)". PagerDuty's rule is shorter: "For every major incident (SEV-2/1), we need to follow up with a postmortem." ([Postmortem process](https://docs.pagerduty.com/ops-guides/incident-response-guide/postmortem-process)), with the review meeting "within 3 calendar days for a SEV-1 and 5 business days for a SEV-2."
+
+The lab's incident hit four of the five triggers. Only data loss didn't happen.
+
+## 2 · Blameless
+
+> "For a postmortem to be truly blameless, it must focus on identifying the contributing causes of the incident without indicting any individual or team for bad or inappropriate behavior."
+
+> "Writing a postmortem is not punishment—it is a learning opportunity for the entire company."
+
+Blameless isn't about being kind. It's practical: if writing down what you did gets you blamed, people stop writing down what they did, and the next postmortem is missing the part you most needed. The question changes from "who did this?" to "what made this the reasonable thing to do at the time?"
+
+The [SRE workbook](https://sre.google/workbook/postmortem-culture/) shows a bad postmortem whose root cause line reads:
+
+> "Root cause: dylanfour@ ignored the automation setup and ran the cluster turnup logic manually, which triggered an existing bug."
+
+and puts it plainly: "Blameful language stifles collaboration between teams."
+
+<Quiz
+  question="Which line from a draft postmortem is blameless?"
+  options={[
+    'The on-call engineer failed to check the clone before acting',
+    'The responder relied on a clone that had silently failed to fetch',
+    'Better care when checking git would have avoided the confusion',
+  ]}
+  answer={1}
+>
+It says what happened and why it was easy to happen (the fetch failed silently), which points at a fix (make the failure loud). The other two point at a person and lead to "be more careful", which isn't an action anyone can track.
+</Quiz>
+
+## 3 · Contributing factors, and a trigger
+
+"Root cause" in the singular suggests one thing to fix. Real incidents almost always have several conditions that each had to be true, plus one event that set it off. The workbook separates them: "Identifying the root causes and trigger is one of the most important reasons to write a postmortem." And the SRE book's monitoring chapter, on what a root cause is:
+
+> "A given incident might have multiple root causes: for example, perhaps it was caused by a combination of insufficient process automation, software that crashed on bogus input, and insufficient testing of the script used to generate the configuration."
+
+So a postmortem lists:
+
+- **Contributing factors** (the book's root causes): conditions that made the incident possible or worse. Usually several. Each one gets at least one action item.
+- **Trigger**: the event that turned those conditions into an incident. Often ordinary (a deploy, a traffic spike, a cron job). Fixing only the trigger leaves the trap set for the next one.
+
+A useful test for each factor: **if this had been different, would the incident have been prevented, shorter, or smaller?** If none of those, it's background, not a factor.
+
+<Quiz
+  question="A disk filled up because log rotation was misconfigured six months ago; it filled tonight because traffic doubled. What was the trigger?"
+  options={[
+    'The log rotation that was misconfigured six months ago',
+    'The doubling of traffic that filled the disk tonight',
+    'The lack of an alert on disk space for that machine',
+  ]}
+  answer={1}
+>
+The traffic was the trigger; the rotation and the missing alert are contributing factors. Fixing the trigger (limiting traffic) would be the wrong fix.
+</Quiz>
+
+## 4 · Action items that get done
+
+The workbook's critique of the bad postmortem's action items:
+
+> "The first two action items in the list use ambiguous phrases like “Improve” and “Make better.” These terms are vague and open to interpretation."
+
+> "All of the action items have been tagged with an equal priority."
+
+and "Only one action item was assigned a tracking bug." An action item that will actually happen has:
+
+| Part | Bad | Good |
+|---|---|---|
+| a verb you can check | "improve alerting" | "route the Watchdog alert to a receiver outside the cluster" |
+| a type | (none) | **prevent** (stops it happening), **mitigate** (makes it smaller or shorter), **detect** (finds it sooner) |
+| a priority | all P2 | one or two P1s; the rest honest |
+| an owner | "the team" | one person |
+| a tracking issue | none | an issue, labelled, linked from the postmortem |
+| a date to check | none | reviewed in a weekly meeting until closed |
+
+And the book's last word on it: "An unreviewed postmortem might as well never have existed."
+
+## 5 · Worked example: the lab's incident
+
+Here's the postmortem for the incident from S65, written the way this session describes. Read it as the template, too.
+
+```markdown
+# Postmortem: notes unavailable after a worker ran out of memory
+
+Status: final · Severity: SEV-1 (in hindsight; not declared at the time) · Owner: ana · Reviewed: chihiro
+
+## Summary
+
+A worker node (lima-k-w2) ran out of memory under normal load. Everything on it slowed to a
+crawl, including notes' database, Gitea, Prometheus and Alertmanager. notes failed or timed out
+for most requests for about 70 minutes. The availability page fired 35 minutes in but reached
+the receiver 20 minutes later. During the incident an unattended drill merged a bad release,
+which Argo CD deployed as soon as it recovered, so notes kept failing half its requests after
+the nodes were fixed, until the release was reverted.
+
+## Impact
+
+- 75 minutes from T+0 to the revert at T+73.
+- Successful note lookups through the gateway: 2,857, against 15,037 in the 75 minutes before.
+- Failed: 1,423 with 500 at the gateway; 269 more where the client gave up (499). notes itself
+  counted 1,575 failures: about 3.6% of the month's availability budget (0.5% of ~8.8 million
+  requests). Requests that never reached notes aren't in that number.
+- The load generator waits for each answer, so it sent fewer requests while notes was slow.
+  Users who don't wait would have kept sending, and more of their requests would have failed.
+- No data lost. Gitea (the git server) was unavailable for part of the window.
+
+## Timeline (T0 = first symptom)
+
+| T | Event |
+|---|---|
+| before | lima-k-w2 has under 600 MB available (lima-k-w1: 1.1 GB) and reads from disk constantly |
+| T+0 | lima-k-w2 stops reporting metrics; notes traffic falls from 4.4 to 0.4 req/s; 18–32% failing |
+| T+18 | a scheduled drill script starts (S63's bad-release drill), unattended |
+| T+27 | the drill pushes `FAIL_PCT 50` |
+| T+33 | Argo CD's repo server fails health checks; all apps `Unknown` |
+| T+35:39 | availability page fires in Prometheus |
+| T+36:20 | the drill merges the bad release (PR #21) |
+| T+37:40 | responder moves four monitoring pods to lima-k-w1 |
+| T+40, T+52 | lima-k-w2 `NotReady` twice |
+| T+47 to T+55 | Prometheus stops evaluating rules |
+| T+55:51 | page reaches the receiver |
+| T+60 | lima-k-w1 short of memory too (709 MB available) |
+| T+61:42 | Argo CD recovers and auto-syncs PR #21 |
+| T+65 to T+70 | both workers resized from 2.5 to 3.5 GiB, one at a time |
+| T+72 | nodes healthy; notes still failing 47%, in 0–17 ms |
+| T+73 | Argo CD's revision differs from the responder's clone; PR #21 found |
+| T+73:28 | revert (PR #22) merged and synced; failures stop |
+
+## Trigger
+
+Normal load on lima-k-w2 crossed the point where its memory could no longer hold the working
+set of everything scheduled there.
+
+## Contributing factors
+
+1. **Workers sized without headroom.** 2.5 GiB each, about 1.7 GB used by processes, no swap;
+   nothing alerted on memory available or on major page faults, though lima-k-w2 had been
+   short for hours. *(prevented)*
+2. **Monitoring on the node it monitors.** Prometheus and Alertmanager ran on lima-k-w2, so the
+   page was 20 minutes late and the failing node had no metrics. *(shorter)*
+3. **No check on the alerting path from outside.** Nothing noticed that notifications had
+   stopped. *(shorter)*
+4. **No incident declared, one person in every role.** No one asked "what else is changing?",
+   which would have found the running drill at T+36. *(smaller: the second cause)*
+5. **Automated deploys continued during the incident.** No freeze procedure existed.
+   *(smaller)*
+6. **An unattended job could change production.** The drill ran without checking whether
+   anything was already firing. *(prevented the second cause)*
+7. **A silent failure in tooling.** `git fetch` failed without an error (port-forward down),
+   so the responder's picture of `main` was wrong for ten minutes. *(shorter)*
+8. **The SLI is measured at notes, not at the gateway.** Requests that never reached notes
+   weren't counted, so the error ratio understated the impact. *(detect)*
+
+## What went well
+
+- Once the cause was unclear (T+72), the responder compared running state with git instead of
+  guessing; the 0–17 ms failures ruled out the database.
+- Evidence (events, range queries, receiver log) was saved at T+63, before events expired.
+- Reverting through git restored service 5 seconds after the merge.
+
+## What went poorly
+
+- Moving pods moved the shortage to the other node.
+- The real fix (more memory) came 30 minutes after it was first possible.
+
+## Where we got lucky
+
+- Postgres' data was on a local volume that survived two `NotReady` periods.
+- The control plane (k-cp) had its own memory and stayed up.
+
+## Action items
+
+| # | Action | Type | Priority | Owner | Issue |
+|---|---|---|---|---|---|
+| 1 | Workers at 3.5 GiB (done during the incident); a ticket when any node's available memory is under 15% for 15 minutes | prevent | P1 | ana | #33 |
+| 2 | Route an always-firing Watchdog alert to a checker outside the workers that pages when it stops | detect | P1 | ana | #34 |
+| 3 | A freeze procedure: an Argo CD deny sync window committed to git, in the incident checklist | mitigate | P1 | chihiro | #35 |
+| 4 | Keep Prometheus and Alertmanager off the nodes running the workloads they watch, or run two of each on different nodes | detect | P2 | ana | #36 |
+| 5 | Drill and other scheduled scripts refuse to run while any page is firing | prevent | P2 | chihiro | #37 |
+| 6 | Helper scripts fail loudly when a fetch or API call fails | mitigate | P3 | chihiro | #38 |
+| 7 | An availability SLI measured at the gateway alongside notes' own | detect | P2 | ana | #39 |
+```
+
+<Think id="pf-s67-factors" prompt="Pick one contributing factor from the postmortem and apply the test: if it had been different, would the incident have been prevented, shorter, or smaller?" revealLabel="Check one">
+Monitoring on the failing node: with Prometheus and Alertmanager elsewhere, the page would have arrived at T+35 instead of T+55 (shorter), and lima-k-w2's own metrics would have shown the memory shortage throughout (faster diagnosis, so shorter again). It wouldn't have prevented it. So it's a factor, of the "detect" kind.
+</Think>
+
+### Filing the action items
+
+Each action item becomes an issue in the platform repo, labelled `postmortem`, so "what's still open from our incidents?" is one query:
+
+```
+$ LABEL=$(api platform POST /repos/lab/platform/labels '{"name":"postmortem","color":"#d93f0b","description":"action item from a postmortem"}' | jq -r .id) && echo label postmortem: $LABEL
+label postmortem: 1
+$ api ana GET '/repos/lab/platform/issues?labels=postmortem&state=all&type=issues&limit=20' | jq -r 'sort_by(.number)[] | "#\(.number)  \(.state)\t\(.title)"'
+#33  open	Ticket when a node is short of memory for 15 minutes
+#34  closed	Watchdog alert routed to a checker outside the workers
+#35  open	Incident freeze procedure: Argo CD deny window by PR, in the checklist
+#36  open	Prometheus and Alertmanager off the workload nodes, or two of each
+#37  closed	Scheduled scripts refuse to run while a page is firing
+#38  closed	Helper scripts fail loudly when a fetch or API call fails
+#39  open	Availability SLI measured at the gateway too
+```
+
+The postmortem itself goes into the repo by pull request, next to the code it's about, so it's reviewed like code:
+
+```
+# the first run
+$ git add postmortems/2026-12-08-node-memory.md && git diff --cached --stat; ship pm-node-memory 'postmortem: notes unavailable after a worker ran out of memory'
+ postmortems/2026-12-08-node-memory.md | 99 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 99 insertions(+)
+#32 merged: postmortem: notes unavailable after a worker ran out of memory
+# the second run, after the fix described below
+$ git diff --stat; ship pm-node-memory-links 'postmortem: link each action item to its issue'
+ postmortems/2026-12-08-node-memory.md | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+#40 merged: postmortem: link each action item to its issue
+```
+
+That's not how it went the first time. The tokens the lab's users got in S55 could push code and open pull requests, but Gitea keeps issues behind their own scope, and every issue call was refused: "token does not have at least one of required scope(s), required=[write:issue]". The script didn't check the answers, so it created no issues, filled the postmortem's issue column with nothing, and merged it as #32. The fix was a new token per user with `write:issue` added (stored the same way, never printed), a check in the script that each issue number is a number, and #40 to fill in the links.
+
+And issue #38, "helper scripts fail loudly when a fetch or API call fails", had been closed as done: the shared helpers had been fixed, but this new script hadn't used them that way. An action item that comes back gets reopened, with a comment saying where:
+
+```
+$ api ana POST /repos/lab/platform/issues/38/comments "{\"body\":\"Recurred: issues.sh created no issues (token scope) and merged the postmortem with empty links (#32, fixed in #40). The helpers were fixed; new scripts were not. Reopening: check every API response, everywhere.\"}" | jq -r .id >/dev/null && api ana PATCH /repos/lab/platform/issues/38 "{\"state\":\"open\"}" | jq -r "\"#\\(.number) \\(.state): \\(.title)\""
+#38 open: Helper scripts fail loudly when a fetch or API call fails
+```
+
+Three of the seven were closed when the postmortem merged, because they were done during the incident or right after (the Watchdog and its checker are S66). Four stay open with owners; the weekly review is where they get a date or a reason.
+
+## 6 · Yours: the mock from S65
+
+Write the postmortem for your S65 mock incident with the template above, from your incident document's timeline (that's why the scribe writes it during the incident, not after).
+
+1. Summary, impact (requests failed, minutes, share of the month's error budget: `increase()` over the incident window divided by the budget, as in S63).
+2. Timeline from the document, with times relative to the page.
+3. Contributing factors and the trigger. At least three factors; for each, the test from section 3.
+4. What went well, what went poorly, where you got lucky.
+5. Action items with type, priority, owner and an issue each.
+6. A pull request with the postmortem in `postmortems/`, reviewed by someone else, or by you a day later.
+
+### Mine
+
+The mock had a single responder and a fast fix, so the interesting part is everything before the page. Its impact, from Prometheus (the budget computed from the hour before the incident, as normal traffic):
+
+```
+$ pq 'sum(increase(notes_http_requests_total{code=~"5.."}[7m]))' $E
+{} => 1650.655149136097 @[1796754480]
+$ pq 'sum(increase(notes_http_requests_total{code=~"5.."}[7m])) / (0.005 * sum(rate(notes_http_requests_total[1h] offset 1h)) * 30 * 86400)' $E
+{} => 0.029631155570777706 @[1796754480]
+```
+
+1,650 failed requests is more than notes usually gets in that time: the failures were instant, and the closed-loop load generator sends its next request as soon as it has an answer. Fast failures, more requests, more failures: 3% of the month's budget in under 6 minutes.
+
+```markdown
+# Postmortem: notes failed every request after a Postgres setting changed
+
+Status: reviewed · Incident: incidents/2026-12-08-notes-search-path.md · Severity: SEV-2
+Author: Claude (responder) · Blameless: the change and the review process are the subject, not the people
+
+## Summary
+A pull request to "prepare for the reporting schema" added `search_path=reporting` to
+Postgres' arguments. Argo CD synced it 2 seconds after the merge; Postgres restarted, and
+from then on notes could not find its tables. Every request to notes failed for about
+5 minutes 40 seconds, until a revert was synced by hand under an incident freeze.
+
+## Impact
+- notes: 100% of requests failed from T-4m47s to about T+0m54s (T0 = the page).
+- About 1,650 failed requests: 3.0% of the month's availability budget. More requests
+  than usual failed because failures were fast and the load generator is a closed loop.
+- No data lost; web and the rest of the platform unaffected.
+
+## Timeline (T0 = page)
+| T | What happened |
+|---|---|
+| T-4m49s | PR #27 merged: one line, `args: [-c, search_path=reporting]` on postgres |
+| T-4m47s | Argo CD auto-syncs it; postgres-0 restarts with the new search path |
+| T+0m00s | availability page |
+| T+0m17s | declared SEV-2; responder alone in every role |
+| T+0m19s | freeze merged (PR #28) |
+| T+0m25s | a failed trace: `relation "notes" does not exist` |
+| T+0m28s | git: PR #27 is the only change in the last hour |
+| T+0m32s | revert committed but not pushed (helper silently did nothing); a manual sync ran on the old main |
+| T+0m51s | revert PR #29 merged and synced by hand |
+| T+1m02s | postgres-0 back; 20 of 20 test requests answered 200 |
+| T+9m58s | page resolved |
+| T+10m01s | unfreeze (PR #30) |
+
+## Trigger
+PR #27, a change to the database server's settings that made notes' tables invisible to it.
+
+## Contributing factors
+1. **Nothing checked notes after a sync.** Argo CD reported the sync healthy because the pods
+   were running; no test asked notes for a note. (Test: with a post-sync check, the sync
+   would have failed within a minute: smaller.)
+2. **The review didn't include the service's owners.** The approver checked the YAML, not
+   what `search_path` means for notes. (Test: an owner would likely have asked: prevented.)
+3. **Merge to production in 2 seconds.** Fine for small changes to an app; risky for a shared
+   database's settings, with no staged rollout. (Test: a staging sync first: prevented in prod.)
+4. **A helper that failed silently** cost 15 seconds during mitigation, and a wrong line in the
+   timeline. (Test: shorter.)
+
+## What went well
+- The freeze came before the investigation, so nothing else changed while we looked.
+- Three reads (dashboard, trace, git) found the cause in 28 seconds.
+- The fix was a generic mitigation: revert, without first understanding the reporting work.
+
+## What went poorly
+- Users failed for almost 5 minutes before the page: detection is bounded by the 1-hour window.
+- No status update was sent.
+
+## Where we got lucky
+- The change failed loudly. A setting that made queries slow or wrong would have taken longer.
+
+## Action items
+| # | Action | Type | Priority | Owner | Issue |
+|---|---|---|---|---|---|
+| 1 | A post-sync smoke test for notes (one read, one write) that fails the sync | detect | P1 | ana | #41 |
+| 2 | Changes to apps/notes/postgres.yaml need a review from notes' owners (CODEOWNERS) | prevent | P2 | chihiro | #42 |
+| 3 | A first status update at declaration, in the incident checklist | process | P3 | chihiro | #43 |
+```
+
+```
+$ api ana GET '/repos/lab/platform/issues?labels=postmortem&state=open&type=issues&limit=20' | jq -r 'sort_by(.number)[] | "#\(.number)  \(.title)"'
+#33  Ticket when a node is short of memory for 15 minutes
+#35  Incident freeze procedure: Argo CD deny window by PR, in the checklist
+#36  Prometheus and Alertmanager off the workload nodes, or two of each
+#38  Helper scripts fail loudly when a fetch or API call fails
+#39  Availability SLI measured at the gateway too
+#41  Post-sync smoke test for notes: one read, one write, fails the sync
+#42  CODEOWNERS: notes' owners review changes to apps/notes/postgres.yaml
+#43  Incident checklist: first status update at declaration
+$ ship pm-notes-search-path 'postmortem: notes failed every request after a Postgres setting changed'
+#44 merged: postmortem: notes failed every request after a Postgres setting changed
+```
+
+The three factors that matter are all before the page: nothing tested notes after the sync, the reviewer wasn't an owner, and production took the change in 2 seconds. The response was fine; the system let a one-line change reach every user unchecked. Those action items are the next sessions' work as much as this one's: S68 measures what notes can take, S69 changes what happens when a dependency breaks.
+
+<Quiz
+  question="Six weeks later, three of five action items are still open with no activity. What's the most effective next step?"
+  options={[
+    'Close them, since the incident has not recurred in six weeks',
+    'Review them in the weekly meeting; re-prioritize or drop each',
+    'Write a new postmortem for the next incident that comes along',
+  ]}
+  answer={1}
+>
+A not-yet-recurred incident is luck, not a fix. Look at each open item: still worth doing? Then it gets a date and an owner who has time. If not, close it with a reason written down, so it's a decision, not a drift.
+</Quiz>
+
+## Teach-back
+
+<Think id="pf-s67-teachback" prompt="A colleague says 'postmortems are a waste of time: we know what broke, we fixed it.' Answer them using: contributing factors, trigger, blameless, action item, review." revealLabel="Compare with a model answer">
+*Model answer:* What we fixed was the **trigger**; the **contributing factors** that let a normal event become an outage are still there, and the next trigger will find them. Writing it down, **blameless**ly, is how we find the factors, because people only tell you the awkward parts if it won't be used against them. Each factor gets an **action item** with an owner and an issue, and a weekly **review** keeps them from quietly dying. Without that, we pay for the same incident again.
+</Think>
+
+Anything look different from what you got (a label the API refused, an issue list that's empty, a review that never happened)? **ask**. Your teacher (Claude) can go through your postmortem with you.
+
+**Next:** S68, capacity and load: find the lab's saturation point with a load test, and the headroom the real incident showed it didn't have.
